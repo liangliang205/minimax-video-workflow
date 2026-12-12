@@ -11,6 +11,7 @@ export const assetKindSchema = z.enum([
   'tail', // extracted tail frame for tail-frame chaining
   'postprocessed', // VSR output
   'upscaled', // ComfyUI 2K output
+  'interpolated', // ComfyUI RIFE frame interpolation output
   'master', // final composition
   'voiceover',
   'music',

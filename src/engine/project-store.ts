@@ -92,7 +92,20 @@ export class ProjectStore {
   }
 
   project() { return projectSchema.parse(readYaml(this.path('project.yaml'))); }
-  state() { return readJson<WorkflowState>(this.path(statePath)); }
+  state(): WorkflowState {
+    const state = readJson<WorkflowState>(this.path(statePath));
+    // Ledgers written before frame interpolation existed carry no interpolation fields.
+    const requests = state.explicitRequests ?? ({} as WorkflowState['explicitRequests']);
+    state.explicitRequests = {
+      vsrShots: requests.vsrShots ?? [],
+      upscale2k: requests.upscale2k ?? false,
+      ...(requests.upscaleModel === undefined ? {} : { upscaleModel: requests.upscaleModel }),
+      interpolateShots: requests.interpolateShots ?? [],
+      interpolateMaster: requests.interpolateMaster ?? false,
+      interpolateMultiplier: requests.interpolateMultiplier ?? 2,
+    };
+    return state;
+  }
 
   script(state: WorkflowState): Script | undefined {
     if (!state.revision) return undefined;

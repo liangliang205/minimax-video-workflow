@@ -47,6 +47,8 @@ try {
     [process.execPath, [join(adapters, 'vsr.mjs'), '--executable', process.execPath, '--script', stub, '--input', video, '--output', output]],
     [process.execPath, [join(adapters, 'comfyui-upscale.mjs'), '--python', process.execPath, '--script', stub,
       '--input', video, '--output', output, '--model', 'seedvr2']],
+    [process.execPath, [join(adapters, 'comfyui-interpolate.mjs'), '--input', video, '--output', output,
+      '--server', 'http://127.0.0.1:8191', '--multiplier', '2']],
     [process.execPath, [join(adapters, 'comfyui-music3.mjs'), '--executable', process.execPath, '--workflow', workflow,
       '--prompt', 'Smoke only', '--output', join(dir, 'bgm.wav')]],
     [python, [...pythonPrefix, join(adapters, 'diffusers-music3.py'), '--model', 'smoke-only', '--prompt', 'Smoke only',
@@ -57,13 +59,13 @@ try {
     if (JSON.parse(stdout).dryRun !== true) throw new Error('Adapter did not confirm dry-run: ' + argv[0]);
   }
   if (useLocal) {
-    for (const role of ['hyperframes', 'vsr', 'upscale', 'local_comfyui', 'local_diffusers']) {
+    for (const role of ['hyperframes', 'vsr', 'upscale', 'interpolate', 'local_comfyui', 'local_diffusers']) {
       const profile = config.tools[role];
       if (!profile) continue;
       const fields = {
         node: process.execPath, packageDir: packageRoot, projectDir: dir, input: role === 'hyperframes' ? html : video,
         output: join(dir, role + (role.startsWith('local_') ? '.wav' : '.mp4')),
-        role: 'shot', quality: 'draft', timeline: '[]', materials: '[]', duration: '1', aspectRatio: '4:3',
+        role: 'shot', quality: 'draft', timeline: '[]', materials: '[]', duration: '1', aspectRatio: '4:3', multiplier: '2',
         resolution: '480P', model: role === 'upscale' ? 'seedvr2' : config.minimax.music.localModel,
         prompt: 'Smoke only', vramProfile: 'auto', ffmpeg: interpolate(config.tools.ffmpeg, {}),
       };

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "minimax-video-workbench",
   "displayName": "视频制作工作台",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "在本机查看并推进 MiniMax 视频工作流项目：建项、剧本导入、制作进度与预算、镜头配乐预览、审核与发布。",
   "author": "minimax_video_workflow",
   "icon": "icon.png",

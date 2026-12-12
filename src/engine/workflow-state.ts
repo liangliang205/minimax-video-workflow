@@ -27,8 +27,8 @@ export const submitSchemas = {
 };
 export type TicketStage = keyof typeof submitSchemas;
 export const workerStages = [
-  'images', 'video_submit', 'video_poll', 'code_render', 'media_qa', 'tail', 'vsr', 'tts', 'bgm', 'asr',
-  'master_render', 'upscale', 'video_regeneration',
+  'images', 'video_submit', 'video_poll', 'code_render', 'media_qa', 'tail', 'vsr', 'interpolate', 'tts', 'bgm', 'asr',
+  'master_render', 'upscale', 'interpolate_master', 'video_regeneration',
 ] as const;
 export const workerSchema = z.enum(workerStages);
 export type WorkerStage = z.infer<typeof workerSchema>;
@@ -45,6 +45,8 @@ export const decisionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('set_auto_approve'), enabled: z.boolean() }).strict(),
   z.object({ type: z.literal('request_vsr'), shotIds: z.array(id).min(1) }).strict(),
   z.object({ type: z.literal('request_upscale'), requested: z.literal(true).default(true), model: z.enum(['animevideo', 'seedvr2']).optional() }).strict(),
+  z.object({ type: z.literal('request_interpolate'), shotIds: z.array(id).default([]), master: z.boolean().default(false),
+    multiplier: z.number().int().min(2).max(4).default(2) }).strict(),
   z.object({ type: z.literal('request_regeneration'), shotId: id }).strict(),
   z.object({ type: z.literal('release') }).strict(),
   z.object({ type: z.literal('resolve_unknown'), jobId: nonempty, evidence: nonempty,
@@ -74,6 +76,7 @@ export interface ShotRuntime {
   range?: { in: number; out: number };
   tail?: string;
   vsr?: string;
+  interpolated?: string;
   regenerated?: boolean;
 }
 export interface WorkflowState {
@@ -93,7 +96,14 @@ export interface WorkflowState {
   feedback?: string;
   composition?: Composition;
   audio: { dialogue?: string; bgm?: string; mix?: string; subtitles?: string; ttsSubtitles?: string[] };
-  explicitRequests: { vsrShots: string[]; upscale2k: boolean; upscaleModel?: 'animevideo' | 'seedvr2' };
+  explicitRequests: {
+    vsrShots: string[];
+    upscale2k: boolean;
+    upscaleModel?: 'animevideo' | 'seedvr2';
+    interpolateShots: string[];
+    interpolateMaster: boolean;
+    interpolateMultiplier: number;
+  };
   drainingVideo?: { shot: Shot; runtime: ShotRuntime; resumeStage: Stage };
   master?: string;
   output?: string;

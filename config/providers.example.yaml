@@ -69,6 +69,9 @@ tools:
   upscale:
     executable: '{{node}}'
     args: ['{{packageDir}}/scripts/adapters/comfyui-upscale.mjs', --python, '{{env.MVW_COMFYUI_PYTHON}}', --script, '{{env.MVW_COMFYUI_UPSCALE_SCRIPT}}', --input, '{{input}}', --output, '{{output}}', --model, '{{model}}']
+  interpolate:
+    executable: '{{node}}'
+    args: ['{{packageDir}}/scripts/adapters/comfyui-interpolate.mjs', --input, '{{input}}', --output, '{{output}}', --server, 'http://127.0.0.1:8191', --multiplier, '{{multiplier}}']
   local_comfyui:
     executable: '{{node}}'
     args: ['{{packageDir}}/scripts/adapters/comfyui-music3.mjs', --server, 'http://127.0.0.1:8192', --workflow, '{{packageDir}}/config/comfyui-music3.api.json', --prompt, '{{prompt}}', --duration, '{{duration}}', --ffmpeg, '{{ffmpeg}}', --output, '{{output}}']

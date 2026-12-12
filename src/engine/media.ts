@@ -157,7 +157,7 @@ export class MediaTools {
     }
   }
 
-  async adapter(name: 'hyperframes' | 'vsr' | 'upscale' | 'local_comfyui' | 'local_diffusers', values: Record<string, string>, cwd: string) {
+  async adapter(name: 'hyperframes' | 'vsr' | 'upscale' | 'interpolate' | 'local_comfyui' | 'local_diffusers', values: Record<string, string>, cwd: string) {
     const profile = this.tools[name];
     if (!profile) throw new WorkflowError('TOOL_NOT_CONFIGURED', 'Missing local tool configuration: ' + name);
     const fields = { ...values, projectDir: cwd, packageDir: packageRoot, node: process.execPath };

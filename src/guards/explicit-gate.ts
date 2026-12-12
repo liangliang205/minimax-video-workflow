@@ -14,13 +14,23 @@ export function requireExplicit(allowed: boolean): void {
 export interface ExplicitRequests {
   vsrShots: string[];
   upscale2k: boolean;
+  interpolateShots: string[];
+  interpolateMaster: boolean;
 }
 
 /** Convenience wrapper for engine call sites. */
-export function requireExplicitOperation(requests: ExplicitRequests | undefined, operation: { type: 'vsr'; shotId: string } | { type: 'upscale' }): void {
-  const safe: ExplicitRequests = requests ?? { vsrShots: [], upscale2k: false };
-  const allowed = operation.type === 'upscale' ? safe.upscale2k : safe.vsrShots.includes(operation.shotId);
+export function requireExplicitOperation(requests: ExplicitRequests | undefined, operation:
+  { type: 'vsr'; shotId: string } | { type: 'upscale' } | { type: 'interpolate'; shotId: string } | { type: 'interpolate_master' }): void {
+  const safe: ExplicitRequests = requests ?? { vsrShots: [], upscale2k: false, interpolateShots: [], interpolateMaster: false };
+  const allowed = operation.type === 'upscale' ? safe.upscale2k
+    : operation.type === 'interpolate_master' ? safe.interpolateMaster
+    : operation.type === 'interpolate' ? safe.interpolateShots.includes(operation.shotId)
+    : safe.vsrShots.includes(operation.shotId);
   if (!allowed) {
-    throw new WorkflowError('EXPLICIT_USER_REQUEST_REQUIRED', operation.type === 'upscale' ? 'ComfyUI 2K upscale' : `VSR for shot ${operation.shotId}`);
+    throw new WorkflowError('EXPLICIT_USER_REQUEST_REQUIRED',
+      operation.type === 'upscale' ? 'ComfyUI 2K upscale'
+        : operation.type === 'interpolate_master' ? 'ComfyUI frame interpolation for the master'
+        : operation.type === 'interpolate' ? `ComfyUI frame interpolation for shot ${operation.shotId}`
+        : `VSR for shot ${operation.shotId}`);
   }
 }

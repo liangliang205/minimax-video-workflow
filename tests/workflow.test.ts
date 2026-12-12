@@ -55,6 +55,7 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
   const commands: { name: string; argv: string[] }[] = [];
   let submitted = 0;
   const mediaDuration = new Map<string, number>();
+  const interpolated = new Set<string>();
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     expect(['mock.minimax.invalid', 'mock.results.invalid']).toContain(url.hostname);
@@ -96,17 +97,20 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
         stdout = JSON.stringify({
           format: { duration: String(duration) },
           streams: [
-            ...(audioOnly ? [] : [{ codec_type: 'video', codec_name: png ? 'png' : 'h264', width: 1366, height: 768, avg_frame_rate: '24/1' }]),
+            ...(audioOnly ? [] : [{ codec_type: 'video', codec_name: png ? 'png' : 'h264', width: 1366, height: 768, avg_frame_rate: interpolated.has(file) ? '48/1' : '24/1' }]),
             ...(png ? [] : [{ codec_type: 'audio', codec_name: 'aac', sample_rate: '16000', channels: 1 }]),
           ],
         });
       }
-    } else if (['mock-ffmpeg', 'mock-hyperframes', 'mock-vsr', 'mock-upscale'].includes(name)) {
-      const output = name === 'mock-hyperframes' ? argv[1] : file;
+    } else if (['mock-ffmpeg', 'mock-hyperframes', 'mock-vsr', 'mock-upscale', 'mock-interpolate'].includes(name)) {
+      const output = name === 'mock-hyperframes' || name === 'mock-interpolate' ? argv[1] : file;
       mkdirSync(dirname(output), { recursive: true });
       writeFileSync(output, 'mock output for ' + name);
       if (name === 'mock-hyperframes') mediaDuration.set(output, Number(argv[2]));
-      else if (argv.includes('-i')) mediaDuration.set(output, mediaDuration.get(argv[argv.indexOf('-i') + 1]) ?? (output.includes('master') ? 8 : 4));
+      else if (name === 'mock-interpolate') {
+        interpolated.add(output);
+        mediaDuration.set(output, mediaDuration.get(argv[0]) ?? (output.includes('master') ? 8 : 4));
+      } else if (argv.includes('-i')) mediaDuration.set(output, mediaDuration.get(argv[argv.indexOf('-i') + 1]) ?? (output.includes('master') ? 8 : 4));
     } else throw new Error('Unexpected executable ' + name);
     return { stdout, stderr: '' };
   };
@@ -123,6 +127,7 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
       hyperframes: { executable: 'mock-hyperframes', args: ['{{input}}', '{{output}}', '{{duration}}'] },
       vsr: { executable: 'mock-vsr', args: ['{{input}}', '{{output}}'] },
       upscale: { executable: 'mock-upscale', args: ['{{input}}', '{{output}}'] },
+      interpolate: { executable: 'mock-interpolate', args: ['{{input}}', '{{output}}', '{{multiplier}}'] },
     },
   });
   const engine = new Orchestrator(config, { fetch: fetcher, exec: executor, key: () => 'mock-token' });
@@ -195,15 +200,77 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await engine.runWorkers(root, 'media_qa');
     await ticket(engine, root, 'shot_review', { ...review, issues: [{ severity: 'minor', description: '边缘模糊' }] });
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'human_checkpoint' });
+    const shotFiles = (await engine.status(root)).reviewFiles;
+    expect(shotFiles[0]).toEqual({ label: '待审镜头 chart', localPath: 'assets/shots/history/shot-chart-1.mp4' });
+    expect(shotFiles.slice(1)).toHaveLength(5);
     await engine.humanDecide(root, { type: 'approve_shot', shotId: 'chart', in: 0, out: 4 });
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
     put(root, 'composition/master.html', '<html></html>');
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'release_checkpoint' });
-    expect(await engine.humanDecide(root, { type: 'release' })).toMatchObject({ code: 'RELEASED', output: 'exports/master.mp4' });
+    const releaseStatus = await engine.status(root);
+    expect(releaseStatus.master).toBe('exports/master.mp4');
+    expect(releaseStatus.reviewFiles).toEqual([{ label: '待发布成片', localPath: 'exports/master.mp4' }]);
+    await expect(Promise.resolve().then(() => engine.humanDecide(root, { type: 'release' }, releaseStatus.serial - 1)))
+      .rejects.toMatchObject({ code: 'APPROVAL_STALE' });
+    expect(await engine.humanDecide(root, { type: 'release' }, releaseStatus.serial))
+      .toMatchObject({ code: 'RELEASED', output: 'exports/master.mp4' });
     expect(calls.filter(call => call.path === '/v1/files/upload')).toHaveLength(2);
     expect(commands.filter(call => call.name === 'mock-hyperframes')).toHaveLength(2);
+  });
+
+  it('interpolates approved shots and the master only after explicit requests', async () => {
+    const { root, engine, commands } = setup();
+    await plan(engine, root, script());
+    await expect(engine.runWorkers(root, 'interpolate')).rejects.toMatchObject({ code: 'EXPLICIT_USER_REQUEST_REQUIRED' });
+    await expect(engine.runWorkers(root, 'interpolate_master')).rejects.toMatchObject({ code: 'EXPLICIT_USER_REQUEST_REQUIRED' });
+    await videoToReview(engine, root);
+    await ticket(engine, root, 'shot_review', review);
+    await engine.humanDecide(root, { type: 'approve_shot', in: 0, out: 4 });
+    put(root, 'shots/chart/code/index.html', '<html></html>');
+    await ticket(engine, root, 'code_video_author', { entryHtml: 'shots/chart/code/index.html' });
+    await engine.runWorkers(root, 'code_render');
+    await engine.runWorkers(root, 'media_qa');
+    await ticket(engine, root, 'shot_review', review);
+    await engine.humanDecide(root, { type: 'approve_shot', in: 0, out: 4 });
+    expect(await engine.next(root)).toMatchObject({ operation: 'tts' });
+    await expect(engine.humanDecide(root, { type: 'request_interpolate' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['first'] });
+    expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
+    await engine.runWorkers(root, 'interpolate');
+    expect(commands.filter(entry => entry.name === 'mock-interpolate')).toHaveLength(1);
+    expect(await engine.next(root)).toMatchObject({ operation: 'tts' });
+    for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+    put(root, 'composition/master.html', '<html></html>');
+    await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
+    await engine.runWorkers(root, 'master_render');
+    expect((await engine.status(root)).stage).toBe('release_checkpoint');
+    await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2 });
+    expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
+    await engine.runWorkers(root, 'interpolate_master');
+    const status = await engine.status(root);
+    expect(status.output).toBe('exports/master.x2.mp4');
+    expect(status.reviewFiles).toEqual([{ label: '待发布成片', localPath: 'exports/master.x2.mp4' }]);
+    expect(commands.filter(entry => entry.name === 'mock-interpolate')).toHaveLength(2);
+  });
+
+  it('fills interpolation fields for ledgers written before the feature existed', async () => {
+    const { root, engine } = setup();
+    await plan(engine, root, script([h3]));
+    const file = join(root, 'ledger/state.json');
+    const legacy = JSON.parse(readFileSync(file, 'utf8'));
+    legacy.explicitRequests = { vsrShots: [], upscale2k: false };
+    writeFileSync(file, JSON.stringify(legacy));
+    expect((await engine.status(root)).explicitRequests).toMatchObject({
+      vsrShots: [], upscale2k: false, interpolateShots: [], interpolateMaster: false, interpolateMultiplier: 2,
+    });
+    await videoToReview(engine, root);
+    await ticket(engine, root, 'shot_review', review);
+    await engine.humanDecide(root, { type: 'approve_shot', in: 0, out: 4 });
+    expect(await engine.next(root)).toMatchObject({ operation: 'tts' });
+    await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['first'] });
+    expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
   });
 
   it('extracts the selected previous frame only when a subsequent shot requests it', async () => {

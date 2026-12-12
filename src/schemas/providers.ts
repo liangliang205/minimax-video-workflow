@@ -106,6 +106,7 @@ export const providersSchema = z
         hyperframes: localToolSchema.optional(),
         vsr: localToolSchema.optional(),
         upscale: localToolSchema.optional(),
+        interpolate: localToolSchema.optional(),
         local_comfyui: localToolSchema.optional(),
         local_diffusers: localToolSchema.optional(),
       })

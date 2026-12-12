@@ -32,7 +32,8 @@ export const operations = [
   }), (engine, a) => engine.runWorkers(a.projectDir, a.operation)),
   op('human-decide', 'Record a human decision at a checkpoint or an explicit authorized action.', base.extend({
     decision: decisionSchema,
-  }), (engine, a) => engine.humanDecide(a.projectDir, a.decision)),
+    expectedSerial: z.number().int().nonnegative().optional(),
+  }), (engine, a) => engine.humanDecide(a.projectDir, a.decision, a.expectedSerial)),
   op('import-script', 'Import an external canonical YAML or JSON script during the initial stage.', base.extend({
     script: scriptSchema.optional(), scriptPath: z.string().min(1).optional(),
   }), (engine, a) => {

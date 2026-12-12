@@ -4,10 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DEFAULT_ENGINE_DIR, PAGE_COMMANDS, clearEngineCache, errorPayload, loadEngine, runOperation } from './engine.mjs';
 import { createMcpHandler } from './mcp.mjs';
+import { createApprovals } from './approvals.mjs';
 import { PathError, mediaType, resolveInside, sendFile } from './paths.mjs';
 
 const MANIFEST = 'assets/manifest.json';
 const SCRIPT_DOC = 'script.md';
+/** Decisions the page may record as an explicit human request (never reachable through the page operation whitelist). */
+const EXPLICIT_DECISIONS = ['request_interpolate'];
 
 async function readJsonBody(request, limit = 4 * 1024 * 1024) {
   let bytes = 0;
@@ -51,7 +54,8 @@ export function createRequestHandler(context, deps = {}) {
     return settings.projectDir;
   }
 
-  const handleMcp = createMcpHandler({ getEngine, getSettings: () => settings, saveSettings });
+  const approvals = createApprovals(() => settings, getEngine);
+  const handleMcp = createMcpHandler({ getEngine, getSettings: () => settings, saveSettings, approvals });
 
   async function handle(request, response) {
     response.setHeader('Cache-Control', 'no-store');
@@ -64,9 +68,9 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client/index.html')));
       return;
     }
-    if (request.method === 'GET' && path === '/app.js') {
+    if (request.method === 'GET' && ['/app.js', '/markdown.mjs', '/director-review.mjs'].includes(path)) {
       response.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-      response.end(await readFile(join(context.pluginRoot, 'miniapp/client/app.js')));
+      response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;
     }
     if (request.method === 'GET' && path === '/api/settings') {
@@ -105,6 +109,20 @@ export function createRequestHandler(context, deps = {}) {
       if (command === 'project-init') await saveSettings({ projectDir: args.projectDir });
       return json(response, 200, { ok: true, result });
       } finally { if (temporary) await rm(temporary, { force: true }); }
+    }
+
+    if (request.method === 'POST' && path === '/api/explicit-request') {
+      const body = await readJsonBody(request);
+      const decision = body?.decision;
+      if (!decision || typeof decision.type !== 'string' || !EXPLICIT_DECISIONS.includes(decision.type)) {
+        const error = new Error('不支持的显式申请'); error.code = 'INVALID_INPUT'; throw error;
+      }
+      const projectDir = await requireProject();
+      const args = { projectDir, decision };
+      if (Number.isSafeInteger(body?.expectedSerial)) args.expectedSerial = body.expectedSerial;
+      const engine = await getEngine();
+      const result = await runOperation(engine, 'human-decide', args, ['human-decide']);
+      return json(response, 200, { ok: true, result });
     }
 
     if (request.method === 'POST' && path === '/api/run-workers') {
