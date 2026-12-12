@@ -1,0 +1,78 @@
+# Copy to providers.yaml and configure your MiniMax region and installed tools.
+minimax:
+  baseUrl: https://api.minimax.io
+  apiKeyEnv: MINIMAX_API_KEY
+  defaultTransport: hybrid
+  mmxExecutable: '{{env.MVW_MMX_EXE}}'
+  # Configure argv maps only for supported releases of the local MMX CLI.
+  # Example keys: video, queryVideo, image, speech. Values are argv arrays.
+  # mmxCommands:
+  #   image: [image, generate, --model, '{{model}}', --prompt, '{{prompt}}', --json]
+  video:
+    defaultModel: MiniMax-H3
+    draftModel: MiniMax-H3-Highspeed
+    defaultResolution: 768P
+    enableContextIR: true
+    estimatedCostPerSec: 1
+  image:
+    defaultModel: MiniMax-H3-Image
+    timeoutMs: 650000
+    maxRetries: 0
+    estimatedCost: 1
+  speech:
+    defaultModel: speech-2.8-hd
+    subtitleEnable: true
+    subtitleType: word
+  asr:
+    model: asr-1.0
+    responseFormat: verbose_json
+    timestampLevel: word
+  music:
+    mode: api
+    model: music-3.0
+    localModel: MiniMaxAI/MiniMax-Music3
+    isInstrumental: true
+    vramProfile: auto
+    # fallbackMode: local_comfyui
+    # localFile: '{{env.MVW_BGM_FILE}}'
+    # sglangUrl: http://127.0.0.1:30000/v1/audio/speech
+tools:
+  ffmpeg: ffmpeg
+  ffprobe: ffprobe
+  hyperframes:
+    executable: '{{node}}'
+    args:
+      - '{{packageDir}}/scripts/adapters/hyperframes-render.mjs'
+      - --hyperframes-bin
+      - '{{env.MVW_HYPERFRAMES_BIN}}'
+      - --role
+      - '{{role}}'
+      - --input
+      - '{{input}}'
+      - --output
+      - '{{output}}'
+      - --quality
+      - '{{quality}}'
+      - --timeline
+      - '{{timeline}}'
+      - --materials
+      - '{{materials}}'
+      - --duration
+      - '{{duration}}'
+      - --aspect-ratio
+      - '{{aspectRatio}}'
+      - --resolution
+      - '{{resolution}}'
+  vsr:
+    executable: '{{node}}'
+    args: ['{{packageDir}}/scripts/adapters/vsr.mjs', --executable, '{{env.MVW_VSR_EXECUTABLE}}', --input, '{{input}}', --output, '{{output}}']
+  upscale:
+    executable: '{{node}}'
+    args: ['{{packageDir}}/scripts/adapters/comfyui-upscale.mjs', --python, '{{env.MVW_COMFYUI_PYTHON}}', --script, '{{env.MVW_COMFYUI_UPSCALE_SCRIPT}}', --input, '{{input}}', --output, '{{output}}', --model, '{{model}}']
+  local_comfyui:
+    executable: '{{node}}'
+    args: ['{{packageDir}}/scripts/adapters/comfyui-music3.mjs', --server, 'http://127.0.0.1:8192', --workflow, '{{packageDir}}/config/comfyui-music3.api.json', --prompt, '{{prompt}}', --duration, '{{duration}}', --ffmpeg, '{{ffmpeg}}', --output, '{{output}}']
+  local_diffusers:
+    executable: '{{env.MVW_DIFFUSERS_PYTHON}}'
+    args: ['{{packageDir}}/scripts/adapters/diffusers-music3.py', --model, '{{model}}', --prompt, '{{prompt}}', --output, '{{output}}', --vram-profile, '{{vramProfile}}']
+

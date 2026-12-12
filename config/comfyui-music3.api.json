@@ -1,0 +1,109 @@
+{
+    "3":  {
+              "inputs":  {
+                             "device":  "default",
+                             "clip_name":  "minimax_music3_text_encoder_pruned_int8_convrot.safetensors",
+                             "type":  "minimax"
+                         },
+              "class_type":  "CLIPLoader"
+          },
+    "6":  {
+              "inputs":  {
+                             "weight_dtype":  "default",
+                             "unet_name":  "minimax_music3_dit_int8_convrot.safetensors"
+                         },
+              "class_type":  "UNETLoader"
+          },
+    "7":  {
+              "inputs":  {
+                             "vae_name":  "minimax_music3_dav.safetensors"
+                         },
+              "class_type":  "VAELoader"
+          },
+    "13":  {
+               "inputs":  {
+                              "max_duration":  30,
+                              "lyrics":  "[Intro]\n\n[Instrumental]\n\n[Outro]",
+                              "clip":  [
+                                           "3",
+                                           0
+                                       ],
+                              "top_k":  50,
+                              "caption":  "",
+                              "cfg_scale":  1.7,
+                              "seed":  51121076
+                          },
+               "class_type":  "MiniMaxMusic3TextEncode"
+           },
+    "10":  {
+               "inputs":  {
+                              "conditioning":  [
+                                                   "13",
+                                                   0
+                                               ]
+                          },
+               "class_type":  "ConditioningZeroOut"
+           },
+    "15":  {
+               "inputs":  {
+                              "batch_size":  1,
+                              "seconds":  [
+                                              "13",
+                                              1
+                                          ]
+                          },
+               "class_type":  "EmptyMiniMaxMusic3LatentAudio"
+           },
+    "9":  {
+              "inputs":  {
+                             "denoise":  1,
+                             "seed":  51121076,
+                             "negative":  [
+                                              "10",
+                                              0
+                                          ],
+                             "cfg":  1.7,
+                             "sampler_name":  "euler",
+                             "latent_image":  [
+                                                  "15",
+                                                  0
+                                              ],
+                             "positive":  [
+                                              "13",
+                                              0
+                                          ],
+                             "model":  [
+                                           "6",
+                                           0
+                                       ],
+                             "steps":  30,
+                             "scheduler":  "simple"
+                         },
+              "class_type":  "KSampler"
+          },
+    "42":  {
+               "inputs":  {
+                              "overlap":  64,
+                              "samples":  [
+                                              "9",
+                                              0
+                                          ],
+                              "vae":  [
+                                          "7",
+                                          0
+                                      ],
+                              "tile_size":  1536
+                          },
+               "class_type":  "VAEDecodeAudioTiled"
+           },
+    "35":  {
+               "inputs":  {
+                              "filename_prefix":  "audio/mvw-bgm",
+                              "audio":  [
+                                            "42",
+                                            0
+                                        ]
+                          },
+               "class_type":  "SaveAudio"
+           }
+}

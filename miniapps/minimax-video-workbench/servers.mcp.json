@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "mcpServers": {
+    "video-workbench": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:9/mcp/video-workbench",
+      "headers": {},
+      "description": "读取当前视频项目、领取和提交工单、推进后台步骤。不提供人工审批入口。",
+      "timeout": 60000
+    }
+  }
+}

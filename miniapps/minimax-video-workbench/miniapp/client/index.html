@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>视频制作工作台</title>
+<style>
+:root{color-scheme:light dark;--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--text:#e8eaf0;--muted:#9aa3b2;--accent:#4c8dff;--ok:#3fb950;--warn:#d29922}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
+h1{font-size:16px;margin:0}
+h2{font-size:14px;margin:0 0 8px}
+main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1.2fr);gap:16px;padding:16px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:16px}
+label{display:block;font-size:12px;color:var(--muted);margin:6px 0 2px}
+input,textarea,select,button{font:inherit;color:inherit;background:#11141a;border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%}
+textarea{min-height:120px;font-family:ui-monospace,Consolas,monospace}
+button{cursor:pointer;background:#1d2330}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.5;cursor:not-allowed}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row>*{flex:1 1 140px}
+ul{list-style:none;margin:0;padding:0}
+li{padding:4px 0;border-bottom:1px dashed var(--line)}
+.muted{color:var(--muted);font-size:12px}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--line);font-size:12px}
+.done{color:var(--ok)}.in_progress{color:var(--accent)}.blocked{color:var(--warn)}
+pre{white-space:pre-wrap;word-break:break-word;background:#11141a;border:1px solid var(--line);border-radius:6px;padding:8px;max-height:280px;overflow:auto}
+#notice{min-height:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+figure{margin:0;background:#11141a;border:1px solid var(--line);border-radius:8px;padding:8px}
+figure video,figure img,figure audio{width:100%;border-radius:6px;background:#000}
+figcaption{font-size:12px;color:var(--muted);word-break:break-all}
+</style>
+</head>
+<body>
+<header>
+  <h1>视频制作工作台</h1>
+  <span id="engineState" class="pill">引擎未就绪</span>
+  <span id="projectState" class="pill">未选择项目</span>
+  <span id="notice" class="muted" role="status" aria-live="polite"></span>
+</header>
+<main>
+<div>
+  <section>
+    <h2>项目与引擎</h2>
+    <label for="engineDir">工作流安装目录（含 dist/）</label>
+    <div class="row"><input id="engineDir" autocomplete="off"><button id="saveEngine">应用引擎目录</button></div>
+    <label for="projectDir">当前项目目录</label>
+    <div class="row"><input id="projectDir" autocomplete="off"><button id="switchProject">切换项目</button></div>
+    <div class="row" style="margin-top:8px"><button id="refresh">刷新状态</button><button id="toChat">把项目上下文加入聊天输入框</button></div>
+  </section>
+  <section>
+    <h2>新建项目</h2>
+    <div class="row">
+      <input id="newDir" placeholder="新项目目录，例如 D:/videos/demo-01">
+      <input id="newId" placeholder="项目 ID，例如 demo-01">
+    </div>
+    <div class="row">
+      <input id="newTitle" placeholder="标题">
+      <input id="newBudget" type="number" value="50" min="1" step="1">
+      <select id="newRatio"><option>16:9</option><option>9:16</option><option>1:1</option></select>
+      <select id="newResolution"><option>480P</option><option selected>768P</option><option>2K</option></select>
+    </div>
+    <label for="newBrief">创意简报</label>
+    <textarea id="newBrief" placeholder="用一两句话说明要做的视频"></textarea>
+    <button id="createProject" class="primary">创建项目</button>
+  </section>
+  <section>
+    <h2>导入剧本（YAML 或 JSON）</h2>
+    <textarea id="scriptText" placeholder="粘贴 canonical script.yaml 或 JSON"></textarea>
+    <button id="importScript">导入剧本</button>
+  </section>
+</div>
+<div>
+  <section>
+    <h2>制作进度与预算</h2>
+    <div id="budget" class="muted">尚无数据</div>
+    <ul id="steps"></ul>
+    <div class="row" style="margin-top:8px"><button id="runWorkers">运行当前后台步骤</button><span id="job" class="muted"></span></div>
+    <pre id="nextBox" class="muted">当前工单：暂无</pre>
+  </section>
+  <section>
+    <h2>审核与发布</h2>
+    <p class="muted">仅在人工检查点可用；操作由你在此页面明确点击。</p>
+    <div class="row">
+      <button data-decision="approve_script">批准剧本</button>
+      <button data-decision="approve_references">确认定妆</button>
+      <button data-decision="release">发布交付</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="trimIn" type="number" value="0" min="0" step="0.1" aria-label="入点">
+      <input id="trimOut" type="number" value="1" min="0.1" step="0.1" aria-label="出点">
+      <button data-decision="approve_shot">核准当前镜头</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="rejectFeedback" placeholder="退回原因">
+      <button data-decision="reject_shot">退回当前镜头</button>
+    </div>
+  </section>
+  <section>
+    <h2>镜头、关键帧与配乐</h2>
+    <div id="media" class="grid"></div>
+  </section>
+  <section>
+    <h2>导演稿 script.md</h2>
+    <pre id="scriptDoc" class="muted">未读取</pre>
+  </section>
+</div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

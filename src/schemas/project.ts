@@ -1,0 +1,33 @@
+import { z } from 'zod';
+import { h3ModelSchema, h3ResolutionSchema, identifier, initModeSchema } from './script.js';
+
+/** Project aspect ratio: `W:H` such as `16:9` or `9:16` (H3 ratios are the usual choices). */
+export const aspectRatioSchema = z
+  .string()
+  .regex(/^[1-9]\d*:[1-9]\d*$/u, 'aspectRatio must look like W:H, e.g. 16:9')
+  .refine(value => value !== 'adaptive', 'aspectRatio must be an explicit W:H ratio (adaptive is per-shot only)');
+
+export const projectSchema = z
+  .object({
+    project_id: identifier,
+    title: z.string().trim().min(1).optional(),
+    /** Project-level creative brief (also snapshotted to source/brief.md). */
+    brief: z.string().optional(),
+    /** Canonical project docs are Chinese by default. */
+    language: z.string().trim().min(1).default('zh-CN'),
+    initMode: initModeSchema,
+    resolution: h3ResolutionSchema,
+    aspectRatio: aspectRatioSchema,
+    /** Total spend cap in the configured currency unit. */
+    budgetCap: z.number().finite().positive(),
+    /** Safe auto-approve for QA-passing shots ONLY; never bypasses VSR/upscale/UNKNOWN. OFF by default. */
+    autoApprove: z.boolean().default(false),
+    /** Optional per-project default H3 video model (overrides providers.video.defaultModel). */
+    videoModel: h3ModelSchema.optional(),
+    /** Profile names resolved against providers.yaml sections. */
+    profiles: z.record(identifier, z.string().min(1)).default({}),
+    created_at: z.string().min(1).optional(),
+  })
+  .strict();
+
+export type Project = z.infer<typeof projectSchema>;
