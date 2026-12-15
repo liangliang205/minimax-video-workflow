@@ -31,29 +31,44 @@ button.primary{background:var(--primary);border-color:var(--primary);color:#fff;
 .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:10px 4px;color:var(--muted)}
 .tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--accent);font-weight:650}
 .card{border:1px solid var(--line);border-radius:12px;padding:15px 17px;background:var(--panel);min-width:0}
-.overview{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(250px,.9fr);gap:14px;align-items:start}
+.overview{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
 .stack{display:grid;gap:12px;min-width:0}
 #budget{margin-top:8px;color:var(--muted);font-variant-numeric:tabular-nums}
-progress{width:100%;height:7px;margin:10px 0;accent-color:var(--primary)}
-#steps{padding:0;margin:0;list-style:none}
-#steps li{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-#steps li:last-child{border-bottom:0}
-#projectSettings .row input{flex:1 1 150px}
+.progress-wrap{display:flex;align-items:center;gap:10px;margin:12px 0 4px}
+.progress-track{flex:1;height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+.progress-fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--accent));transition:width .25s ease}
+.progress-percent{font-variant-numeric:tabular-nums;font-size:13px;font-weight:650;color:var(--accent);min-width:3.4em;text-align:right}
+.progress-details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.progress-details>summary{color:var(--accent)}
+.step-list{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:6px}
+.step-item{border:1px solid var(--line);border-radius:8px;background:var(--bg);overflow:hidden}
+.step-item>summary{display:flex;align-items:center;gap:9px;padding:8px 10px;font-weight:600;list-style:none;cursor:pointer}
+.step-item>summary::-webkit-details-marker{display:none}
+.step-item>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease}
+.step-item[open]>summary::before{transform:rotate(90deg)}
+.step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;background:var(--soft);color:var(--accent);font-size:11px;flex:none}
+.step-title{flex:1;min-width:0;overflow-wrap:anywhere}
+.step-body{padding:0 12px 10px 39px;color:var(--muted);font-size:12.5px;line-height:1.7}
 #nextBox{margin-top:8px;font-size:14px;overflow-wrap:anywhere}
 #nextDetail{margin-top:12px}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
 summary{cursor:pointer;font-weight:650}
 details>div,details>.detail-body{margin-top:10px}
-label{display:block;font-size:12px;color:var(--muted);margin:6px 0 3px}
-input,textarea,select{width:100%;padding:7px 9px;border:1px solid var(--line);background:var(--bg);border-radius:7px;min-width:0}
-textarea{min-height:90px;resize:vertical}
-.fields{display:grid;gap:7px;grid-template-columns:repeat(auto-fit,minmax(100px,1fr))}
-.actions{margin-top:11px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:12px;margin-top:12px}
 figure{margin:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;min-width:0}
 figure video,figure img{width:100%;display:block;background:#1a2130;aspect-ratio:16/9;object-fit:contain}
 figure audio{width:100%;display:block}
 figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
+#media{margin-top:12px}
+.asset-stage{border:1px solid var(--line);border-radius:10px;background:var(--bg);margin-top:12px;overflow:hidden}
+.asset-stage>summary{display:flex;align-items:center;gap:8px;padding:10px 12px;font-weight:650;list-style:none;cursor:pointer}
+.asset-stage>summary::-webkit-details-marker{display:none}
+.asset-stage>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease}
+.asset-stage[open]>summary::before{transform:rotate(90deg)}
+.asset-stage-body{padding:2px 12px 12px}
+.asset-group{margin-top:10px}
+.asset-group h3{font-size:12px;color:var(--muted);font-weight:650;margin:0 0 6px;display:flex;gap:6px;align-items:center}
+.asset-group .grid{margin-top:0}
 .script-preview{overflow:auto;overflow-wrap:anywhere;margin-top:10px}
 .script-preview h1,.script-preview h2,.script-preview h3,.script-preview h4{margin:1em 0 .35em}
 .script-preview p{margin:.6em 0}
@@ -70,7 +85,7 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 .shot-index{display:grid;gap:6px;padding-left:1.5em}
 .shot-index button{text-align:left}
 #scriptDetails{margin-top:18px;padding-top:12px;border-top:1px solid var(--line)}
-@media(max-width:680px){.overview{grid-template-columns:1fr}.toolbar{margin-top:7px}}
+@media(max-width:680px){.toolbar{margin-top:7px}}
 </style>
 </head>
 <body>
@@ -91,48 +106,23 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     <div class="stack">
       <section class="card">
         <div class="section-head"><h2>下一步</h2><span id="currentStage" class="pill">等待项目</span></div>
-        <p id="nextBox" class="muted">选择项目后查看当前任务。</p>
+        <p id="nextBox" class="muted">在 MiniMax Code 对话中新建或打开视频项目后，这里会显示当前任务。</p>
         <div class="row actions"><button id="runWorkers" class="primary" hidden>运行后台步骤</button><button id="reviewNow" hidden>查看待审内容</button><button id="toChat" hidden>发到 MiniMax Code 对话</button><span id="job" class="muted" role="status"></span></div>
         <details id="nextDetail" hidden><summary>工单详情</summary><pre id="nextRaw"></pre></details>
       </section>
       <section class="card">
         <div class="section-head"><h2>制作进度</h2><span id="progressCount" class="muted"></span></div>
         <p id="budget">尚无项目数据</p>
-        <progress id="progressBar" aria-label="已完成制作步骤" value="0" max="1" hidden></progress>
-        <details id="allSteps" hidden><summary>查看全部步骤</summary><ul id="steps"></ul></details>
+        <div id="progressWrap" class="progress-wrap" hidden>
+          <div class="progress-track" id="progressBar" role="progressbar" aria-label="已完成制作步骤" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progressFill"></div></div>
+          <span id="progressPercent" class="progress-percent">0%</span>
+        </div>
+        <details id="allSteps" class="progress-details" hidden>
+          <summary>展开进度详情</summary>
+          <ol id="steps" class="step-list"></ol>
+        </details>
       </section>
     </div>
-    <aside class="stack" aria-label="项目管理">
-      <details class="card" id="projectSettings"><summary>项目与引擎</summary>
-        <div><p id="workspaceState" class="muted">正在识别工作区…</p>
-        <label for="projectDir">项目目录</label><div class="row"><input id="projectDir" autocomplete="off"><button id="switchProject">切换项目</button></div>
-        <label for="engineDir">引擎目录（含 dist/）</label><div class="row"><input id="engineDir" autocomplete="off"><button id="saveEngine">应用引擎</button></div></div>
-      </details>
-      <details class="card"><summary>新建项目</summary>
-        <div><label for="newDir">项目目录</label><input id="newDir" placeholder="例如 D:/videos/demo">
-        <label for="newId">项目 ID</label><input id="newId" placeholder="例如 demo">
-        <label for="newTitle">标题</label><input id="newTitle">
-        <div class="fields">
-          <div><label for="newBudget">预算上限</label><input id="newBudget" type="number" value="50" min="1"></div>
-          <div><label for="newRatio">画幅</label><select id="newRatio"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
-          <div><label for="newResolution">分辨率</label><select id="newResolution"><option>480P</option><option selected>768P</option><option>2K</option></select></div>
-        </div>
-        <label for="newBrief">创意简报</label><textarea id="newBrief"></textarea><button id="createProject" class="primary actions">创建项目</button></div>
-      </details>
-      <details class="card" id="explicitRequests"><summary>本地插帧（需明确要求）</summary>
-        <div><p class="muted">插帧默认不执行，只有在这里明确申请后才会跑。</p>
-        <label for="interpolateShots">镜头（可多选）</label><select id="interpolateShots" multiple size="4"></select>
-        <label for="interpolateMultiplier">倍率</label>
-        <select id="interpolateMultiplier"><option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option></select>
-        <label class="row" for="interpolateMaster"><input type="checkbox" id="interpolateMaster" style="width:auto"> 成片母版</label>
-        <p id="interpolateState" class="muted">尚未申请插帧。</p>
-        <button id="requestInterpolate" class="actions">申请插帧</button></div>
-      </details>
-      <details class="card"><summary>导入剧本</summary>
-        <div><label for="scriptText">剧本内容（YAML 或 JSON）</label><textarea id="scriptText"></textarea>
-        <button id="importScript" class="actions">导入剧本</button></div>
-      </details>
-    </aside>
   </div>
   <section id="script" class="card" role="tabpanel" aria-labelledby="scriptTab" hidden>
     <div class="section-head">
@@ -150,7 +140,7 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     <details id="scriptDetails" hidden><summary>制作参数与参考</summary><div id="scriptDetailDoc" class="script-preview"></div></details>
   </section>
   <section id="assets" class="card" role="tabpanel" aria-labelledby="assetsTab" hidden>
-    <h2>项目素材</h2><div id="media" class="grid"></div>
+    <h2>项目素材</h2><div id="media">选择项目后查看素材。</div>
   </section>
 </main>
 <script type="module" src="/app.js"></script>

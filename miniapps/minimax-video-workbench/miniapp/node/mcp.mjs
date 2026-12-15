@@ -3,7 +3,32 @@ import { approvalTool, applyApprovalTool } from './approvals.mjs';
 
 const PROTOCOL = '2025-06-18';
 
-/** Managed MCP: ticket tools only. Human approval is never exposed to the Agent. */
+/** Always-available tool so the Agent can configure the engine directory without a page form. */
+export const engineTool = {
+  name: 'mvw_configure_engine',
+  description: 'Validate and save the local workflow engine directory (the folder containing dist/index.js) for the video workbench. Use when the workbench reports the engine is not ready or the user asks to change the workflow repository path.',
+  inputSchema: {
+    type: 'object', required: ['engineDir'], additionalProperties: false,
+    properties: { engineDir: { type: 'string', minLength: 1 } },
+  },
+};
+
+/** Explicit local post-processing gate, exposed to the Agent instead of a page form. */
+export const interpolationTool = {
+  name: 'mvw_request_interpolate',
+  description: 'Record an explicit user request to frame-interpolate specific shots and/or the master with local ComfyUI RIFE. Call only after the user explicitly asks for frame interpolation in this conversation. This records the request and unlocks the gated interpolate stage; it does not run the worker immediately.',
+  inputSchema: {
+    type: 'object', required: ['projectDir'], additionalProperties: false,
+    properties: {
+      projectDir: { type: 'string', minLength: 1 },
+      shotIds: { type: 'array', items: { type: 'string', minLength: 1 }, default: [] },
+      master: { type: 'boolean', default: false },
+      multiplier: { type: 'integer', enum: [2, 3, 4], default: 2 },
+    },
+  },
+};
+
+/** Managed MCP: ticket tools plus explicit requests. Human approvals stay behind the prepared request flow. */
 export function mcpTools(module) {
   const allowed = new Set(module.operations.filter(operation => MCP_COMMANDS.includes(operation.command)).map(item => item.name));
   return module.toolDefinitions()
@@ -21,7 +46,7 @@ function requireProjectDir(args) {
   return projectDir;
 }
 
-export function createMcpHandler({ getEngine, approvals, getVersion }) {
+export function createMcpHandler({ getEngine, approvals, getVersion, configureEngine, onProjectCreated }) {
   return async function handleMcp(request, response) {
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -52,12 +77,25 @@ export function createMcpHandler({ getEngine, approvals, getVersion }) {
       case 'ping': return ok({});
       case 'tools/list': {
         const engine = await getEngine().catch(() => null);
-        return ok({ tools: engine ? [...mcpTools(engine.module), approvalTool, applyApprovalTool] : [] });
+        const tools = engine
+          ? [...mcpTools(engine.module), approvalTool, applyApprovalTool, interpolationTool, engineTool]
+          : [engineTool];
+        return ok({ tools });
       }
       case 'tools/call': {
         const name = message.params?.name;
         try {
           const args = { ...(message.params?.arguments ?? {}) };
+          if (name === engineTool.name) {
+            if (typeof configureEngine !== 'function') {
+              const error = new Error('当前工作台不支持从对话配置引擎'); error.code = 'COMMAND_NOT_ALLOWED'; throw error;
+            }
+            const engineDir = typeof args.engineDir === 'string' ? args.engineDir.trim() : '';
+            if (!engineDir) { const error = new Error('engineDir 不能为空'); error.code = 'INVALID_INPUT'; throw error; }
+            const result = await configureEngine(engineDir);
+            return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, status: 'configured', ...result,
+              message: '工作流引擎已配置并验证，重新获取工具列表后即可使用工单工具。' }) }] });
+          }
           if (name === approvalTool.name) {
             const request = await approvals.propose(args);
             return ok({ content: [{ type: 'text', text: JSON.stringify({
@@ -73,10 +111,30 @@ export function createMcpHandler({ getEngine, approvals, getVersion }) {
             return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, ...result }) }] });
           }
           const engine = await getEngine();
+          if (name === interpolationTool.name) {
+            const projectDir = requireProjectDir(args);
+            const shotIds = Array.isArray(args.shotIds)
+              ? args.shotIds.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()) : [];
+            const master = args.master === true;
+            const multiplier = args.multiplier ?? 2;
+            if (!shotIds.length && !master) {
+              const error = new Error('请至少指定一个镜头或选择成片母版'); error.code = 'INVALID_INPUT'; throw error;
+            }
+            if (![2, 3, 4].includes(multiplier)) {
+              const error = new Error('插帧倍率仅支持 2、3 或 4'); error.code = 'INVALID_INPUT'; throw error;
+            }
+            const result = await runOperation(engine, 'human-decide', {
+              projectDir, decision: { type: 'request_interpolate', shotIds, master, multiplier },
+            }, ['human-decide']);
+            return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, status: 'requested', result }) }] });
+          }
           const operation = engine.module.operations.find(item => item.name === name);
           if (!operation || !MCP_COMMANDS.includes(operation.command)) throw new Error('未知或未授权的工具：' + name);
           args.projectDir = requireProjectDir(args);
           const result = await runOperation(engine, operation.command, args, MCP_COMMANDS);
+          if (operation.command === 'project-init' && typeof onProjectCreated === 'function') {
+            try { await onProjectCreated(args.projectDir); } catch { /* binding an open workbench is best effort */ }
+          }
           return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, result }) }] });
         } catch (error) {
           return ok({ isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: errorPayload(error) }) }] });

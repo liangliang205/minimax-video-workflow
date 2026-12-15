@@ -11,6 +11,7 @@ import { parseRange, resolveInside } from '../miniapp/node/paths.mjs';
 import { renderMarkdown } from '../miniapp/client/markdown.mjs';
 import { splitDirectorScript, reviewSectionForStage } from '../miniapp/client/director-review.mjs';
 import { DEFAULT_ENGINE_DIR, loadEngine } from '../miniapp/node/engine.mjs';
+import { classifyAsset, groupAssets } from '../miniapp/client/media-groups.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = join(here, '..', '..');
@@ -65,7 +66,7 @@ function mockEngine(options = {}) {
     if (command === 'next') return { code: 'TICKET_READY', ticket: { ticketId: 'ticket-1', role: project.stage } };
     if (command === 'import-script') { project.stage = 'script_checkpoint'; project.revision++; return { code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status(dir) }; }
     if (command === 'human-decide') {
-      if (args.expectedSerial !== project.revision) throw Object.assign(new Error('changed checkpoint'), { code: 'APPROVAL_STALE' });
+      if (args.expectedSerial !== undefined && args.expectedSerial !== project.revision) throw Object.assign(new Error('changed checkpoint'), { code: 'APPROVAL_STALE' });
       project.decisions.push(args.decision);
       project.stage = 'references_author';
       return status(dir);
@@ -123,9 +124,14 @@ test('page and static assets are served by the plugin backend', async () => {
   assert.match(html, /视频制作工作台/);
   assert.match(html, /role="tablist"/);
   assert.doesNotMatch(html, /approveRequest|rejectRequest|data-decision/);
+  assert.doesNotMatch(html, /projectSettings|newDir|scriptText|interpolateShots|engineDir|本地插帧|新建项目|导入剧本|项目与引擎/);
+  assert.match(html, /id="progressBar"/);
+  assert.match(html, /id="progressFill"/);
+  assert.match(html, /id="allSteps" class="progress-details"/);
   assert.equal((await fetch(base + '/app.js')).status, 200);
   assert.equal((await fetch(base + '/markdown.mjs')).status, 200);
   assert.equal((await fetch(base + '/director-review.mjs')).status, 200);
+  assert.equal((await fetch(base + '/media-groups.mjs')).status, 200);
   await close();
 });
 
@@ -168,6 +174,8 @@ test('managed MCP exposes prepared approvals without the unrestricted decision t
   assert.ok(!names.includes('mvw_human_decide'));
   assert.ok(names.includes('mvw_request_approval'));
   assert.ok(names.includes('mvw_apply_approval'));
+  assert.ok(names.includes('mvw_request_interpolate'));
+  assert.ok(names.includes('mvw_configure_engine'));
 
   const blocked = await call(base, '/mcp/video-workbench', {
     jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'mvw_human_decide', arguments: { decision: { type: 'release' } } },
@@ -221,12 +229,13 @@ test('prepared chat approvals support cancellation and reject stale or repeated 
   assert.deepEqual(engine.projects.get(projectDir).decisions, [{ type: 'approve_script' }]);
 });
 
-test('explicit interpolation requests are recorded from the page and refuse other decisions', async () => {
+test('explicit interpolation requests are recorded from the page and refuse other decisions', async t => {
   const engine = mockEngine();
   const { base, dataDir, close } = await boot(engine.module);
+  t.after(close);
   const projectDir = join(dataDir, 'interp-demo');
   await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'interp-demo' } } });
-  assert.match(await (await fetch(base + '/workbench')).text(), /本地插帧/);
+  assert.doesNotMatch(await (await fetch(base + '/workbench')).text(), /本地插帧/);
 
   const refused = await call(base, '/api/explicit-request', { decision: { type: 'approve_script' } });
   assert.equal(refused.status, 400);
@@ -240,7 +249,34 @@ test('explicit interpolation requests are recorded from the page and refuse othe
   const stale = await call(base, '/api/explicit-request', { decision, expectedSerial: status.body.result.serial + 5 });
   assert.equal(stale.status, 409);
   assert.deepEqual(engine.projects.get(projectDir).decisions, [decision]);
+
+  const viaMcp = await callMcpTool(base, 'mvw_request_interpolate', { projectDir, shotIds: ['shot_01'], master: true, multiplier: 3 });
+  assert.equal(viaMcp.status, 'requested');
+  assert.deepEqual(engine.projects.get(projectDir).decisions.at(-1), { type: 'request_interpolate', shotIds: ['shot_01'], master: true, multiplier: 3 });
+  const empty = await callMcpTool(base, 'mvw_request_interpolate', { projectDir });
+  assert.equal(empty.error.code, 'INVALID_INPUT');
   await close();
+});
+
+test('assets are grouped by production stage and then by media type', () => {
+  const assets = [
+    { id: 'anchor-hero-r1', kind: 'anchor', localPath: 'assets/anchors/hero.png' },
+    { id: 'shot-shot_01-1', kind: 'shot', localPath: 'assets/shots/shot_01.mp4' },
+    { id: 'shot-shot_01-1-frame-1', kind: 'keyframe', localPath: 'assets/shots/f1.png' },
+    { id: 'narration-r1', kind: 'voiceover', localPath: 'assets/audio/voice.wav' },
+    { id: 'bgm-r1', kind: 'music', localPath: 'assets/audio/bgm.wav' },
+    { id: 'subtitles-r1', kind: 'subtitle', localPath: 'assets/audio/subtitles.json' },
+    { id: 'master-r1', kind: 'master', localPath: 'exports/master.mp4' },
+    { id: 'master-r1-x2', kind: 'interpolated', derivedFrom: 'master-r1', localPath: 'exports/history/master-x2-r1.mp4' },
+    { id: 'misc', kind: 'other', localPath: 'notes/readme.txt' },
+  ];
+  assert.deepEqual(classifyAsset(assets[0]), { stage: 'references', type: 'image' });
+  assert.deepEqual(classifyAsset(assets[1]), { stage: 'shots', type: 'video' });
+  assert.deepEqual(classifyAsset(assets[7]), { stage: 'masters', type: 'video' });
+  const stages = groupAssets(assets).filter(stage => stage.count);
+  assert.deepEqual(stages.map(stage => [stage.id, stage.count]), [['references', 1], ['shots', 2], ['audio', 3], ['masters', 2], ['other', 1]]);
+  const audio = stages.find(stage => stage.id === 'audio');
+  assert.deepEqual(audio.types.get('audio').map(asset => asset.id), ['narration-r1', 'bgm-r1', 'subtitles-r1']);
 });
 
 test('director Markdown renders tables and checklists and treats raw markup as text', () => {
@@ -453,7 +489,7 @@ test('package directory and zip contain every declared artifact', async () => {
   const zip = join(repo, 'miniapps', 'dist', sourceManifest.name + '-' + sourceManifest.version + '.zip');
   if (!existsSync(zip)) return; // run `node scripts/build-miniapp.mjs` first
   for (const file of ['.minimax-plugin/plugin.json', 'package.json', 'servers.mcp.json', 'miniapp/miniapp.json',
-    'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs',
+    'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs', 'miniapp/client/media-groups.mjs',
     'miniapp/node/server.mjs', 'miniapp/node/mcp.mjs', 'miniapp/node/approvals.mjs',
     'skills/minimax-video-workbench/SKILL.md', 'skills/minimax-video-workbench/references/minimax-capabilities.md',
     'skills/minimax-video-workbench/references/production.md', 'skills/minimax-video-workbench/references/review.md', 'icon.png']) {
@@ -475,6 +511,39 @@ test('package directory and zip contain every declared artifact', async () => {
     'miniapp/node/server.mjs', 'servers.mcp.json', 'skills/minimax-video-workbench/SKILL.md']) {
     assert.match(listing.stdout.replace(/\\/g, '/'), new RegExp(entry.replace(/[./]/g, '\\$&')));
   }
+});
+
+test('workbench auto-discovers the latest project inside the workspace and binds MCP-created projects', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const workspace = await mkdtemp(join(tmpdir(), 'mvw-workspace-'));
+  t.after(async () => { await rm(workspace, { recursive: true, force: true }); await close(); });
+  await mkdir(join(workspace, 'projects', 'demo'), { recursive: true });
+  await writeFile(join(workspace, 'projects', 'demo', 'project.yaml'), 'project_id: demo\n');
+  const headers = wsHeaders(workspace);
+  const settings = await call(base, '/api/settings', undefined, headers);
+  assert.equal(settings.body.projectDir, join(workspace, 'projects', 'demo'));
+
+  const other = join(workspace, 'projects', 'second');
+  const created = await callMcpTool(base, 'mvw_project_init', {
+    projectDir: other, project: { project_id: 'second', resolution: '768P', aspectRatio: '16:9', budgetCap: 20, initMode: 'm4_default' },
+  });
+  assert.equal(created.ok, true);
+  assert.equal((await call(base, '/api/settings', undefined, headers)).body.projectDir, other);
+  await rm(workspace, { recursive: true, force: true });
+  await close();
+});
+
+test('the Agent can configure the engine directory over MCP without a page form', async () => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const list = await call(base, '/mcp/video-workbench', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.ok(list.body.result.tools.some(tool => tool.name === 'mvw_configure_engine'));
+  const configured = await callMcpTool(base, 'mvw_configure_engine', { engineDir: 'D:/engine' });
+  assert.equal(configured.status, 'configured');
+  assert.equal(configured.engineDir, 'D:/engine');
+  assert.equal((await call(base, '/api/settings')).body.engineDir, 'D:/engine');
+  await close();
 });
 
 test('engine directory is never hardcoded and missing configuration is reported', async t => {

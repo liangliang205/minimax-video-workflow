@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { DEFAULT_ENGINE_DIR, PAGE_COMMANDS, clearEngineCache, errorPayload, loadEngine, runOperation } from './engine.mjs';
 import { createMcpHandler } from './mcp.mjs';
 import { createApprovals } from './approvals.mjs';
@@ -16,6 +16,32 @@ const WORKSPACE_HEADER = 'x-mvw-workspace';
 /** Bindings of an unidentified workspace live in memory only and are never written to disk. */
 const EPHEMERAL_PREFIX = 'ephemeral:';
 const DEFAULT_WORKSPACE = 'default';
+const DISCOVERY_SKIP = new Set(['node_modules', '.git', 'assets', 'shots', 'ledger', 'exports', 'source']);
+
+/** Find the most recently modified video project (a directory holding project.yaml) inside a workspace. */
+export async function discoverWorkspaceProject(rootDir) {
+  const found = [];
+  async function visit(dir, depth) {
+    let info;
+    try { info = await stat(dir); } catch { return; }
+    if (!info.isDirectory()) return;
+    try {
+      const projectFile = await stat(join(dir, 'project.yaml'));
+      if (projectFile.isFile()) found.push({ dir: resolve(dir), mtime: projectFile.mtimeMs });
+    } catch { /* no project.yaml here */ }
+    if (depth >= 2) return;
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || DISCOVERY_SKIP.has(entry.name) || entry.name.startsWith('.')) continue;
+      await visit(join(dir, entry.name), depth + 1);
+    }
+  }
+  await visit(rootDir, 0);
+  found.sort((left, right) => right.mtime - left.mtime);
+  if (!found[0]) return null;
+  try { return await realpath(found[0].dir); } catch { return found[0].dir; }
+}
 
 async function readJsonBody(request, limit = 4 * 1024 * 1024) {
   let bytes = 0;
@@ -59,6 +85,8 @@ export function createRequestHandler(context, deps = {}) {
   const jobs = new Map();
   /** Workspace bindings that must not outlive this process. */
   const memoryProjects = new Map();
+  /** Workspaces that have opened the workbench in this process; used to bind projects created through MCP. */
+  const knownWorkspaces = new Set();
 
   async function init() {
     await mkdir(context.dataDir, { recursive: true });
@@ -109,13 +137,40 @@ export function createRequestHandler(context, deps = {}) {
     return projectDir;
   }
 
+  /** Persist an engine directory picked by the Agent through MCP (the page exposes no form for it). */
+  async function configureEngine(engineDir) {
+    const next = typeof engineDir === 'string' ? engineDir.trim() : '';
+    if (!next) { const error = new Error('引擎目录不能为空'); error.code = 'INVALID_INPUT'; throw error; }
+    if (!deps.engineModule) await load(next);
+    settings.engineDir = next;
+    clearEngineCache();
+    await persist();
+    return { engineDir: next };
+  }
+
+  /** Bind a project created through MCP to a workspace that has the workbench open. */
+  async function bindKnownWorkspaceFor(projectDir) {
+    const target = resolve(projectDir);
+    for (const key of knownWorkspaces) {
+      if (key.startsWith(EPHEMERAL_PREFIX)) continue;
+      const rel = relative(resolve(key), target);
+      if (!rel.startsWith('..') && !isAbsolute(rel)) { await bindProject(key, projectDir); return; }
+    }
+    const unbound = [...knownWorkspaces].filter(key => !key.startsWith(EPHEMERAL_PREFIX) && !projectFor(key));
+    if (unbound.length === 1) await bindProject(unbound[0], projectDir);
+  }
+
   const approvals = createApprovals({ getEngine, getEngineDir: () => settings.engineDir });
-  const handleMcp = createMcpHandler({ getEngine, approvals, getVersion: () => version });
+  const handleMcp = createMcpHandler({
+    getEngine, approvals, getVersion: () => version,
+    configureEngine, onProjectCreated: bindKnownWorkspaceFor,
+  });
 
   function pageWorkspace(request, url) {
     const header = request.headers[WORKSPACE_HEADER];
     const key = workspaceKey(decodeWorkspaceHeader(header) ?? url.searchParams.get('workspace'));
     if (!key) { const error = new Error('缺少工作区标识'); error.code = 'INVALID_INPUT'; throw error; }
+    knownWorkspaces.add(key);
     return key;
   }
 
@@ -130,7 +185,7 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client/index.html')));
       return;
     }
-    if (request.method === 'GET' && ['/app.js', '/markdown.mjs', '/director-review.mjs'].includes(path)) {
+    if (request.method === 'GET' && ['/app.js', '/markdown.mjs', '/director-review.mjs', '/media-groups.mjs'].includes(path)) {
       response.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;
@@ -146,8 +201,13 @@ export function createRequestHandler(context, deps = {}) {
       try { engine = await getEngine(); engineReady = true; } catch (error) { engineError = errorPayload(error); }
       const generationMode = engine?.generationMode ?? null;
       const configuredGenerationMode = engine?.configuredGenerationMode ?? null;
+      let projectDir = projectFor(workspace);
+      if (!projectDir && !workspace.startsWith(EPHEMERAL_PREFIX)) {
+        const discovered = await discoverWorkspaceProject(workspace);
+        if (discovered) { await bindProject(workspace, discovered); projectDir = discovered; }
+      }
       return json(response, 200, {
-        engineDir: settings.engineDir, projectDir: projectFor(workspace),
+        engineDir: settings.engineDir, projectDir,
         workspace: { key: workspace, persistent: !workspace.startsWith(EPHEMERAL_PREFIX) },
         engineReady, engineError, generationMode, configuredGenerationMode,
         generationModeOverridden: Boolean(engineReady && generationMode && configuredGenerationMode && configuredGenerationMode !== generationMode),
@@ -235,8 +295,8 @@ export function createRequestHandler(context, deps = {}) {
       const file = await resolveInside(projectDir, MANIFEST).catch(() => null);
       if (!file) return json(response, 200, { assets: [] });
       const manifest = JSON.parse(await readFile(file.path, 'utf8'));
-      const assets = Object.values(manifest.assets ?? {}).map(({ id, kind, localPath, bytes, createdAt, metadata }) =>
-        ({ id, kind, localPath, bytes, createdAt, metadata }));
+      const assets = Object.values(manifest.assets ?? {}).map(({ id, kind, localPath, derivedFrom, bytes, createdAt, metadata }) =>
+        ({ id, kind, localPath, derivedFrom, bytes, createdAt, metadata }));
       return json(response, 200, { assets });
     }
     if (request.method === 'GET' && path === '/api/script') {
