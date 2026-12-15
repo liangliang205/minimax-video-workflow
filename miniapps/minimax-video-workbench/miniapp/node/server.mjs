@@ -142,11 +142,15 @@ export function createRequestHandler(context, deps = {}) {
     if (request.method === 'GET' && path === '/api/settings') {
       let engineReady = false;
       let engineError = null;
-      try { await getEngine(); engineReady = true; } catch (error) { engineError = errorPayload(error); }
+      let engine = null;
+      try { engine = await getEngine(); engineReady = true; } catch (error) { engineError = errorPayload(error); }
+      const generationMode = engine?.generationMode ?? null;
+      const configuredGenerationMode = engine?.configuredGenerationMode ?? null;
       return json(response, 200, {
         engineDir: settings.engineDir, projectDir: projectFor(workspace),
         workspace: { key: workspace, persistent: !workspace.startsWith(EPHEMERAL_PREFIX) },
-        engineReady, engineError,
+        engineReady, engineError, generationMode, configuredGenerationMode,
+        generationModeOverridden: Boolean(engineReady && generationMode && configuredGenerationMode && configuredGenerationMode !== generationMode),
       });
     }
     if (request.method === 'POST' && path === '/api/settings') {

@@ -6,9 +6,9 @@
 
 ## 插件结构
 
-源码存放在 `miniapps/minimax-video-workbench/`。插件使用 `.minimax-plugin/plugin.json`、`package.json#mcode`、`miniapp/miniapp.json`，并分别声明 `miniapp/client/` 和 `miniapp/node/`。Node 入口导出 `start(context)`，在宿主分配的回环地址启动 HTTP 服务，返回 `dispose`。插件包含制作 Skill，及由宿主接管地址的 Streamable HTTP MCP 端点。构建产物按宿主规范提供目录与 ZIP。
+源码存放在 `miniapps/minimax-video-workbench/`。插件使用 `.minimax-plugin/plugin.json`、`package.json#mcode`、`miniapp/miniapp.json`，并分别声明 `miniapp/client/` 和 `miniapp/node/`。Node 入口导出 `start(context)`，在宿主分配的回环地址启动 HTTP 服务，返回 `dispose`。插件包含制作 Skill，及由宿主接管地址的 Streamable HTTP MCP 端点（`servers.mcp.json` 中的端口 9 为占位值，宿主启动时改写为实际监听地址）。构建产物按宿主规范提供目录与 ZIP。
 
-插件运行目录由宿主管理。工作台绑定现有工作流安装目录并从其 `dist/` 载入引擎。构建不复制模型、素材、账户密钥或 `node_modules`。本机安装可预填引擎目录。用户选中的项目目录保存到宿主提供的 `dataDir`。
+插件运行目录由宿主管理。工作台绑定现有工作流安装目录并从其 `dist/` 载入引擎。构建不复制模型、素材、账户密钥或 `node_modules`。本机安装可在页面填写引擎目录，或通过 `MVW_ENGINE_DIR` 指定，代码中不预置任何本机路径。用户选中的项目目录保存到宿主提供的 `dataDir`。
 
 ## 工作台与操作边界
 
@@ -24,7 +24,7 @@ Agent 通过托管 MCP 读取当前项目、领取和提交工单、推进后台
 
 ## 验收
 
-工作台固定使用宿主模式。外部生成步骤返回 `host_media` 工单，由当前 MiniMax Code 会话调用实际可用的工具，或交回已有文件。付费生成先由用户在原生对话确认，再领取工单。引擎验证本地文件、更新状态，并完成本地质检、混音和合成。
+工作台固定使用宿主模式；`providers.yaml` 显式写入 `generationMode: platform` 时页面会提示该设置仅对独立 CLI/MCP 生效，工作台不会静默切换。外部生成步骤返回 `host_media` 工单，由当前 MiniMax Code 会话调用实际可用的工具，或交回已有文件。付费生成先由用户在原生对话确认，再领取工单。引擎验证本地文件、更新状态，并完成本地质检、混音和合成。
 
 1. 四条原有零付费命令继续通过，包括类型检查、单元测试、构建和本地 smoke。
 2. 插件清单、声明、静态页面、Node 入口、MCP 声明和 Skill 均出现在打包目录与 ZIP。

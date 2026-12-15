@@ -2,14 +2,20 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/** Prefilled engine directory for this machine; overridable from the page and by MVW_ENGINE_DIR. */
-export const DEFAULT_ENGINE_DIR = process.env.MVW_ENGINE_DIR ?? 'D:/minimax_video_workflow';
+/** Optional prefilled engine directory from the environment; a directory saved from the page takes precedence. */
+export const DEFAULT_ENGINE_DIR = process.env.MVW_ENGINE_DIR?.trim() ?? '';
 
 const cache = new Map();
 
 /** Load the workflow engine from `<engineDir>/dist` and build an orchestrator with the local provider config. */
 export async function loadEngine(engineDir, injected) {
-  const dir = resolve(engineDir || DEFAULT_ENGINE_DIR);
+  const raw = (engineDir || DEFAULT_ENGINE_DIR || '').trim();
+  if (!raw && !injected) {
+    const error = new Error('尚未配置工作流引擎目录：请在页面「项目与引擎」填写工作流仓库目录，或设置 MVW_ENGINE_DIR');
+    error.code = 'ENGINE_NOT_FOUND';
+    throw error;
+  }
+  const dir = raw ? resolve(raw) : resolve('.');
   if (cache.has(dir)) return cache.get(dir);
   const entry = join(dir, 'dist', 'index.js');
   if (!injected && !existsSync(entry)) {
@@ -22,7 +28,13 @@ export async function loadEngine(engineDir, injected) {
   const example = join(dir, 'config', 'providers.example.yaml');
   const configured = process.env.MVW_PROVIDER_CONFIG ?? (existsSync(local) ? local : existsSync(example) ? example : undefined);
   const config = module.loadConfig(configured);
-  const engine = { module, orchestrator: new module.Orchestrator({ ...config, generationMode: 'host' }), dir, configPath: configured };
+  // The workbench only drives host tickets. Keep that explicit and tell the page when providers.yaml asked for platform mode.
+  const configuredGenerationMode = config.generationMode ?? 'host';
+  const engine = {
+    module,
+    orchestrator: new module.Orchestrator({ ...config, generationMode: 'host' }),
+    dir, configPath: configured, generationMode: 'host', configuredGenerationMode,
+  };
   cache.set(dir, engine);
   return engine;
 }

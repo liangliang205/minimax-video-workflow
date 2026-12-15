@@ -75,7 +75,7 @@ D:\minimax_video_workflow\
 │  ├─ print-host-config.mjs          # Prints MiniMax Code MCP / skill registration snippet
 │  └─ smoke-local-config.mjs         # Zero-spend local verifier (adapters --dry-run + synthetic FFmpeg test)
 ├─ src/
-│  ├─ schemas/                       # project.ts, script.ts, providers.ts, asset-manifest.ts, ledger.ts, ticket.ts
+│  ├─ schemas/                       # project.ts, script.ts, providers.ts, asset-manifest.ts, ledger.ts
 │  ├─ init-stage/                    # plan-audit.ts (5-dim audit), doc-renderer.ts (script.md + preview.html), dirty-check.ts
 │  ├─ storage/                       # fs-store.ts, git.ts, asset-manifest.ts, knowledge-base.ts
 │  ├─ guards/                        # spend-guard.ts, prompt-gate.ts, explicit-gate.ts, feedback-sync.ts

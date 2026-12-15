@@ -84,6 +84,9 @@ async function loadSettings() {
   $('projectState').title = projectDir;
   if (!projectDir || !settings.engineReady) $('projectSettings').open = true;
   if (settings.engineError) notice('引擎错误：' + settings.engineError.message);
+  else if (settings.generationModeOverridden) {
+    notice('providers.yaml 设置了 generationMode: platform；工作台固定使用宿主模式，直连平台请改用 mvw CLI 或独立 MCP。');
+  }
   return settings;
 }
 

@@ -50,11 +50,13 @@ Agent 先只读检查本机现有软件、项目目录和配置，再按用户�
 
 发现缺项时，请先在 MiniMax Code 会话中向用户申请批准，列出软件、模型或包、版本或下载来源、目的、安装路径和需要的权限。使用宿主的批准提示或让用户在对话中明确同意。**收到明确批准后再执行对应的下载、克隆、依赖安装、模型拉取或升级。** 涉及修改系统 PATH、管理员权限或自动下载模型的安装脚本时，把这些操作一起列入批准请求。未获批准的项目标为待处理。
 
-按批准范围准备好仓库后，在仓库根目录运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，在工作台填写引擎目录，确认显示「引擎就绪」。引擎路径也可通过 `MVW_ENGINE_DIR` 配置。本机供应商配置可从 `config/providers.example.yaml` 复制为 `config/providers.yaml`，按需填入已安装的工具路径。插件运行目录由宿主管理，各工作区的项目绑定保存在宿主提供的 `dataDir/settings.json` 的 `projects` 映射里（见「工作区隔离」）。
+按批准范围准备好仓库后，在仓库根目录运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，在工作台「项目与引擎」填写工作流仓库目录，确认显示「引擎就绪」。工作台不预置任何本机路径；也可以先设置环境变量 `MVW_ENGINE_DIR` 作为默认值。本机供应商配置可从 `config/providers.example.yaml` 复制为 `config/providers.yaml`，按需填入已安装的工具路径。插件运行目录由宿主管理，各工作区的项目绑定保存在宿主提供的 `dataDir/settings.json` 的 `projects` 映射里（见「工作区隔离」）。
 
 用 `node scripts/smoke-local-config.mjs` 做零付费检查。端到端测试中的 MiniMax HTTP 和 CLI 全部使用 mock。
 
-宿主模式在镜头质检时会把本地归档视频与质检帧交给 MiniMax Code 会话审阅。单独使用项目 CLI 或 MCP 并希望直接调用平台时，可以在项目配置里显式选择 `generationMode: platform`，再按该渠道配置凭据。
+宿主模式在镜头质检时会把本地归档视频与质检帧交给 MiniMax Code 会话审阅。工作台固定以宿主模式驱动工单；如果 `providers.yaml` 显式写了 `generationMode: platform`，页面会提示该设置只在独立 CLI 或 MCP 中生效。单独使用项目 CLI 或 MCP 并希望直接调用平台时，可在项目配置里显式选择 `generationMode: platform`，再按该渠道配置凭据。
+
+插件包内的 `servers.mcp.json` 使用占位端口 `9` 和路径 `/mcp/video-workbench`，由宿主在启动时改写为实际监听地址，无需手工修改。
 
 ## 本地测试
 

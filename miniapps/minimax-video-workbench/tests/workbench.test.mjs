@@ -10,6 +10,7 @@ import { createRequestHandler } from '../miniapp/node/server.mjs';
 import { parseRange, resolveInside } from '../miniapp/node/paths.mjs';
 import { renderMarkdown } from '../miniapp/client/markdown.mjs';
 import { splitDirectorScript, reviewSectionForStage } from '../miniapp/client/director-review.mjs';
+import { DEFAULT_ENGINE_DIR, loadEngine } from '../miniapp/node/engine.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = join(here, '..', '..');
@@ -85,7 +86,7 @@ async function boot(engineModule, options = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'mvw-workbench-'));
   if (options.settings) await writeFile(join(dataDir, 'settings.json'), JSON.stringify(options.settings), 'utf8');
   const context = { pluginRoot: here, dataDir, listen: { host: '127.0.0.1', port: 0 }, signal: new AbortController().signal, logger: { info() {} } };
-  const app = createRequestHandler(context, { engineModule, loadEngine: async () => ({ module: engineModule, orchestrator: {} }) });
+  const app = createRequestHandler(context, { engineModule, loadEngine: options.loadEngine ?? (async () => ({ module: engineModule, orchestrator: {} })) });
   await app.init();
   const server = createServer((request, response) => { void app.handle(request, response); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -474,4 +475,26 @@ test('package directory and zip contain every declared artifact', async () => {
     'miniapp/node/server.mjs', 'servers.mcp.json', 'skills/minimax-video-workbench/SKILL.md']) {
     assert.match(listing.stdout.replace(/\\/g, '/'), new RegExp(entry.replace(/[./]/g, '\\$&')));
   }
+});
+
+test('engine directory is never hardcoded and missing configuration is reported', async t => {
+  if (DEFAULT_ENGINE_DIR) { t.skip('MVW_ENGINE_DIR is set in this environment'); return; }
+  await assert.rejects(() => loadEngine(''), error => error.code === 'ENGINE_NOT_FOUND' && /引擎目录/.test(error.message));
+});
+
+test('settings tell the page when providers.yaml platform mode is overridden by the workbench', async () => {
+  const engine = mockEngine();
+  const overridden = await boot(engine.module, {
+    loadEngine: async () => ({ module: engine.module, orchestrator: {}, generationMode: 'host', configuredGenerationMode: 'platform' }),
+  });
+  const settings = await call(overridden.base, '/api/settings');
+  assert.equal(settings.body.generationMode, 'host');
+  assert.equal(settings.body.configuredGenerationMode, 'platform');
+  assert.equal(settings.body.generationModeOverridden, true);
+  await overridden.close();
+
+  const plain = await boot(engine.module);
+  const defaults = await call(plain.base, '/api/settings');
+  assert.equal(defaults.body.generationModeOverridden, false);
+  await plain.close();
 });
