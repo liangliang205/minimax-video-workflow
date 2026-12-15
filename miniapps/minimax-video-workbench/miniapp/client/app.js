@@ -99,7 +99,8 @@ async function loadSettings() {
 
 function renderStatus(status) {
   lastStatus = status;
-  $('budget').textContent = '预估花费 ' + status.estimatedCost + ' / ' + status.budgetCap + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
+  const cap = status.budgetCap;
+  $('budget').textContent = '预估花费 ' + status.estimatedCost + (cap === null || cap === undefined ? '（未设置预算上限）' : ' / ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
   const items = status.stepsSnapshot ?? [];
   const done = items.filter(step => step.status === 'done').length;
   const total = items.length;

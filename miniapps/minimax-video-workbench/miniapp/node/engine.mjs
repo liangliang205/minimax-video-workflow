@@ -11,7 +11,7 @@ const cache = new Map();
 export async function loadEngine(engineDir, injected) {
   const raw = (engineDir || DEFAULT_ENGINE_DIR || '').trim();
   if (!raw && !injected) {
-    const error = new Error('尚未配置工作流引擎目录：请在页面「项目与引擎」填写工作流仓库目录，或设置 MVW_ENGINE_DIR');
+    const error = new Error('尚未配置工作流引擎目录：请在 MiniMax Code 对话中让 Agent 调用 mvw_configure_engine 配置工作流仓库目录，或设置 MVW_ENGINE_DIR');
     error.code = 'ENGINE_NOT_FOUND';
     throw error;
   }

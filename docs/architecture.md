@@ -50,7 +50,7 @@ flowchart TB
 
 ```mermaid
 flowchart TD
-    S0[阶段 0: 建项与 Git 初始化<br/>画幅 / 768P或2K / 预算帽 / MMX Profile] --> S1
+    S0[阶段 0: 建项与 Git 初始化<br/>画幅 / 可选预算帽 / MMX Profile] --> S1
 
     subgraph INIT_STAGE[视频制作初始阶段 - Init Stage]
         S1{剧本来源}
@@ -105,7 +105,7 @@ flowchart TD
    - 版本一致性锁（`expectedScriptRevision === script.yaml.revision`）；
    - 确定性 `jobId` 去重（`sha256(profile + canonicalArgs + sortedRefSha256s)`），同签名已存在则硬拦截；
    - 单飞文件锁（`ledger/.lock.<shotId>`），防并发重复扣费；
-   - 预算帽校验（`costs.jsonl` 累计 + 本次预估 <= `budgetCap`）；
+   - 预算帽校验（`costs.jsonl` 累计 + 本次预估 <= `budgetCap`；项目未设置 `budgetCap` 时跳过）；
    - 本地参考图存在性与格式自检。
    - CLI 超时/断连导致接单不明时，硬锁为 `status: UNKNOWN`，**绝对禁止自动重提**，必须人类核实远端任务后经 `resolve_unknown` 解锁。
 2. **真相源与运行态物理隔离 + 人机双视图同步**：`script.yaml` 是唯一机器真相源（永不写入运行状态、任务 ID、本地绝对路径），同时自动维护符合人类阅读习惯的导演分镜稿 `script.md`；引擎通过 `sha256` 脏检查识别人类对 `script.md` 的直接编辑或批注，强制先同步回 `script.yaml` 并重过五维核对，绝不静默覆盖或产生漂移。所有二进制资产统一归口 `assets/` 并登记于 `assets/manifest.json`；文本状态自动 `git commit`，大二进制自动 `.gitignore`。

@@ -16,10 +16,11 @@ export const projectSchema = z
     /** Canonical project docs are Chinese by default. */
     language: z.string().trim().min(1).default('zh-CN'),
     initMode: initModeSchema,
-    resolution: h3ResolutionSchema,
+    /** Optional project default resolution; shot resolution is chosen at the AI video prompt stage when omitted. */
+    resolution: h3ResolutionSchema.optional(),
     aspectRatio: aspectRatioSchema,
-    /** Total spend cap in the configured currency unit. */
-    budgetCap: z.number().finite().positive(),
+    /** Optional total spend cap in the configured currency unit; no cap is enforced when omitted. */
+    budgetCap: z.number().finite().positive().optional(),
     /** Safe auto-approve for QA-passing shots ONLY; never bypasses VSR/upscale/UNKNOWN. OFF by default. */
     autoApprove: z.boolean().default(false),
     /** Optional per-project default H3 video model (overrides providers.video.defaultModel). */

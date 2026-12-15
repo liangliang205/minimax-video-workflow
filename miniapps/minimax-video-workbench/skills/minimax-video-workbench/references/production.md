@@ -3,11 +3,12 @@
 ## 创意到制作
 
 - 同一个视频从片头到片尾必须使用同一旁白音色，分段生成、跨镜头和补录都沿用已确认的 `voice_id`。旁白统一标记 `role: narration`，用 `tts_voiceover` 和同一个音色锚点。角色对白用 `role: dialogue`，可单独指定音色。
-- 新项目先检查工作区和已有素材。确认目的、受众、时长、画幅、交付规格及预算。有现成剧本时走导入流程。面向已有项目，仅核对当前缺项。
+- 新项目先检查工作区和已有素材。确认目的、受众、时长、画幅和交付规格；预算上限可选，分辨率在 AI 视频生成阶段按镜头选择。有现成剧本时走导入流程。面向已有项目，仅核对当前缺项。
 - 新建项目用 `mvw_project_init`，默认目录放在当前工作区的 `projects/<project_id>` 下，页面会自动发现并绑定；导入外部剧本用 `mvw_import_script`。引擎未就绪时用 `mvw_configure_engine` 配置工作流仓库目录。
 - 用户明确要求本地插帧时，用 `mvw_request_interpolate` 登记镜头或成片母版及倍率；用户未提及不得调用。
 - 把用户已确认的创意拆为镜头、前置资产、验收点和人工关口。用工作流返回的 `stepsSnapshot` 更新宿主待办。剧本与资产确认按原生对话审批执行。
 - `TICKET_READY` 按 `role`、`aim`、`context` 和 `outputSchema` 回交。代码镜头和母版遵守工单指定的目录和时间线。遇到 `HUMAN_DOC_EDIT_DETECTED` 先回写导演稿改动，再生成新素材。
+- `video_prompt` 工单的 `context` 提供 `model`、`allowedResolutions` 与 `resolutionRequired`。项目未设默认分辨率且剧本未用 `resolution_override` 指定时，提交提示词必须带 `resolution`（`480P` / `768P` / `2K`，需受当前模型支持）；缺少分辨率会返回 `RESOLUTION_REQUIRED`。未设置预算上限的项目不做预算拦截，仍需在付费前向用户说明预估费用并取得确认。
 - `WORKER_REQUIRED` 运行工单指定的本地工序。完成后重新调用 `mvw_next`，由引擎选择下一步。
 
 ## 宿主媒体工单

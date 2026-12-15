@@ -1,7 +1,7 @@
 import { mkdirSync, existsSync } from 'node:fs';
 import { dirname, extname, relative, sep } from 'node:path';
 import type { Script, Shot } from '../schemas/script.js';
-import { H3_MODEL_MATRIX, validateVideoSpec, imageRequestSchema } from '../schemas/script.js';
+import { H3_MODEL_MATRIX, validateVideoSpec, imageRequestSchema, type H3Model } from '../schemas/script.js';
 import type { Project } from '../schemas/project.js';
 import type { Providers } from '../schemas/providers.js';
 import { registerAsset } from '../storage/asset-manifest.js';
@@ -36,6 +36,28 @@ export interface WorkerContext {
   provider: HybridProvider;
   media: MediaTools;
   config: Providers;
+}
+
+/** Effective H3 model for a shot: route override > project default > provider default. */
+export function shotVideoModel(shot: Shot, project: Project, config: Providers): H3Model {
+  return shot.video_route?.model_override ?? project.videoModel ?? config.minimax.video.defaultModel;
+}
+
+/** Effective ratio for a shot, matching the generation payload. */
+export function shotVideoRatio(shot: Shot, project: Project, model: H3Model): string {
+  const route = shot.video_route!;
+  return route.mode.startsWith('i2va_') ? 'adaptive' : route.ratio ??
+    (route.mode === 'r2va' && H3_MODEL_MATRIX[model].supportsAdaptive ? 'adaptive' : project.aspectRatio);
+}
+
+/** Resolution chosen for an H3 shot: script override > prompt-stage choice > optional project default. */
+export function shotResolution(shot: Shot, runtime: ShotRuntime | undefined, project: Project) {
+  return shot.video_route?.resolution_override ?? runtime?.prompt?.resolution ?? project.resolution;
+}
+
+/** Render resolution for HyperFrames code shots and the master; falls back to the configured provider default. */
+export function renderResolution(ctx: Pick<WorkerContext, 'project' | 'config'>) {
+  return ctx.project.resolution ?? ctx.config.minimax.video.defaultResolution;
 }
 
 function checkFresh(ctx: WorkerContext) {
@@ -110,9 +132,10 @@ export async function submitVideo(ctx: WorkerContext, shot: Shot, runtime: ShotR
   const route = shot.video_route!;
   if (runtime.revision !== ctx.state.revision) throw new WorkflowError('SCRIPT_REVISION_MISMATCH', 'Prompt requires a current script revision');
   validatePrompt(prompt.prompt, ctx.script, { shotId: shot.shot_id });
-  const model = route.model_override ?? ctx.project.videoModel ?? ctx.config.minimax.video.defaultModel;
-  const resolution = route.resolution_override ?? ctx.project.resolution;
-  const ratio = route.mode.startsWith('i2va_') ? 'adaptive' : route.ratio ?? (route.mode === 'r2va' && H3_MODEL_MATRIX[model].supportsAdaptive ? 'adaptive' : ctx.project.aspectRatio);
+  const model = shotVideoModel(shot, ctx.project, ctx.config);
+  const resolution = shotResolution(shot, runtime, ctx.project);
+  if (!resolution) throw new WorkflowError('RESOLUTION_REQUIRED', 'Choose a resolution for shot ' + shot.shot_id + ' at the video prompt stage');
+  const ratio = shotVideoRatio(shot, ctx.project, model);
   validateVideoSpec({ model, resolution, ratio, duration: shot.timing.duration_sec, mode: route.mode });
   const frames = videoPromptFrames(ctx, shot, prompt);
   const refs: { role: VideoRole; path: string }[] = [];
@@ -202,7 +225,7 @@ export async function renderCode(ctx: WorkerContext, shot: Shot, runtime: ShotRu
   const output = 'assets/shots/' + shot.shot_id + '.mp4';
   await ctx.media.adapter('hyperframes', {
     role: 'shot', input: ctx.store.path(runtime.code!.entryHtml), output: ctx.store.path(output),
-    duration: String(shot.timing.duration_sec), aspectRatio: ctx.project.aspectRatio, resolution: ctx.project.resolution,
+    duration: String(shot.timing.duration_sec), aspectRatio: ctx.project.aspectRatio, resolution: renderResolution(ctx),
     quality: runtime.code!.quality, timeline: '[]', materials: '[]',
   }, ctx.store.root);
   runtime.file = output;

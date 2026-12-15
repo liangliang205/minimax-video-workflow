@@ -84,6 +84,14 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 .shot-navigation select{flex:1 1 160px}
 .shot-index{display:grid;gap:6px;padding-left:1.5em}
 .shot-index button{text-align:left}
+.help-intro{margin:8px 0 14px}
+.help-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}
+.help-card{border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:14px 16px;min-width:0}
+.help-card h3{font-size:14px;margin:0 0 8px}
+.help-card ul,.help-card ol{margin:0;padding-left:1.3em;display:grid;gap:6px}
+.help-card li{overflow-wrap:anywhere}
+.help-card p{margin:8px 0 0;font-size:13px}
+.help-card .pill{vertical-align:1px}
 #scriptDetails{margin-top:18px;padding-top:12px;border-top:1px solid var(--line)}
 @media(max-width:680px){.toolbar{margin-top:7px}}
 </style>
@@ -101,6 +109,7 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     <button id="overviewTab" role="tab" aria-controls="overview" aria-selected="true">概览</button>
     <button id="scriptTab" role="tab" aria-controls="script" aria-selected="false" tabindex="-1">导演稿</button>
     <button id="assetsTab" role="tab" aria-controls="assets" aria-selected="false" tabindex="-1">素材</button>
+    <button id="helpTab" role="tab" aria-controls="help" aria-selected="false" tabindex="-1">帮助</button>
   </nav>
   <div id="overview" class="overview" role="tabpanel" aria-labelledby="overviewTab">
     <div class="stack">
@@ -141,6 +150,51 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
   </section>
   <section id="assets" class="card" role="tabpanel" aria-labelledby="assetsTab" hidden>
     <h2>项目素材</h2><div id="media">选择项目后查看素材。</div>
+  </section>
+<section id="help" class="card" role="tabpanel" aria-labelledby="helpTab" hidden>
+    <div class="section-head"><h2>帮助</h2><span class="pill">使用说明</span></div>
+    <p class="help-intro muted">这个页面用于查看和推进当前工作区的视频项目。创建项目、导入项目、配置引擎和审批等操作都在 MiniMax Code 对话中由 Agent 完成，页面负责展示状态、审阅和素材。</p>
+    <div class="help-grid">
+      <article class="help-card">
+        <h3>页面能力</h3>
+        <ul>
+          <li><strong>概览</strong>：查看下一步提示和制作进度条；展开「进度详情」后，可逐项展开每个制作步骤，查看对应镜头、阶段中文名和状态。</li>
+          <li><strong>导演稿</strong>：按当前阶段推荐审阅范围（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。逐镜审阅可切换待审镜头，并展开「制作参数与参考」。</li>
+          <li><strong>素材</strong>：按制作阶段分组（参考素材、镜头素材、音频字幕、交付母版等），每个阶段内再按视频、图片、音频分类，可直接预览播放。</li>
+          <li><strong>后台步骤</strong>：当工单需要可运行的本机步骤时，点击「运行后台步骤」；配置了本机配乐时显示「使用本机配乐备选」。</li>
+          <li><strong>发到对话</strong>：把当前项目和阶段加入聊天输入框，由你确认后发送给 Agent 继续处理。</li>
+        </ul>
+      </article>
+      <article class="help-card">
+        <h3>推荐使用流程</h3>
+        <ol>
+          <li>在对话里说明创意或提供剧本，让 Agent 创建项目或导入项目；位于当前工作区内的项目会自动显示在这里。</li>
+          <li>按「下一步」提示审阅导演稿、确认定妆、审核镜头或发布成片；审批由 Agent 在对话中发起，页面展示待审内容。</li>
+          <li>AI 视频镜头进入「镜头提示词」阶段时，再按镜头选择生成分辨率（480P / 768P / 2K，以所用模型支持范围为准）。创建项目时无需预先填写分辨率和预算上限；未设置预算上限时不做预算拦截。</li>
+          <li>硬字幕擦除、镜头或母版插帧、2K 超分等后期步骤仅在明确要求后执行。</li>
+          <li>交付后的成片保存在「素材」的交付母版阶段。</li>
+        </ol>
+      </article>
+      <article class="help-card">
+        <h3>状态说明</h3>
+        <ul>
+          <li><span class="pill in_progress">进行中</span> 当前正在处理的步骤。</li>
+          <li><span class="pill blocked">待处理</span> 需要你在对话中审批、确认或处理阻塞。</li>
+          <li><span class="pill done">已完成</span> 已通过的步骤。</li>
+          <li><span class="pill">待开始</span> 尚未开始的步骤。</li>
+        </ul>
+        <p class="muted">页面不会直接生成付费内容；创建项目、提交工单、付费生成和审批都需要在 MiniMax Code 对话中由 Agent 协助完成。</p>
+      </article>
+      <article class="help-card">
+        <h3>注意事项</h3>
+        <ul>
+          <li>工作台固定使用宿主模式；若引擎配置里设为平台直连，页面顶部会给出提示。</li>
+          <li>页面按对话所在工作区保存项目绑定，换一个工作区打开需要重新选择项目。</li>
+          <li>进度和工单不是实时推送，Agent 处理完成后点击右上角「刷新」。</li>
+          <li>引擎目录由 Agent 通过对话配置；页面不显示相关设置、创建项目、导入项目或插帧表单。</li>
+        </ul>
+      </article>
+    </div>
   </section>
 </main>
 <script type="module" src="/app.js"></script>

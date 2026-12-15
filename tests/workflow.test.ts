@@ -371,6 +371,47 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav'), 'utf8')).toBe('synthetic local audio');
   });
 
+  it('defers resolution to the AI video prompt stage and lets projects omit budgetCap', async () => {
+    const { root, engine, calls } = setup();
+    await engine.projectInit(root, { project_id: 'demo', aspectRatio: '16:9', autoApprove: true }, undefined, script());
+    await ticket(engine, root, 'references_author', {});
+    const promptTicket = await engine.next(root);
+    expect(promptTicket.ticket?.role).toBe('video_prompt');
+    expect(promptTicket.ticket?.context).toMatchObject({
+      model: 'MiniMax-H3', allowedResolutions: ['480P', '768P', '2K'], resolutionRequired: true,
+    });
+    await expect(ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' }))
+      .rejects.toMatchObject({ code: 'RESOLUTION_REQUIRED' });
+    await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。', resolution: '480P' });
+    await engine.runWorkers(root, 'video_submit');
+    const last = calls.filter(call => call.path === '/v2/video_generation').at(-1);
+    expect(last?.body).toMatchObject({ model: 'MiniMax-H3', resolution: '480P' });
+  });
+
+  it('host video work uses the shot resolution chosen at the video prompt stage and has no budget cap by default', async () => {
+    const { root, engine, calls } = setup({ host: true });
+    await engine.projectInit(root, { project_id: 'demo', aspectRatio: '16:9', videoModel: 'MiniMax-H3-MG', autoApprove: true }, undefined, script([h3]));
+    await ticket(engine, root, 'references_author', {});
+    const promptTicket = await engine.next(root);
+    expect(promptTicket.ticket?.role).toBe('video_prompt');
+    expect(promptTicket.ticket?.context).toMatchObject({
+      model: 'MiniMax-H3-MG', allowedResolutions: ['768P', '2K'], resolutionRequired: true,
+    });
+    await expect(ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' }))
+      .rejects.toMatchObject({ code: 'RESOLUTION_REQUIRED' });
+    await expect(ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。', resolution: '480P' }))
+      .rejects.toThrow(/not supported/);
+    await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。', resolution: '768P' });
+    const next = await engine.next(root);
+    expect(next.code).toBe('TICKET_READY');
+    expect(next.ticket?.role).toBe('host_media');
+    expect(next.ticket?.context).toMatchObject({
+      kind: 'video', outputs: ['first'], budgetCap: null,
+      request: { model: 'MiniMax-H3-MG', resolution: '768P' },
+    });
+    expect(calls).toEqual([]);
+  });
+
   it('uses host media tickets by default and completes the media pipeline with no key or platform calls', async () => {
     const bgm = put(newRoot(), 'existing-bgm.wav', 'mock local fallback');
     const { root, engine, calls, setCredentialAvailable } = setup({ host: true, bgm });

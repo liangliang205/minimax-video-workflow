@@ -480,7 +480,7 @@ export function auditPlan(script: Script, project: Project, options: AuditPlanOp
   if (!h3RatioSchema.safeParse(project.aspectRatio).success) {
     throw new WorkflowError('PLAN_AUDIT_INVALID_ASPECT_RATIO', project.aspectRatio);
   }
-  if (project.resolution !== '480P' && project.resolution !== '768P' && !h3ResolutionSchema.safeParse(project.resolution).success) {
+  if (project.resolution !== undefined && project.resolution !== '480P' && project.resolution !== '768P' && !h3ResolutionSchema.safeParse(project.resolution).success) {
     throw new WorkflowError('PLAN_AUDIT_INVALID_RESOLUTION', project.resolution);
   }
   const model = effectiveModel(script, project, options.model);

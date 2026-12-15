@@ -36,8 +36,8 @@ export interface SpendInput {
   /** Estimated cost in budget units (>= 0). */
   estimatedCost: number;
   asyncJob?: boolean;
-  /** Absolute spend cap. `spent + estimatedCost > budgetCap` is refused. */
-  budgetCap: number;
+  /** Absolute spend cap. `spent + estimatedCost > budgetCap` is refused; omitted/null means no cap. */
+  budgetCap?: number | null;
 }
 
 export interface SpendResult<T> {
@@ -211,10 +211,12 @@ export class SpendGuard {
   /** Layer 4 — budget cap against `ledger/costs.jsonl`. */
   private assertBudget(input: SpendInput): void {
     if (!Number.isFinite(input.estimatedCost) || input.estimatedCost < 0) throw new WorkflowError('INVALID_ESTIMATED_COST', String(input.estimatedCost));
-    if (!Number.isFinite(input.budgetCap) || input.budgetCap <= 0) throw new WorkflowError('INVALID_BUDGET_CAP', String(input.budgetCap));
+    const cap = input.budgetCap;
+    if (cap === undefined || cap === null) return;
+    if (!Number.isFinite(cap) || cap <= 0) throw new WorkflowError('INVALID_BUDGET_CAP', String(cap));
     const spent = totalSpent(this.root);
-    if (spent + input.estimatedCost > input.budgetCap) {
-      throw new WorkflowError('BUDGET_EXCEEDED', `spent ${spent.toFixed(2)} + estimated ${input.estimatedCost.toFixed(2)} > budgetCap ${input.budgetCap.toFixed(2)}`);
+    if (spent + input.estimatedCost > cap) {
+      throw new WorkflowError('BUDGET_EXCEEDED', `spent ${spent.toFixed(2)} + estimated ${input.estimatedCost.toFixed(2)} > budgetCap ${cap.toFixed(2)}`);
     }
   }
 

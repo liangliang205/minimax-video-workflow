@@ -4,7 +4,7 @@ import { parse } from 'yaml';
 import { z } from 'zod';
 import { zodJson } from '../schemas/json-schema.js';
 import { projectSchema } from '../schemas/project.js';
-import { imageRequestSchema, type Script, type Shot } from '../schemas/script.js';
+import { H3_MODEL_MATRIX, imageRequestSchema, validateVideoSpec, type Script, type Shot } from '../schemas/script.js';
 import type { Providers } from '../schemas/providers.js';
 import { renderHtml, renderMarkdown } from '../init-stage/doc-renderer.js';
 import { gitCommit } from '../storage/git.js';
@@ -24,7 +24,7 @@ import {
   type Decision, type Stage, type TicketStage, type WorkerStage, type WorkflowState, type ShotRuntime,
 } from './workflow-state.js';
 import {
-  generateImage, pollVideo, prepareReview, regenerateVideo, renderCode, shotAssetId, submitVideo, videoPromptFrames, type WorkerContext,
+  generateImage, pollVideo, prepareReview, regenerateVideo, renderCode, renderResolution, shotAssetId, shotResolution, shotVideoModel, shotVideoRatio, submitVideo, videoPromptFrames, type WorkerContext,
 } from './video-workers.js';
 import { alignSubtitles, buildDialogue, buildMusic } from './audio-workers.js';
 import { hostWork, importHostWork } from './host-work.js';
@@ -35,7 +35,7 @@ const aims: Record<TicketStage, string> = {
   script_sync: '将导演意见回写剧本并递增版本。',
   script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。',
   references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。',
-  video_prompt: '按照分镜验收条件编写 H3 提示词。',
+  video_prompt: '按照分镜验收条件编写 H3 提示词；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
   code_video_author: '在指定目录编写独立 HyperFrames 镜头。',
   shot_review: '观看完整视频与关键帧，逐项核对验收条件。',
   master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑。',
@@ -202,7 +202,7 @@ export class Orchestrator {
       reviewFiles: checkpointReviewFiles(state, shotId),
       stepsSnapshot: snapshot(state, script, Boolean(blocker)), blocker,
       unknownJobs: unknown.map(({ jobId, targetId, kind }) => ({ jobId, targetId, kind })),
-      estimatedCost: totalSpent(store.root) + (state.hostEstimatedSpend ?? 0), budgetCap: store.project().budgetCap,
+      estimatedCost: totalSpent(store.root) + (state.hostEstimatedSpend ?? 0), budgetCap: store.project().budgetCap ?? null,
       generationMode: this.config.generationMode,
       assetCount: Object.keys(readManifest(store.root).assets).length,
       autoApprove: state.autoApprove, master: state.master, output: state.output, explicitRequests: state.explicitRequests,
@@ -219,11 +219,21 @@ export class Orchestrator {
     if (edit) Object.assign(context, { diff: edit.diff, markdown: edit.markdown, currentSha256: edit.sha256 });
     if (stage === 'references_author') Object.assign(context, { anchors: script?.anchors, styleBible: script?.global.style_bible });
     if (shot && ['video_prompt', 'code_video_author', 'shot_review'].includes(stage)) {
+      const model = shotVideoModel(shot, project, this.config);
+      const chosen = shot.engine === 'h3_video' ? shotResolution(shot, runtime, project) : undefined;
+      const resolution = shot.engine === 'h3_video' ? chosen : project.resolution ?? this.config.minimax.video.defaultResolution;
       Object.assign(context, { shot, styleBible: script?.global.style_bible, aspectRatio: project.aspectRatio,
-        resolution: project.resolution, anchors: shot.anchor_refs.map(id => ({ id, localPath: state.anchors[id] })),
+        resolution, anchors: shot.anchor_refs.map(id => ({ id, localPath: state.anchors[id] })),
         tailFrame: shot.continuity.mode === 'tail_frame' ? state.shots[shot.continuity.from_shot_id!]?.tail : undefined,
         lessons: findLessons(store.root, { shotId: shot.shot_id }),
       });
+      if (shot.engine === 'h3_video') {
+        Object.assign(context, { model });
+        if (stage === 'video_prompt') Object.assign(context, {
+          allowedResolutions: H3_MODEL_MATRIX[model].resolutions,
+          resolutionRequired: chosen === undefined,
+        });
+      }
       if (stage === 'code_video_author') context.directory = 'shots/' + shot.shot_id + '/code/';
       if (stage === 'shot_review') Object.assign(context, {
         video: runtime?.videoRef, localVideo: runtime?.file, frames: runtime?.frames, probe: runtime?.probe,
@@ -236,7 +246,7 @@ export class Orchestrator {
     }
     if (stage === 'master_composition' && script) Object.assign(context, {
       entryHtml: 'composition/master.html', timeline: this.timeline(state, script), audio: state.audio, postProduction: script.post_production,
-      aspectRatio: project.aspectRatio, resolution: project.resolution,
+      aspectRatio: project.aspectRatio, resolution: project.resolution ?? this.config.minimax.video.defaultResolution,
     });
     return {
       ticketId: ticketId(state, stage, edit?.sha256), role: stage, aim: aims[stage],
@@ -323,7 +333,8 @@ export class Orchestrator {
             if (task.kind === 'recover_video') throw new WorkflowError('HOST_RECOVERY_ONLY', 'Recover the existing task without submitting a new one');
             if (state.hostClaim?.ticketId === id) throw new WorkflowError('HOST_WORK_ALREADY_CLAIMED', 'Resume the existing host work without generating again');
             const estimated = (state.hostEstimatedSpend ?? 0) + task.estimate;
-            if (totalSpent(store.root) + estimated > store.project().budgetCap) {
+            const cap = store.project().budgetCap;
+            if (cap !== undefined && totalSpent(store.root) + estimated > cap) {
               throw new WorkflowError('BUDGET_EXCEEDED', 'This host work would exceed the project budget estimate');
             }
             state.hostClaim = { ticketId: id, tool: submission.tool };
@@ -354,6 +365,14 @@ export class Orchestrator {
           const prompt = submitSchemas.video_prompt.parse(result);
           validatePrompt(prompt.prompt, script!, { shotId: shot!.shot_id });
           videoPromptFrames({ state, store }, shot!, prompt);
+          const project = store.project();
+          const route = shot!.video_route!;
+          const model = shotVideoModel(shot!, project, this.config);
+          const resolution = route.resolution_override ?? prompt.resolution ?? project.resolution;
+          if (!resolution) {
+            throw new WorkflowError('RESOLUTION_REQUIRED', `镜头 ${shot!.shot_id} 需要在视频提示词阶段选择分辨率：模型 ${model} 支持 ${H3_MODEL_MATRIX[model].resolutions.join(' / ')}`);
+          }
+          validateVideoSpec({ model, resolution, ratio: shotVideoRatio(shot!, project, model), duration: shot!.timing.duration_sec, mode: route.mode });
           runtime!.revision = state.revision;
           runtime!.prompt = prompt;
           state.stage = 'video_submit';
@@ -634,7 +653,7 @@ export class Orchestrator {
       case 'request_regeneration': {
         expectStage(state, 'human_checkpoint');
         const runtime = shot && runtimeFor(state, shot.shot_id);
-        const planned = shot?.video_route?.resolution_override ?? store.project().resolution;
+        const planned = shot ? shotResolution(shot, runtime, store.project()) : store.project().resolution;
         if (!shot || decision.shotId !== shot.shot_id || shot.engine !== 'h3_video' || !runtime || runtime.regenerated || planned !== '768P' ||
             !runtime.file || !runtime.probe || Math.min(runtime.probe.width, runtime.probe.height) !== 768) {
           throw new WorkflowError('INVALID_REGENERATION_SOURCE', 'Select a current H3 768P shot');
@@ -749,7 +768,7 @@ export class Orchestrator {
     const revisionOutput = store.path('exports/history/master-r' + state.revision + '.mp4');
     await this.media.adapter('hyperframes', {
       role: 'master', input: store.path(entry.entryHtml), output: rendered, duration: String(duration), quality: 'delivery',
-      timeline: JSON.stringify(timeline), materials: JSON.stringify(materials), resolution: project.resolution, aspectRatio: project.aspectRatio,
+      timeline: JSON.stringify(timeline), materials: JSON.stringify(materials), resolution: renderResolution(ctx), aspectRatio: project.aspectRatio,
     }, store.root);
     await this.media.normalizeMaster(rendered, revisionOutput, script.post_production.master?.loudness_target_lufs ?? -14);
     const spec = await this.media.probe(revisionOutput);

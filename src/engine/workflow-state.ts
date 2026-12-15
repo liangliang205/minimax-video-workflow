@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { scriptSchema, type Shot } from '../schemas/script.js';
+import { h3ResolutionSchema, scriptSchema, type Shot } from '../schemas/script.js';
 
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/);
 const path = z.string().trim().min(1);
@@ -17,7 +17,7 @@ export const submitSchemas = {
     voices: z.array(z.object({ anchorId: id, voiceId: nonempty }).strict()).default([]),
     images: z.array(z.object({ anchorId: id, request: z.record(z.unknown()) }).strict()).default([]),
   }).strict(),
-  video_prompt: z.object({ prompt: nonempty, firstFrame: path.optional(), lastFrame: path.optional() }).strict(),
+  video_prompt: z.object({ prompt: nonempty, firstFrame: path.optional(), lastFrame: path.optional(), resolution: h3ResolutionSchema.optional() }).strict(),
   host_media: z.union([
     z.object({ claim: z.literal(true), provider: z.literal('minimax'), tool: nonempty.max(200) }).strict(),
     z.object({ assets: z.array(z.object({ id, localPath: path, subtitlesPath: path.optional(), voiceId: nonempty.optional() }).strict()).min(1) }).strict(),

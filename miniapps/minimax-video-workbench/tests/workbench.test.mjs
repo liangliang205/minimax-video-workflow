@@ -128,6 +128,10 @@ test('page and static assets are served by the plugin backend', async () => {
   assert.match(html, /id="progressBar"/);
   assert.match(html, /id="progressFill"/);
   assert.match(html, /id="allSteps" class="progress-details"/);
+  assert.match(html, /id="helpTab"/);
+  assert.match(html, /id="help"/);
+  assert.match(html, /分辨率/);
+  assert.match(html, /预算上限/);
   assert.equal((await fetch(base + '/app.js')).status, 200);
   assert.equal((await fetch(base + '/markdown.mjs')).status, 200);
   assert.equal((await fetch(base + '/director-review.mjs')).status, 200);

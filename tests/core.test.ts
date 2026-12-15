@@ -239,9 +239,12 @@ describe('H3 video model matrix', () => {
     expect(timed.shots[0]!.beats[0]!.dialogue[0]!.timing).toBe('0-1');
   });
 
-  it('applies project defaults (profiles {}, autoApprove false, initMode required)', () => {
+  it('applies project defaults (profiles {}, autoApprove false, initMode required) and leaves budget/resolution optional', () => {
     expect(project.profiles).toEqual({});
     expect(project.autoApprove).toBe(false);
+    const minimal = projectSchema.parse({ project_id: 'p', initMode: 'm4_default', aspectRatio: '16:9' });
+    expect(minimal.resolution).toBeUndefined();
+    expect(minimal.budgetCap).toBeUndefined();
     expect(() => projectSchema.parse({ resolution: '768P', aspectRatio: '16:9', budgetCap: 1 })).toThrow(/project_id/);
     expect(() => projectSchema.parse({ project_id: 'p', aspectRatio: '16:9', budgetCap: 1 })).toThrow(/initMode/);
   });
@@ -296,6 +299,16 @@ describe('five-dimension Plan Audit', () => {
     expect(maxResult.effectiveDefaults.model).toBe('MiniMax-H3-Max');
     const overrideShot = makeScript([h3Shot({ video_route: { mode: 't2va', ratio: '16:9', model_override: 'MiniMax-H3-Max' }, timing: { duration_sec: 4 } }), codeShot({ timing: { duration_sec: 7 } })]);
     expect(auditPlan(overrideShot, project, { model: 'MiniMax-H3' }).passed).toBe(false);
+  });
+
+  it('defers resolution and budget when the project omits them', () => {
+    const minimal = projectSchema.parse({ project_id: 'demo_project', initMode: 'external_script', aspectRatio: '16:9' });
+    const result = auditPlan(makeScript(), minimal);
+    expect(result.passed).toBe(true);
+    expect(result.effectiveDefaults.resolution).toBeUndefined();
+    const md = renderMarkdown(makeScript(), minimal);
+    expect(md).toContain('生成时选择');
+    expect(md).toContain('未设置');
   });
 
   it('uses project resolution/aspectRatio defaults for t2va', () => {
@@ -602,6 +615,13 @@ describe('spend guard (mocked providers only)', () => {
     const guard = new SpendGuard(root);
     await guard.run(input({ payload: { n: 1 }, estimatedCost: 12 }), async () => 'ok');
     await expect(guard.run(input({ payload: { n: 2 }, estimatedCost: 12 }), async () => 'ok')).rejects.toMatchObject({ code: 'BUDGET_EXCEEDED' });
+  });
+
+  it('does not enforce a budget cap when the project leaves it unset', async () => {
+    const guard = new SpendGuard(root);
+    await guard.run(input({ payload: { n: 1 }, estimatedCost: 30, budgetCap: undefined }), async () => 'ok');
+    await guard.run(input({ payload: { n: 2 }, estimatedCost: 30, budgetCap: undefined }), async () => 'ok');
+    expect(totalSpent(root)).toBe(60);
   });
 
   it('refuses a live foreign single-flight lock and never removes it', async () => {

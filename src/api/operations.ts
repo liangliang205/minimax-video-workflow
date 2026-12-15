@@ -18,7 +18,7 @@ function op<S extends z.AnyZodObject>(
 }
 
 export const operations = [
-  op('project-init', 'Create a video project and optionally import revision 1 of an external script.', base.extend({
+  op('project-init', 'Create a video project and optionally import revision 1 of an external script. budgetCap and resolution are optional; AI video resolution is chosen per shot at the video_prompt stage.', base.extend({
     project: projectSchema.extend({ initMode: initModeSchema.optional() }),
     sourceBrief: z.string().optional(), script: scriptSchema.optional(), initMode: initModeSchema.optional(),
   }), (engine, a) => engine.projectInit(a.projectDir, a.project, a.sourceBrief, a.script, a.initMode)),

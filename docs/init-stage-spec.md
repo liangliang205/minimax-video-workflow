@@ -25,7 +25,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 
 ```text
 <projectDir>/
-├─ project.yaml              # 工程配置：画幅、分辨率(480P/768P/2K)、预算帽、MMX & 本地工具 Profile
+├─ project.yaml              # 工程配置：画幅、可选默认分辨率(480P/768P/2K)、可选预算帽、MMX & 本地工具 Profile
 ├─ source/
 │  └─ brief.md               # 可选，不可变原始创意/外部原稿快照（记录 sha256，禁止事后篡改）
 ├─ script.yaml               # 机器唯一权威真相源（schema_version: 1，驱动状态机与付费执行）
@@ -37,7 +37,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 
 ### 2.1 `script.md` 人类阅读排版规范
 `script.md` 由 `script.yaml` 确定性生成，严格面向人类导演阅读习惯，包含 5 个清晰分区：
-1. **项目概览卡片**：标题、画幅/分辨率、目标总时长 vs 当前汇总时长、来源模式（外部导入/M4）与当前版本号 `revision`。
+1. **项目概览卡片**：标题、画幅/分辨率（未设置时显示「生成时选择」）、目标总时长 vs 当前汇总时长、来源模式（外部导入/M4）与当前版本号 `revision`。
 2. **视觉与音频总纲**：画风圣经（`style_bible`）、音频策略、全局禁词/合规红线。
 3. **实体锚点一览表**：按 `角色 / 场景 / 道具 / 音色` 分组表格展示（含外貌/音色描述与是否需定妆）。
 4. **分镜脚本（逐镜卡片）**：按场次与镜号顺序展开，每镜清晰列出：
@@ -130,7 +130,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 
 1. **原文覆盖核对**：当 `verbatim_coverage !== 'none'` 时，核对 `source/brief.md` 关键段落/台词是否完整映射到 `shots[].source_excerpt` / `dialogue`。
 2. **时长与规格核对**：
-   - `engine === 'h3_video'` 镜头时长是否落在所选 H3 模型合法整数范围（`4–15s` 或 `5–15s`），且分辨率与 `ratio` 组合合法（如 `t2va` 禁止 `adaptive`、`Lite/NC` 禁止 `adaptive`、`Highspeed/Lite/Max/NC` 不支持 `2K`）；
+   - `engine === 'h3_video'` 镜头时长是否落在所选 H3 模型合法整数范围（`4–15s` 或 `5–15s`），且已确定的分辨率与 `ratio` 组合合法（如 `t2va` 禁止 `adaptive`、`Lite/NC` 禁止 `adaptive`、`Highspeed/Lite/Max/NC` 不支持 `2K`）；项目未设置默认分辨率且镜头无 `resolution_override` 时，分辨率在 `video_prompt` 阶段按镜头选择后再校验；
    - 全片总时长是否在 `target_duration_sec ± duration_tolerance_sec` 内；
    - 台词字数与 `duration_sec` 是否存在明显语速超载告警。
 3. **锚点对账、模式互斥与参考容量核对**：

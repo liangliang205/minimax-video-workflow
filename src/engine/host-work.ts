@@ -1,12 +1,12 @@
 import { existsSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
-import { H3_MODEL_MATRIX, validateVideoSpec, type Shot } from '../schemas/script.js';
+import { validateVideoSpec, type Shot } from '../schemas/script.js';
 import { registerAsset } from '../storage/asset-manifest.js';
 import { WorkflowError } from '../storage/fs-store.js';
 import { SpendGuard } from '../guards/spend-guard.js';
 import { validatePrompt } from '../guards/prompt-gate.js';
 import { buildDialogue, buildMusic, dialogueRequests, alignSubtitles, canRunLocalMusic, musicPrompt, needsTranscription } from './audio-workers.js';
-import { relativeFile, videoPromptFrames, type WorkerContext } from './video-workers.js';
+import { relativeFile, shotResolution, shotVideoModel, shotVideoRatio, videoPromptFrames, type WorkerContext } from './video-workers.js';
 import type { ShotRuntime } from './workflow-state.js';
 
 type HostKind = 'image' | 'video' | 'speech' | 'music' | 'transcription' | 'recover_video';
@@ -43,10 +43,10 @@ export function hostWork(ctx: WorkerContext): HostWork | undefined {
       }
       validatePrompt(runtime.prompt.prompt, ctx.script, { shotId: shot.shot_id });
       const route = shot.video_route!;
-      const model = route.model_override ?? ctx.project.videoModel ?? ctx.config.minimax.video.defaultModel;
-      const resolution = route.resolution_override ?? ctx.project.resolution;
-      const ratio = route.mode.startsWith('i2va_') ? 'adaptive' : route.ratio ??
-        (route.mode === 'r2va' && H3_MODEL_MATRIX[model].supportsAdaptive ? 'adaptive' : ctx.project.aspectRatio);
+      const model = shotVideoModel(shot, ctx.project, ctx.config);
+      const resolution = shotResolution(shot, runtime, ctx.project);
+      if (!resolution) throw new WorkflowError('RESOLUTION_REQUIRED', 'Choose a resolution for shot ' + shot.shot_id + ' at the video prompt stage');
+      const ratio = shotVideoRatio(shot, ctx.project, model);
       const duration = shot.timing.duration_sec;
       validateVideoSpec({ model, resolution, ratio, duration, mode: route.mode });
       const frames = videoPromptFrames(ctx, shot, runtime.prompt);

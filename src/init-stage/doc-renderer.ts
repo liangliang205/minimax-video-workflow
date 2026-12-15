@@ -119,12 +119,12 @@ function overviewLines(script: Script, project: Project): string[] {
     `|---|---|`,
     `| 标题 | ${escapeCell(oneLine(script.global.title))} |`,
     `| 项目 ID | \`${script.project_id}\` |`,
-    `| 画幅 / 分辨率 | ${project.aspectRatio} · ${project.resolution} |`,
+    `| 画幅 / 分辨率 | ${project.aspectRatio} · ${project.resolution ?? '生成时选择'} |`,
     `| 目标总时长 vs 当前汇总时长 | ${target === undefined ? '未设定' : `${formatSeconds(target)}s`} vs ${formatSeconds(total)}s${deltaText} |`,
     `| 来源模式 | ${INIT_MODE_LABEL[script.source.init_mode]}${script.source.author_model ? `（${script.source.author_model}）` : ''} |`,
     `| 当前版本号 | revision ${script.revision} |`,
     `| 分镜数量 | ${script.shots.length} 镜（H3视频 ${script.shots.filter(shot => shot.engine === 'h3_video').length} · HyperFrames代码 ${script.shots.filter(shot => shot.engine === 'hyperframes_code').length}） |`,
-    `| 预算帽 | ${project.budgetCap} |`,
+    `| 预算帽 | ${project.budgetCap ?? '未设置'} |`,
   ];
 }
 
@@ -361,7 +361,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 <h1>${escapeHtml(script.global.title)}</h1>
 <p class="sub">导演审稿预览 · revision ${script.revision} · 机器权威真相源为 script.yaml（本页为只读渲染）</p>
 <section class="overview">
-<div><b>画幅 / 分辨率</b>${escapeHtml(project.aspectRatio)} · ${escapeHtml(project.resolution)}</div>
+<div><b>画幅 / 分辨率</b>${escapeHtml(project.aspectRatio)} · ${escapeHtml(project.resolution ?? '生成时选择')}</div>
 <div><b>目标 / 汇总时长</b>${script.global.target_duration_sec === undefined ? '未设定' : `${formatSeconds(script.global.target_duration_sec)}s`} / ${formatSeconds(total)}s</div>
 <div><b>来源模式</b>${INIT_MODE_LABEL[script.source.init_mode]}</div>
 <div><b>分镜数量</b>${script.shots.length} 镜</div>
