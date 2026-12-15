@@ -109,7 +109,12 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
   - `forbid_bgm_in_generation`: 默认 `true`（生成单镜画面时禁止混入 BGM，统一留到后期）
 - `beats[]`（镜内多阶段节拍，至少 1 个）：
   - `beat_id` / `start_sec` / `end_sec` / `camera` / `start_state` / `action` / `dialogue[]` / `end_state`
+  - `dialogue[].role` 可显式区分旁白（`narration`）和角色对白（`dialogue`）。旧剧本中，旁白、解说、画外音等说话人按旁白处理。其余未标角色的 TTS 台词默认按旁白处理，已绑定角色锚点的对白除外。
 - `acceptance[]`: 本镜视觉与信息验收清单（供阶段 4 M4 多模态截图质检逐项打钩）
+
+**全片旁白音色一致。** 片头、正文、片尾和补录统一使用 `tts_voiceover`，复用同一旁白锚点。情绪与语速可随内容调整。角色对白可保留各自的声音。
+
+剧本审核比较已声明的旁白 `voice_id`，定妆绑定和合成前再比较实际绑定值。即使锚点别名不同，实际音色 ID 也必须一致。台词显式指定的音色优先，其次是镜头的旁白音色，最后才按说话人查找。宿主回交多句旁白时须为每条音频提供实际使用的 `voiceId`，缺失或不符则保留待处理工单。交付前还须试听，确认生成或导入的音频听感一致。
 
 ### 模块 5：`post_production`（后期合成契约——严格与单镜生成隔离）
 - `audio_tracks[]`: 旁白轨（TTS）、配乐轨（MiniMax BGM 风格/情绪/分段 Cue：`enter / duck / mute / swell / exit`）、音效轨（SFX）

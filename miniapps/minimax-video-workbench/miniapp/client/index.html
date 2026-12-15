@@ -104,7 +104,8 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     </div>
     <aside class="stack" aria-label="项目管理">
       <details class="card" id="projectSettings"><summary>项目与引擎</summary>
-        <div><label for="projectDir">项目目录</label><div class="row"><input id="projectDir" autocomplete="off"><button id="switchProject">切换项目</button></div>
+        <div><p id="workspaceState" class="muted">正在识别工作区…</p>
+        <label for="projectDir">项目目录</label><div class="row"><input id="projectDir" autocomplete="off"><button id="switchProject">切换项目</button></div>
         <label for="engineDir">引擎目录（含 dist/）</label><div class="row"><input id="engineDir" autocomplete="off"><button id="saveEngine">应用引擎</button></div></div>
       </details>
       <details class="card"><summary>新建项目</summary>

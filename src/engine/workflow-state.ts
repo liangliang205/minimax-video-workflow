@@ -18,6 +18,10 @@ export const submitSchemas = {
     images: z.array(z.object({ anchorId: id, request: z.record(z.unknown()) }).strict()).default([]),
   }).strict(),
   video_prompt: z.object({ prompt: nonempty, firstFrame: path.optional(), lastFrame: path.optional() }).strict(),
+  host_media: z.union([
+    z.object({ claim: z.literal(true), provider: z.literal('minimax'), tool: nonempty.max(200) }).strict(),
+    z.object({ assets: z.array(z.object({ id, localPath: path, subtitlesPath: path.optional(), voiceId: nonempty.optional() }).strict()).min(1) }).strict(),
+  ]),
   code_video_author: z.object({ entryHtml: path, quality: z.enum(['draft', 'delivery']).default('delivery') }).strict(),
   shot_review: z.object({
     summary: nonempty, videoReviewed: z.boolean(), framesReviewed: z.boolean(),
@@ -96,6 +100,8 @@ export interface WorkflowState {
   feedback?: string;
   composition?: Composition;
   audio: { dialogue?: string; bgm?: string; mix?: string; subtitles?: string; ttsSubtitles?: string[] };
+  hostClaim?: { ticketId: string; tool?: string };
+  hostEstimatedSpend?: number;
   explicitRequests: {
     vsrShots: string[];
     upscale2k: boolean;

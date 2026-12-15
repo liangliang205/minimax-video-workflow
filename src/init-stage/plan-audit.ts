@@ -14,6 +14,7 @@ import {
 import type { Project } from '../schemas/project.js';
 import { sourceBriefMetadataSchema, type SourceBriefMetadata } from '../schemas/ledger.js';
 import { SOURCE_BRIEF_METADATA_RELATIVE } from './dirty-check.js';
+import { speechPlan } from '../guards/narration.js';
 import { isInsideProject, readJson, sha256, WorkflowError } from '../storage/fs-store.js';
 
 export const PLAN_AUDIT_RELATIVE = 'ledger/plan-audit.json';
@@ -257,6 +258,7 @@ function refDuration(value: string | { path: string; duration_sec: number }): nu
 
 function checkAnchors(context: Context, record: AuditRecorder, warn: AuditRecorder) {
   const { script } = context;
+  for (const issue of speechPlan(script).issues) record({ severity: 'error', ...issue });
   const entities = new Map(script.anchors.entities.map(entity => [entity.anchor_id, entity]));
   const referenced = new Set<string>();
   script.anchors.entities.forEach((entity, index) => {

@@ -21,7 +21,8 @@ export async function loadEngine(engineDir, injected) {
   const local = join(dir, 'config', 'providers.yaml');
   const example = join(dir, 'config', 'providers.example.yaml');
   const configured = process.env.MVW_PROVIDER_CONFIG ?? (existsSync(local) ? local : existsSync(example) ? example : undefined);
-  const engine = { module, orchestrator: new module.Orchestrator(module.loadConfig(configured)), dir, configPath: configured };
+  const config = module.loadConfig(configured);
+  const engine = { module, orchestrator: new module.Orchestrator({ ...config, generationMode: 'host' }), dir, configPath: configured };
   cache.set(dir, engine);
   return engine;
 }

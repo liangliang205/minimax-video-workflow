@@ -8,6 +8,7 @@ import { checkDirty, SCRIPT_BASELINE_RELATIVE, SCRIPT_MD_RELATIVE, unifiedDiff }
 import { renderHtml, renderMarkdown } from '../src/init-stage/doc-renderer.js';
 import { requireExplicit, requireExplicitOperation } from '../src/guards/explicit-gate.js';
 import { requiresScriptSync } from '../src/guards/feedback-sync.js';
+import { checkedSpeechLines } from '../src/guards/narration.js';
 import { validatePrompt } from '../src/guards/prompt-gate.js';
 import { deterministicJobId, SpendGuard, readJobs, totalSpent } from '../src/guards/spend-guard.js';
 import { projectSchema, type Project } from '../src/schemas/project.js';
@@ -91,6 +92,51 @@ function makeScript(shots: Record<string, unknown>[] = [h3Shot(), codeShot()], o
 function errorCodes(result: PlanAuditResult): string[] {
   return result.issues.map(issue => issue.code);
 }
+
+describe('one narrator per video', () => {
+  function twoShots() {
+    const script = makeScript([h3Shot(), codeShot({
+      anchor_refs: ['voice_end'], audio: { mode: 'tts_voiceover', speaker_voice_anchor_id: 'voice_end' },
+      beats: [{ beat_id: 'b2', action: '图表', dialogue: [{ speaker: '旁白', text: '结尾。' }] }],
+    })]);
+    script.anchors.entities.push({ ...script.anchors.entities[1], anchor_id: 'voice_end',
+      name: '结尾音色', voice_spec: { voice_id: 'other' } });
+    return script;
+  }
+
+  it('rejects a different closing voice across engines even if the narrator display name matches an anchor', () => {
+    const script = twoShots();
+    expect(auditPlan(script, project).issues).toContainEqual(expect.objectContaining({
+      code: 'NARRATION_VOICE_MISMATCH', path: 'shots.1.beats.0.dialogue.0',
+    }));
+    script.anchors.entities[2].voice_spec = { voice_id: 'female-shaonv', speed: 0.9 };
+    expect(auditPlan(script, project).passed).toBe(true);
+    expect(() => checkedSpeechLines(script, { voice_narrator: 'same', voice_end: 'changed' }))
+      .toThrow(/shot_02.*shot_01/);
+    const lines = checkedSpeechLines(script, { voice_narrator: 'same', voice_end: 'same' });
+    expect(lines.map(line => line.voice_setting.voice_id)).toEqual(['same', 'same']);
+  });
+
+  it('allows character dialogue but checks explicit narrator bindings within the same shot', () => {
+    const script = twoShots();
+    const beat = script.shots[0].beats[0];
+    script.shots[1].beats[0].dialogue = [];
+    beat.dialogue.push({ speaker: '来宾', speaker_anchor_id: 'voice_end', role: 'dialogue', text: '对白' });
+    expect(auditPlan(script, project).passed).toBe(true);
+    const lines = checkedSpeechLines(script, { voice_narrator: 'one', voice_end: 'two' });
+    expect(lines.map(line => line.voice_setting.voice_id)).toEqual(['one', 'two']);
+    beat.dialogue[1].role = 'narration';
+    expect(errorCodes(auditPlan(script, project))).toContain('NARRATION_VOICE_MISMATCH');
+  });
+
+  it('rejects uncontrolled native narration and keeps native character speech', () => {
+    const script = makeScript();
+    script.shots[0].audio.mode = 'native_speech';
+    expect(auditPlan(script, project).passed).toBe(true);
+    script.shots[0].beats[0].dialogue[0].speaker = '旁白';
+    expect(errorCodes(auditPlan(script, project))).toContain('NARRATION_REQUIRES_TTS');
+  });
+});
 
 // ---------------------------------------------------------------------------
 

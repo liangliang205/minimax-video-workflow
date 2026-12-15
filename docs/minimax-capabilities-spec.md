@@ -1,7 +1,7 @@
 # MiniMax 全栈能力矩阵与官方 API / MMX CLI 集成规范（v0.2 · 已对齐官方 OpenAPI）
 
 > **权威依据**：`https://platform.minimax.io/docs/guides/models-intro` 及对应 OpenAPI 3.1 规范（`https://api.minimax.io`）。  
-> **调用策略（双通道零硬编码）**：优先支持 **`MMX CLI`**（`mmx-cli`）执行基础能力；对 `MMX CLI` 尚未暴露的 H3 V2 完整能力（`r2va` 多模态参考、`h3_context_ir`、`video_regeneration`、`H3-Image` 1–16 图编辑、`asr-1.0`、`/v1/files/upload` `mm_file://`），由项目内置的 **零依赖官方 HTTP API Runner**（Node 22 原生 `fetch`，复用同一 `MINIMAX_API_KEY`）补齐，确保 100% 覆盖官方文档能力。
+> **调用策略**：默认 `generationMode: host`，媒体生成通过宿主 Agent 工单完成，本地引擎接收并验证产物。以下 MiniMax HTTP 和 MMX CLI 的接口契约适用于显式配置 `generationMode: platform` 的独立运行场景。
 
 ---
 
@@ -67,6 +67,8 @@
 ---
 
 ## 4. 文件上传通道（`mm_file://{file_id}`）免中转机制
+
+镜头质检阶段总会先用 FFprobe 检查成片，并用 FFmpeg 生成本地质检帧和归档视频。未配置平台 HTTP 凭据时，镜头审阅工单返回本地视频与质检帧的绝对路径，由已登录的 MiniMax Code 会话审阅。只有实际审阅过完整视频及质检帧才能提交为通过。配置了 HTTP 凭据时，沿用完整视频上传与 `mm_file://` 引用。
 
 所有本地素材在提交给 H3 Video / H3 Image / M4 视频质检前，由确定性 Worker 自动调用 `POST /v1/files/upload` 并按 `sha256` 缓存 `file_id`（记录 `uploadedAt`，超过 6 天自动视为过期重传）：
 

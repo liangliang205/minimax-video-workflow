@@ -1,7 +1,9 @@
 # MiniMax Video Workflow (`minimax_video_workflow`)
 
 > 基于 **MiniMax Code（M4）** 深度定制的强编排短视频生产工作流。  
-> **单一订阅跑通全链路**：M4（编排大脑 + 多模态质检 + 代码视频）+ H3 Image + H3 Video + MiniMax Audio（TTS / BGM / ASR）+ 本地工具链（HyperFrames / FFmpeg / VSR / ComfyUI）。
+> **默认走 MiniMax Code 宿主**：用已登录会话的工具处理媒体工单，结合本地 HyperFrames、FFmpeg、VSR 和 ComfyUI。默认无需配置 MiniMax API Key，具体生成能力取决于当前账号已启用的工具。
+
+[MiniMax 能力与选型表](miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/minimax-capabilities.md)随工作台发布。工作流优先匹配官方 MiniMax 工具，制作、审批与验收的独立规程由 Skill 按阶段加载。
 
 ## 设计理念
 
@@ -31,7 +33,7 @@
 需要 Node.js 22 或更新版本、pnpm、Git、FFmpeg 和 ffprobe。本地 Diffusers 适配器的 dry-run 需要 Python 3。
 
 1. 运行 `pnpm install` 和 `pnpm build`。
-2. 复制 `config/providers.example.yaml` 到 `config/providers.yaml`。设置所在地区的 MiniMax API 地址，并通过配置指定的环境变量传入 API Key。按需配置 MMX 命令及 HyperFrames、VSR、ComfyUI 路径。
+2. 复制 `config/providers.example.yaml` 到 `config/providers.yaml`，按需配置 HyperFrames、VSR、ComfyUI 路径。默认保留 `generationMode: host`。独立运行且需要直连平台时，再显式设为 `platform` 并按所选通道配置凭据。
 3. 通过 `pnpm host-config` 输出 MiniMax Code 的 MCP 注册片段，或直接运行 `node dist/cli/mvw.js guide` 查看流程。用 `node dist/cli/mvw.js tools` 查看同一套操作的输入格式。
 4. 在独立空目录建项。管理员只需在剧本、定妆、逐镜和交付节点记录导演决定。已有外部剧本可按 [导出模板](templates/external-script-prompt.md) 准备，再用 `import-script --project-dir <项目目录> --input-file <剧本.yaml>` 导入。
 5. 修改 `script.md` 后，用 `next` 获取带差异的同步工单。用 `render-doc --project-dir <项目目录> --format html` 生成浏览器审稿稿。
@@ -39,7 +41,7 @@
 
 ## 本地 ComfyUI 配乐
 
-在本地配置中保留 `music.mode: api`，并启用 `music.fallbackMode: local_comfyui`。项目会先尝试云端 Music API，调用失败时向本机 ComfyUI 提交内置的 MiniMax-Music3 工作流。需要全部使用本地配乐时，将 `music.mode` 设置为 `local_comfyui`。
+将 `music.mode` 设为 `local_comfyui`，或沿用 `music.fallbackMode: local_comfyui`。宿主模式中，两种写法都可从配乐工单直接运行本机 ComfyUI。也可在宿主会话提交已生成的音乐文件。仅在独立的 `platform` 模式下，`music.mode: api` 会优先尝试平台 Music API。
 
 `tools.local_comfyui` 的 `--server` 指向已启动的本机实例。示例使用 `http://127.0.0.1:8192`。该实例需有 MiniMax-Music3 原生节点，以及内置工作流指定的 INT8 扩散模型、INT8 文本编码器和 DAV VAE。适配器把定稿镜头的合计时长传给模型，最长 300 秒，并把输出转为 WAV 交给现有混音流程。
 

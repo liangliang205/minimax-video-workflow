@@ -98,6 +98,7 @@ export const minimaxSchema = z
 
 export const providersSchema = z
   .object({
+    generationMode: z.enum(['host', 'platform']).default('host'),
     minimax: minimaxSchema,
     tools: z
       .object({

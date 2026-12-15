@@ -8,10 +8,20 @@ export function mcpTools(module) {
   const allowed = new Set(module.operations.filter(operation => MCP_COMMANDS.includes(operation.command)).map(item => item.name));
   return module.toolDefinitions()
     .filter(tool => allowed.has(tool.name))
-    .map(tool => ({ ...tool, description: tool.description + '（工作台托管 MCP）' }));
+    .map(tool => ({ ...tool, description: tool.description + '（工作台托管 MCP；必须显式传 projectDir）' }));
 }
 
-export function createMcpHandler({ getEngine, getSettings, saveSettings, approvals }) {
+function requireProjectDir(args) {
+  const projectDir = typeof args?.projectDir === 'string' ? args.projectDir.trim() : '';
+  if (!projectDir) {
+    const error = new Error('必须显式提供 projectDir：工作台不再按对话回退到上一次的项目目录');
+    error.code = 'NO_PROJECT';
+    throw error;
+  }
+  return projectDir;
+}
+
+export function createMcpHandler({ getEngine, approvals, getVersion }) {
   return async function handleMcp(request, response) {
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -25,7 +35,7 @@ export function createMcpHandler({ getEngine, getSettings, saveSettings, approva
     for await (const part of request) {
       bytes += part.length;
       if (bytes > 10 * 1024 * 1024) return send(413);
-      parts.push(part);
+      parts.push(Buffer.from(part));
     }
     let message;
     try { message = JSON.parse(Buffer.concat(parts).toString()); }
@@ -38,7 +48,7 @@ export function createMcpHandler({ getEngine, getSettings, saveSettings, approva
     switch (message.method) {
       case 'initialize':
         return ok({ protocolVersion: PROTOCOL, capabilities: { tools: {} },
-          serverInfo: { name: 'video-workbench', version: '0.1.4' } });
+          serverInfo: { name: 'video-workbench', version: getVersion?.() ?? '0.0.0' } });
       case 'ping': return ok({});
       case 'tools/list': {
         const engine = await getEngine().catch(() => null);
@@ -47,8 +57,9 @@ export function createMcpHandler({ getEngine, getSettings, saveSettings, approva
       case 'tools/call': {
         const name = message.params?.name;
         try {
+          const args = { ...(message.params?.arguments ?? {}) };
           if (name === approvalTool.name) {
-            const request = await approvals.propose(message.params?.arguments);
+            const request = await approvals.propose(args);
             return ok({ content: [{ type: 'text', text: JSON.stringify({
               ok: true, status: 'pending', requestId: request.id, projectDir: request.projectDir,
               revision: request.revision, decision: request.decision, output: request.output,
@@ -57,18 +68,15 @@ export function createMcpHandler({ getEngine, getSettings, saveSettings, approva
             }) }] });
           }
           if (name === applyApprovalTool.name) {
-            const { requestId, response } = message.params?.arguments ?? {};
+            const { requestId, response } = args;
             const result = await approvals.resolve(requestId, response);
             return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, ...result }) }] });
           }
           const engine = await getEngine();
           const operation = engine.module.operations.find(item => item.name === name);
           if (!operation || !MCP_COMMANDS.includes(operation.command)) throw new Error('未知或未授权的工具：' + name);
-          const args = { ...(message.params?.arguments ?? {}) };
-          if (typeof args.projectDir !== 'string' || !args.projectDir.trim()) args.projectDir = getSettings().projectDir ?? '';
-          if (!args.projectDir) throw new Error('尚未选择项目目录');
+          args.projectDir = requireProjectDir(args);
           const result = await runOperation(engine, operation.command, args, MCP_COMMANDS);
-          if (operation.command === 'project-init') await saveSettings({ projectDir: args.projectDir });
           return ok({ content: [{ type: 'text', text: JSON.stringify({ ok: true, result }) }] });
         } catch (error) {
           return ok({ isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: errorPayload(error) }) }] });

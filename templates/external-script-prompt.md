@@ -22,6 +22,7 @@
 3. 所有 ID（`shot_id`、`anchor_id`、`beat_id` 等）只能使用字母、数字、下划线、短横线，并以字母或数字开头。
 4. 时间一律用**秒**（数字，不加单位）。台词、画面动作使用中文。
 5. 不要把分辨率、时长、画幅写进画面描述（它们由结构化字段控制，写进文字会被拒绝）。
+6. 同一个视频从开头到结尾的旁白必须使用同一音色。旁白标记为 `role: narration`，使用 `tts_voiceover` 并复用同一个 `voice_narrator` 锚点和 `voice_id`。补录也要沿用原音色。角色对白标记为 `role: dialogue`，可分别绑定音色。
 
 ### 二、Schema 精简说明
 
@@ -114,6 +115,7 @@ shots:                            # 有序分镜，至少 1 个
         action: 人物抬头，眉头微蹙                     # 只描述画面内可见内容
         dialogue:
           - speaker: 主持人                           # 必填：说话人显示名
+            role: narration                           # 主持人担任旁白，角色对白用 dialogue
             text: 你知道吗？                           # 必填
             speaker_anchor_id: char_host              # 可选：角色锚点
             delivery: 略带惊讶                         # 可选

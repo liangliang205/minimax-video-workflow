@@ -231,7 +231,9 @@ export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: Sho
   runtime.frames = frames.map((frame, index) => registerAsset(ctx.store.root, {
     id: id + '-frame-' + (index + 1), kind: 'keyframe', localPath: frame, derivedFrom: id,
   }).localPath);
-  runtime.videoRef = await ctx.provider.http.upload(archived, 'video_understanding', ctx.store.path('ledger/files-cache.json'));
+  runtime.videoRef = ctx.config.generationMode === 'platform' && ctx.provider.http.hasCredentials()
+    ? await ctx.provider.http.upload(archived, 'video_understanding', ctx.store.path('ledger/files-cache.json'))
+    : undefined;
   runtime.file = relativeFile(ctx.store, archived);
   runtime.probe = probe;
   ctx.state.stage = 'shot_review';

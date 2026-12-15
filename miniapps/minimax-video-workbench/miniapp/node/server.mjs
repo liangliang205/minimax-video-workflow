@@ -11,6 +11,11 @@ const MANIFEST = 'assets/manifest.json';
 const SCRIPT_DOC = 'script.md';
 /** Decisions the page may record as an explicit human request (never reachable through the page operation whitelist). */
 const EXPLICIT_DECISIONS = ['request_interpolate'];
+/** Every page request names the workspace it belongs to; bindings are stored per workspace. */
+const WORKSPACE_HEADER = 'x-mvw-workspace';
+/** Bindings of an unidentified workspace live in memory only and are never written to disk. */
+const EPHEMERAL_PREFIX = 'ephemeral:';
+const DEFAULT_WORKSPACE = 'default';
 
 async function readJsonBody(request, limit = 4 * 1024 * 1024) {
   let bytes = 0;
@@ -18,7 +23,7 @@ async function readJsonBody(request, limit = 4 * 1024 * 1024) {
   for await (const part of request) {
     bytes += part.length;
     if (bytes > limit) { const error = new Error('请求体过大'); error.code = 'PAYLOAD_TOO_LARGE'; throw error; }
-    parts.push(part);
+    parts.push(Buffer.from(part));
   }
   try { return JSON.parse(Buffer.concat(parts).toString()); }
   catch { const error = new Error('无效的 JSON 请求'); error.code = 'INVALID_INPUT'; throw error; }
@@ -29,33 +34,90 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
+/** Normalize a workspace directory into a stable key; returns null when the value cannot be used. */
+export function workspaceKey(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  if (value.startsWith(EPHEMERAL_PREFIX)) return value;
+  return value.replace(/[\\/]+$/, '').toLowerCase() || DEFAULT_WORKSPACE;
+}
+
+/** Header values are ISO-8859-1 only; the page percent-encodes workspace directories that may hold other characters. */
+function decodeWorkspaceHeader(raw) {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string' || !value.startsWith('v1:')) return value;
+  try { return decodeURIComponent(value.slice(3)); } catch { return value; }
+}
+
 /** Build the HTTP handler. `deps.loadEngine` lets tests inject a mock engine. */
 export function createRequestHandler(context, deps = {}) {
   const load = deps.loadEngine ?? loadEngine;
   const settingsFile = join(context.dataDir, 'settings.json');
-  let settings = { engineDir: DEFAULT_ENGINE_DIR, projectDir: null };
-  let job = null;
+  let settings = { engineDir: DEFAULT_ENGINE_DIR, projects: {} };
+  let version = '0.0.0';
+  /** projectDir -> background job; one job per project, never shared between projects. */
+  const jobs = new Map();
+  /** Workspace bindings that must not outlive this process. */
+  const memoryProjects = new Map();
 
   async function init() {
     await mkdir(context.dataDir, { recursive: true });
-    try { settings = { ...settings, ...JSON.parse(await readFile(settingsFile, 'utf8')) }; }
+    let stored = null;
+    try { stored = JSON.parse(await readFile(settingsFile, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (stored && typeof stored === 'object') {
+      if (typeof stored.engineDir === 'string' && stored.engineDir.trim()) settings.engineDir = stored.engineDir.trim();
+      const projects = stored.projects;
+      if (projects && typeof projects === 'object' && !Array.isArray(projects)) {
+        for (const [key, value] of Object.entries(projects)) {
+          const normalized = workspaceKey(key);
+          if (normalized && !normalized.startsWith(EPHEMERAL_PREFIX) && typeof value === 'string' && value.trim()) {
+            settings.projects[normalized] = value.trim();
+          }
+        }
+      }
+      // The former single global projectDir was shared by every conversation: drop it instead of migrating it.
+      if (stored.projectDir !== undefined) await persist();
+    }
+    try {
+      const manifest = JSON.parse(await readFile(join(context.pluginRoot, '.minimax-plugin/plugin.json'), 'utf8'));
+      if (typeof manifest.version === 'string') version = manifest.version;
+    } catch { /* the manifest is optional for tests */ }
   }
-  async function saveSettings(patch) {
-    settings = { ...settings, ...patch };
+
+  async function persist() {
     const temp = join(context.dataDir, randomUUID() + '.tmp');
     try { await writeFile(temp, JSON.stringify(settings, null, 2), { mode: 0o600 }); await rename(temp, settingsFile); }
     finally { await rm(temp, { force: true }); }
-    return settings;
-  }
-  const getEngine = () => load(settings.engineDir, deps.engineModule);
-  async function requireProject() {
-    if (!settings.projectDir) { const error = new Error('尚未选择项目目录'); error.code = 'NO_PROJECT'; throw error; }
-    return settings.projectDir;
   }
 
-  const approvals = createApprovals(() => settings, getEngine);
-  const handleMcp = createMcpHandler({ getEngine, getSettings: () => settings, saveSettings, approvals });
+  const projectFor = key => memoryProjects.get(key) ?? settings.projects[key] ?? null;
+  async function bindProject(key, projectDir) {
+    if (key.startsWith(EPHEMERAL_PREFIX)) { memoryProjects.set(key, projectDir); return; }
+    settings.projects[key] = projectDir;
+    await persist();
+  }
+  async function unbindProject(key) {
+    memoryProjects.delete(key);
+    if (key in settings.projects) { delete settings.projects[key]; await persist(); }
+  }
+
+  const getEngine = () => load(settings.engineDir, deps.engineModule);
+  async function requireProject(key) {
+    const projectDir = projectFor(key);
+    if (!projectDir) { const error = new Error('当前工作区尚未选择项目目录'); error.code = 'NO_PROJECT'; throw error; }
+    return projectDir;
+  }
+
+  const approvals = createApprovals({ getEngine, getEngineDir: () => settings.engineDir });
+  const handleMcp = createMcpHandler({ getEngine, approvals, getVersion: () => version });
+
+  function pageWorkspace(request, url) {
+    const header = request.headers[WORKSPACE_HEADER];
+    const key = workspaceKey(decodeWorkspaceHeader(header) ?? url.searchParams.get('workspace'));
+    if (!key) { const error = new Error('缺少工作区标识'); error.code = 'INVALID_INPUT'; throw error; }
+    return key;
+  }
 
   async function handle(request, response) {
     response.setHeader('Cache-Control', 'no-store');
@@ -73,29 +135,48 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;
     }
+
+    if (!path.startsWith('/api/')) { json(response, 404, { error: 'not_found' }); return; }
+    const workspace = pageWorkspace(request, url);
+
     if (request.method === 'GET' && path === '/api/settings') {
       let engineReady = false;
       let engineError = null;
       try { await getEngine(); engineReady = true; } catch (error) { engineError = errorPayload(error); }
-      return json(response, 200, { ...settings, engineReady, engineError });
+      return json(response, 200, {
+        engineDir: settings.engineDir, projectDir: projectFor(workspace),
+        workspace: { key: workspace, persistent: !workspace.startsWith(EPHEMERAL_PREFIX) },
+        engineReady, engineError,
+      });
     }
     if (request.method === 'POST' && path === '/api/settings') {
       const body = await readJsonBody(request);
-      const patch = {};
-      if (typeof body.engineDir === 'string' && body.engineDir.trim()) { patch.engineDir = body.engineDir.trim(); clearEngineCache(); }
-      if (body.projectDir === null || typeof body.projectDir === 'string') patch.projectDir = body.projectDir?.trim() || null;
-      if (patch.engineDir && !deps.engineModule) {
-        try { await load(patch.engineDir); } catch (error) { return json(response, 400, { ok: false, error: errorPayload(error) }); }
+      if (typeof body.engineDir === 'string' && body.engineDir.trim()) {
+        const engineDir = body.engineDir.trim();
+        if (!deps.engineModule) {
+          try { await load(engineDir); } catch (error) { return json(response, 400, { ok: false, error: errorPayload(error) }); }
+        }
+        settings.engineDir = engineDir;
+        clearEngineCache();
+        await persist();
       }
-      return json(response, 200, { ok: true, settings: await saveSettings(patch) });
+      if (body.projectDir === null) await unbindProject(workspace);
+      else if (typeof body.projectDir === 'string') {
+        if (!body.projectDir.trim()) { const error = new Error('项目目录不能为空'); error.code = 'INVALID_INPUT'; throw error; }
+        await bindProject(workspace, body.projectDir.trim());
+      }
+      return json(response, 200, { ok: true, settings: { engineDir: settings.engineDir, projectDir: projectFor(workspace) } });
     }
-    if (request.method === 'GET' && path === '/api/job') return json(response, 200, job);
+    if (request.method === 'GET' && path === '/api/job') {
+      const projectDir = projectFor(workspace);
+      return json(response, 200, projectDir ? jobs.get(projectDir) ?? null : null);
+    }
 
     if (request.method === 'POST' && path === '/api/operation') {
       const body = await readJsonBody(request);
       const command = body?.command;
       const args = { ...(body?.args ?? {}) };
-      if (command !== 'project-init' && typeof args.projectDir !== 'string') args.projectDir = await requireProject();
+      if (command !== 'project-init' && typeof args.projectDir !== 'string') args.projectDir = await requireProject(workspace);
       let temporary = null;
       if (command === 'import-script' && typeof args.script === 'string') {
         temporary = join(context.dataDir, 'import-' + randomUUID() + '.yaml');
@@ -104,10 +185,10 @@ export function createRequestHandler(context, deps = {}) {
         args.scriptPath = temporary;
       }
       try {
-      const engine = await getEngine();
-      const result = await runOperation(engine, command, args, PAGE_COMMANDS);
-      if (command === 'project-init') await saveSettings({ projectDir: args.projectDir });
-      return json(response, 200, { ok: true, result });
+        const engine = await getEngine();
+        const result = await runOperation(engine, command, args, PAGE_COMMANDS);
+        if (command === 'project-init') await bindProject(workspace, args.projectDir);
+        return json(response, 200, { ok: true, result });
       } finally { if (temporary) await rm(temporary, { force: true }); }
     }
 
@@ -117,7 +198,7 @@ export function createRequestHandler(context, deps = {}) {
       if (!decision || typeof decision.type !== 'string' || !EXPLICIT_DECISIONS.includes(decision.type)) {
         const error = new Error('不支持的显式申请'); error.code = 'INVALID_INPUT'; throw error;
       }
-      const projectDir = await requireProject();
+      const projectDir = await requireProject(workspace);
       const args = { projectDir, decision };
       if (Number.isSafeInteger(body?.expectedSerial)) args.expectedSerial = body.expectedSerial;
       const engine = await getEngine();
@@ -126,14 +207,18 @@ export function createRequestHandler(context, deps = {}) {
     }
 
     if (request.method === 'POST' && path === '/api/run-workers') {
-      if (job?.status === 'running') return json(response, 409, { ok: false, error: { code: 'JOB_RUNNING', message: '已有后台步骤在运行' } });
-      const projectDir = await requireProject();
+      const projectDir = await requireProject(workspace);
+      if (jobs.get(projectDir)?.status === 'running') return json(response, 409, { ok: false, error: { code: 'JOB_RUNNING', message: '该项目已有后台步骤在运行' } });
+      const { operation } = await readJsonBody(request);
+      if (operation !== undefined && operation !== 'bgm') {
+        return json(response, 400, { ok: false, error: { code: 'INVALID_INPUT', message: '页面仅能显式选择本机配乐备选' } });
+      }
       const current = { id: randomUUID(), status: 'running', started: Date.now(), finished: null, result: null, error: null };
-      job = current;
+      jobs.set(projectDir, current);
       void (async () => {
         try {
           const engine = await getEngine();
-          current.result = await runOperation(engine, 'run-workers', { projectDir }, ['run-workers']);
+          current.result = await runOperation(engine, 'run-workers', { projectDir, operation }, ['run-workers']);
           current.status = 'finished';
         } catch (error) { current.status = 'error'; current.error = errorPayload(error); }
         current.finished = Date.now();
@@ -142,7 +227,7 @@ export function createRequestHandler(context, deps = {}) {
     }
 
     if (request.method === 'GET' && path === '/api/assets') {
-      const projectDir = await requireProject();
+      const projectDir = await requireProject(workspace);
       const file = await resolveInside(projectDir, MANIFEST).catch(() => null);
       if (!file) return json(response, 200, { assets: [] });
       const manifest = JSON.parse(await readFile(file.path, 'utf8'));
@@ -151,14 +236,14 @@ export function createRequestHandler(context, deps = {}) {
       return json(response, 200, { assets });
     }
     if (request.method === 'GET' && path === '/api/script') {
-      const projectDir = await requireProject();
+      const projectDir = await requireProject(workspace);
       const file = await resolveInside(projectDir, SCRIPT_DOC);
       response.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
       response.end(await readFile(file.path, 'utf8'));
       return;
     }
     if (request.method === 'GET' && path === '/api/media') {
-      const projectDir = await requireProject();
+      const projectDir = await requireProject(workspace);
       const assetId = url.searchParams.get('assetId');
       if (!assetId) throw new PathError('INVALID_INPUT', 'assetId is required');
       const manifestFile = await resolveInside(projectDir, MANIFEST);
@@ -182,7 +267,7 @@ export function createRequestHandler(context, deps = {}) {
       if (!response.headersSent) json(response, status, { ok: false, error: errorPayload(error) });
       else response.end();
     }
-  }, init, getSettings: () => settings };
+  }, init, getSettings: () => ({ engineDir: settings.engineDir, projects: { ...settings.projects } }) };
 }
 
 /** MiniMax Code Node entry. */

@@ -281,6 +281,7 @@ export const dialogueLineSchema = z
   .object({
     speaker: text,
     text: text,
+    role: z.enum(['narration', 'dialogue']).optional(),
     /** Optional: voice anchor ID, delivery note, and/or start–end timing. */
     speaker_anchor_id: identifier.optional(),
     delivery: optionalText,

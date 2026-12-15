@@ -14,6 +14,7 @@ import { atomicWrite, sha256, WorkflowError } from '../storage/fs-store.js';
 import { SpendGuard, readJobs, totalSpent } from '../guards/spend-guard.js';
 import { requireExplicit } from '../guards/explicit-gate.js';
 import { requiresScriptSync } from '../guards/feedback-sync.js';
+import { checkedSpeechLines } from '../guards/narration.js';
 import { validatePrompt } from '../guards/prompt-gate.js';
 import { HybridProvider } from '../minimax/hybrid-provider.js';
 import { MediaTools } from './media.js';
@@ -26,12 +27,14 @@ import {
   generateImage, pollVideo, prepareReview, regenerateVideo, renderCode, shotAssetId, submitVideo, videoPromptFrames, type WorkerContext,
 } from './video-workers.js';
 import { alignSubtitles, buildDialogue, buildMusic } from './audio-workers.js';
+import { hostWork, importHostWork } from './host-work.js';
 
 const aims: Record<TicketStage, string> = {
-  script_author: '按创意简报编写可通过五维核对的唯一剧本。',
+  host_media: '使用 MiniMax Code 已授权的宿主工具，或提交本地现成素材。完成后将文件登记到当前工单。',
+  script_author: '按创意简报编写可通过五维核对的唯一剧本。全片旁白使用同一个 TTS 音色，角色对白单独标记。',
   script_sync: '将导演意见回写剧本并递增版本。',
   script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。',
-  references_author: '登记或生成定妆图，并绑定音色。',
+  references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。',
   video_prompt: '按照分镜验收条件编写 H3 提示词。',
   code_video_author: '在指定目录编写独立 HyperFrames 镜头。',
   shot_review: '观看完整视频与关键帧，逐项核对验收条件。',
@@ -199,7 +202,8 @@ export class Orchestrator {
       reviewFiles: checkpointReviewFiles(state, shotId),
       stepsSnapshot: snapshot(state, script, Boolean(blocker)), blocker,
       unknownJobs: unknown.map(({ jobId, targetId, kind }) => ({ jobId, targetId, kind })),
-      estimatedCost: totalSpent(store.root), budgetCap: store.project().budgetCap,
+      estimatedCost: totalSpent(store.root) + (state.hostEstimatedSpend ?? 0), budgetCap: store.project().budgetCap,
+      generationMode: this.config.generationMode,
       assetCount: Object.keys(readManifest(store.root).assets).length,
       autoApprove: state.autoApprove, master: state.master, output: state.output, explicitRequests: state.explicitRequests,
     };
@@ -223,6 +227,11 @@ export class Orchestrator {
       if (stage === 'code_video_author') context.directory = 'shots/' + shot.shot_id + '/code/';
       if (stage === 'shot_review') Object.assign(context, {
         video: runtime?.videoRef, localVideo: runtime?.file, frames: runtime?.frames, probe: runtime?.probe,
+      });
+      if (stage === 'shot_review' && runtime?.file) Object.assign(context, {
+        reviewSource: runtime.videoRef ? 'minimax_file' : 'local',
+        localVideoPath: store.path(runtime.file),
+        localFramePaths: (runtime.frames ?? []).map(path => store.path(path)),
       });
     }
     if (stage === 'master_composition' && script) Object.assign(context, {
@@ -250,6 +259,17 @@ export class Orchestrator {
       code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status,
       review: script ? state.shots[script.shots[state.index]?.shot_id]?.review : undefined,
     };
+    const work = script && hostWork(this.context(store, state, script));
+    if (work) {
+      const ticket = this.ticket(store, state, 'host_media', script);
+      Object.assign(ticket.context, {
+        ...work, projectDir: store.root, claimed: state.hostClaim?.ticketId === ticket.ticketId,
+        claimedTool: state.hostClaim?.ticketId === ticket.ticketId ? state.hostClaim.tool : undefined,
+        providerPolicy: 'minimax_only',
+        estimatedCost: status.estimatedCost, budgetCap: status.budgetCap,
+      });
+      return { code: 'TICKET_READY', ticket, stepsSnapshot: ticket.stepsSnapshot };
+    }
     if (workerSet.has(state.stage)) return { code: 'WORKER_REQUIRED', operation: state.stage, ...status };
     if (state.stage === 'released') return { code: 'RELEASED', ...status };
     const ticket = this.ticket(store, state, state.stage as TicketStage, script);
@@ -282,11 +302,12 @@ export class Orchestrator {
 
   submit(root: string, id: string, result: unknown) {
     const store = new ProjectStore(root, this.config);
-    return store.lock(() => {
+    return store.lock(async () => {
       const state = store.state();
       const script = store.script(state);
       const dirty = store.dirty(state);
-      const stage = dirty.dirty ? 'script_sync_from_md' : state.stage;
+      const work = !dirty.dirty && script ? hostWork(this.context(store, state, script)) : undefined;
+      const stage = dirty.dirty ? 'script_sync_from_md' : work ? 'host_media' : state.stage;
       if (!Object.hasOwn(submitSchemas, stage)) throw new WorkflowError('NO_ACTIVE_TICKET', 'Current stage does not accept a submission');
       if (id !== ticketId(state, stage, dirty.dirty ? dirty.sha256 : undefined)) {
         throw new WorkflowError('STALE_TICKET', 'Request the current work ticket');
@@ -295,6 +316,25 @@ export class Orchestrator {
       const shot = script?.shots[state.index];
       const runtime = shot && runtimeFor(state, shot.shot_id);
       switch (stage) {
+        case 'host_media': {
+          const submission = submitSchemas.host_media.parse(result);
+          const task = work!;
+          if ('claim' in submission) {
+            if (task.kind === 'recover_video') throw new WorkflowError('HOST_RECOVERY_ONLY', 'Recover the existing task without submitting a new one');
+            if (state.hostClaim?.ticketId === id) throw new WorkflowError('HOST_WORK_ALREADY_CLAIMED', 'Resume the existing host work without generating again');
+            const estimated = (state.hostEstimatedSpend ?? 0) + task.estimate;
+            if (totalSpent(store.root) + estimated > store.project().budgetCap) {
+              throw new WorkflowError('BUDGET_EXCEEDED', 'This host work would exceed the project budget estimate');
+            }
+            state.hostClaim = { ticketId: id, tool: submission.tool };
+            state.hostEstimatedSpend = estimated;
+            store.save(state, 'Claim host media work');
+            return this.nextResult(store, state);
+          }
+          await importHostWork(this.context(store, state, script!), task, submission.assets);
+          state.hostClaim = undefined;
+          break;
+        }
         case 'script_author':
         case 'script_sync':
         case 'script_sync_from_md': {
@@ -381,6 +421,7 @@ export class Orchestrator {
       }
       if (entity.required_for_generation) throw new WorkflowError('ANCHOR_REQUIRED', entity.anchor_id);
     }
+    checkedSpeechLines(ctx.script, Object.fromEntries(voices.map(item => [item.anchorId, item.voiceId])));
     for (const item of assets) {
       const id = 'anchor-' + item.anchorId + '-r' + ctx.state.revision;
       const asset = registerAsset(ctx.store.root, { id, localPath: item.localPath, kind: 'anchor' });
@@ -453,6 +494,10 @@ export class Orchestrator {
       if (operation && operation !== state.stage) throw new WorkflowError('WORKER_NOT_READY', 'Current worker is ' + state.stage);
       const script = store.script(state)!;
       const ctx = this.context(store, state, script);
+      const work = hostWork(ctx);
+      if (work && (work.localWorker !== operation || !operation || state.hostClaim?.ticketId === ticketId(state, 'host_media'))) {
+        return this.nextResult(store, state);
+      }
       const shot = script.shots[state.index];
       const runtime = shot && runtimeFor(state, shot.shot_id);
       const stage = state.stage;

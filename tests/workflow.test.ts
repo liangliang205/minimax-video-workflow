@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -49,7 +49,7 @@ const script = (shots: Record<string, unknown>[] = [h3, code]) => ({
   global: { title: '演示', style_bible: '自然光', audio_strategy: 'hybrid' }, shots,
 });
 
-function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
+function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image'; host?: boolean } = {}) {
   const root = newRoot();
   const calls: { path: string; body: unknown }[] = [];
   const commands: { name: string; argv: string[] }[] = [];
@@ -115,6 +115,7 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
     return { stdout, stderr: '' };
   };
   const config = providersSchema.parse({
+    ...(opts.host ? {} : { generationMode: 'platform' }),
     minimax: {
       baseUrl: 'https://mock.minimax.invalid', apiKeyEnv: 'MOCK_MVW_KEY', defaultTransport: 'http',
       video: { defaultModel: 'MiniMax-H3', defaultResolution: '768P', estimatedCostPerSec: 1 },
@@ -130,8 +131,10 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image' } = {}) {
       interpolate: { executable: 'mock-interpolate', args: ['{{input}}', '{{output}}', '{{multiplier}}'] },
     },
   });
-  const engine = new Orchestrator(config, { fetch: fetcher, exec: executor, key: () => 'mock-token' });
-  return { root, calls, commands, engine };
+  let credentialAvailable = true;
+  const setCredentialAvailable = (available: boolean) => { credentialAvailable = available; };
+  const engine = new Orchestrator(config, { fetch: fetcher, exec: executor, key: () => credentialAvailable ? 'mock-token' : undefined });
+  return { root, calls, commands, engine, setCredentialAvailable };
 }
 
 async function ticket(engine: Orchestrator, root: string, role: string, result: unknown) {
@@ -185,7 +188,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
   });
 
   it('runs H3 then HyperFrames in serial, shares review, keeps release manual, and gates both post-processors', async () => {
-    const { root, engine, calls, commands } = setup();
+    const { root, engine, calls, commands, setCredentialAvailable } = setup();
     await plan(engine, root, script(), true);
     await expect(engine.runWorkers(root, 'vsr')).rejects.toMatchObject({ code: 'EXPLICIT_USER_REQUEST_REQUIRED' });
     await expect(engine.runWorkers(root, 'upscale')).rejects.toMatchObject({ code: 'EXPLICIT_USER_REQUEST_REQUIRED' });
@@ -197,7 +200,15 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     put(root, 'shots/chart/code/index.html', '<html></html>');
     await ticket(engine, root, 'code_video_author', { entryHtml: 'shots/chart/code/index.html' });
     await engine.runWorkers(root, 'code_render');
+    const callsBeforeQa = calls.length;
+    setCredentialAvailable(false);
     await engine.runWorkers(root, 'media_qa');
+    const localReview = (await engine.next(root)).ticket?.context;
+    expect(calls).toHaveLength(callsBeforeQa);
+    expect(localReview).toMatchObject({ reviewSource: 'local', localVideoPath: expect.stringMatching(/shot-chart-1\.mp4$/) });
+    expect(localReview?.video).toBeUndefined();
+    expect(localReview?.localFramePaths).toHaveLength(5);
+    setCredentialAvailable(true);
     await ticket(engine, root, 'shot_review', { ...review, issues: [{ severity: 'minor', description: '边缘模糊' }] });
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'human_checkpoint' });
     const shotFiles = (await engine.status(root)).reviewFiles;
@@ -216,7 +227,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
       .rejects.toMatchObject({ code: 'APPROVAL_STALE' });
     expect(await engine.humanDecide(root, { type: 'release' }, releaseStatus.serial))
       .toMatchObject({ code: 'RELEASED', output: 'exports/master.mp4' });
-    expect(calls.filter(call => call.path === '/v1/files/upload')).toHaveLength(2);
+    expect(calls.filter(call => call.path === '/v1/files/upload')).toHaveLength(1);
     expect(commands.filter(call => call.name === 'mock-hyperframes')).toHaveLength(2);
   });
 
@@ -319,6 +330,25 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(calls.some(call => call.path === '/v2/query/video_generation/verified')).toBe(true);
   });
 
+  it('rejects conflicting narrator bindings before the first shot and accepts the corrected binding', async () => {
+    const { root, engine, calls } = setup({ host: true });
+    const ids = ['opening', 'ending'];
+    const raw = {
+      ...script(ids.map(id => ({
+        ...h3, shot_id: id, anchor_refs: [id], audio: { mode: 'tts_voiceover', speaker_voice_anchor_id: id },
+        beats: [{ beat_id: 'b1', action: '树影移动', dialogue: [{ speaker: '旁白', text: '树影' }] }],
+      }))),
+      anchors: { entities: ids.map(anchor_id => ({ anchor_id, kind: 'voice', name: anchor_id, description: '同一旁白' })) },
+    };
+    await engine.projectInit(root, { ...project, autoApprove: true }, undefined, raw);
+    const bind = (end: string) => ticket(engine, root, 'references_author', {
+      voices: [{ anchorId: 'opening', voiceId: 'voice-a' }, { anchorId: 'ending', voiceId: end }],
+    });
+    await expect(bind('voice-b')).rejects.toMatchObject({ code: 'NARRATION_VOICE_MISMATCH' });
+    expect((await bind('voice-a')).ticket?.role).toBe('video_prompt');
+    expect(calls).toEqual([]);
+  });
+
   it('runs TTS, cloud BGM with a local fallback, then ASR in that order', async () => {
     const bgm = put(newRoot(), 'manual.wav', 'synthetic local audio');
     const { root, engine, calls } = setup({ bgm });
@@ -336,9 +366,64 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
     const audioCalls = calls.filter(call => ['/v1/t2a_v2', '/v1/music_generation', '/v1/speech_to_text'].includes(call.path));
     expect(audioCalls.map(call => call.path)).toEqual(['/v1/t2a_v2', '/v1/music_generation', '/v1/speech_to_text']);
-    expect(audioCalls[0].body).toMatchObject({ subtitle_enable: true, subtitle_type: 'word' });
+    expect(audioCalls[0].body).toMatchObject({ subtitle_enable: true, subtitle_type: 'word', voice_setting: { voice_id: 'mock-voice' } });
     expect((audioCalls[2].body as FormData).get('timestamp_level')).toBe('word');
     expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav'), 'utf8')).toBe('synthetic local audio');
+  });
+
+  it('uses host media tickets by default and completes the media pipeline with no key or platform calls', async () => {
+    const bgm = put(newRoot(), 'existing-bgm.wav', 'mock local fallback');
+    const { root, engine, calls, setCredentialAvailable } = setup({ host: true, bgm });
+    setCredentialAvailable(false);
+    const ownScript = {
+      ...script([{
+        ...h3, anchor_refs: ['voice', 'portrait'], audio: { mode: 'tts_voiceover', speaker_voice_anchor_id: 'voice' },
+        beats: [{ beat_id: 'beat', action: '树影移动', dialogue: [{ speaker: '旁白', text: '树影' }, { speaker: '解说', text: '移动' }] }],
+      }]),
+      anchors: { entities: [
+        { anchor_id: 'voice', kind: 'voice', name: '旁白', description: '自然口吻', voice_spec: { voice_id: 'mock-voice' } },
+        { anchor_id: 'portrait', kind: 'character', name: '演员', description: '浅灰外套' },
+      ] },
+      post_production: { audio_tracks: [{ kind: 'bgm', track_id: 'music', description: '舒缓弦乐' }] },
+    };
+    await engine.projectInit(root, { ...project, autoApprove: true }, undefined, ownScript);
+    await ticket(engine, root, 'references_author', {
+      images: [{ anchorId: 'portrait', request: { prompt: '浅灰外套角色的自然光肖像', area: '2K' } }],
+    });
+    expect((await engine.next(root)).ticket?.context).toMatchObject({ kind: 'image', outputs: ['portrait'] });
+    await ticket(engine, root, 'host_media', { assets: [{ id: 'portrait', localPath: put(root, 'imports/portrait.png', 'mock image') }] });
+    await ticket(engine, root, 'video_prompt', { prompt: '浅灰外套的演员站在庭院中，树影缓慢移动' });
+    const video = await engine.runWorkers(root, 'video_submit');
+    expect(video.ticket?.context).toMatchObject({ kind: 'video', outputs: ['first'], claimed: false });
+    const id = video.ticket!.ticketId;
+    await expect(engine.submit(root, id, { claim: true, provider: 'other', tool: 'other_tool' })).rejects.toThrow();
+    const claim = { claim: true, provider: 'minimax', tool: 'native_h3_fixture' };
+    await engine.submit(root, id, claim);
+    expect((await engine.next(root)).ticket?.context).toMatchObject({ claimed: true, claimedTool: 'native_h3_fixture', providerPolicy: 'minimax_only' });
+    await expect(engine.submit(root, id, claim)).rejects.toMatchObject({ code: 'HOST_WORK_ALREADY_CLAIMED' });
+    await engine.submit(root, id, { assets: [{ id: 'first', localPath: put(root, 'imports/first.mp4', 'mock video') }] });
+    await engine.runWorkers(root, 'media_qa');
+    expect((await engine.next(root)).ticket?.context).toMatchObject({ reviewSource: 'local' });
+    await ticket(engine, root, 'shot_review', review);
+    expect((await engine.next(root)).ticket?.context).toMatchObject({
+      kind: 'speech', outputs: ['tts-first-1', 'tts-first-2'],
+      request: { lines: [1, 2].map(() => ({ narration: true, voice_setting: { voice_id: 'mock-voice' } })) },
+    });
+    const first = { id: 'tts-first-1', localPath: put(root, 'imports/voice.wav', 'mock voice'), voiceId: 'mock-voice' };
+    const last = { id: 'tts-first-2', localPath: put(root, 'imports/end.wav', 'mock end') };
+    await expect(ticket(engine, root, 'host_media', { assets: [first, last] }))
+      .rejects.toMatchObject({ code: 'NARRATION_VOICE_REQUIRED' });
+    await expect(ticket(engine, root, 'host_media', { assets: [first, { ...last, voiceId: 'other' }] }))
+      .rejects.toMatchObject({ code: 'NARRATION_VOICE_MISMATCH' });
+    expect(existsSync(join(root, 'assets/audio/r1/tts-first-1.wav'))).toBe(false);
+    await ticket(engine, root, 'host_media', { assets: [first, { ...last, voiceId: 'mock-voice' }] });
+    expect((await engine.runWorkers(root)).ticket?.context).toMatchObject({ kind: 'music', outputs: ['bgm'], localWorker: 'bgm' });
+    expect(existsSync(join(root, 'assets/audio/r1/bgm.wav'))).toBe(false);
+    await ticket(engine, root, 'host_media', { assets: [{ id: 'bgm', localPath: put(root, 'imports/bgm.wav', 'mock music') }] });
+    const subtitle = put(root, 'imports/transcript.json', JSON.stringify({ segments: [{ start_sec: 0, end_sec: 1, text: '树影' }] }));
+    await ticket(engine, root, 'host_media', { assets: [{ id: 'subtitles', localPath: subtitle }] });
+    expect((await engine.next(root)).ticket?.role).toBe('master_composition');
+    expect(calls).toEqual([]);
   });
 });
 

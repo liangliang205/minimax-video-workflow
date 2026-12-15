@@ -9,10 +9,10 @@
 
 `video_agent_orchestrator` 面向多宿主、多云供应商（Ark / Bailian / MMX + 腾讯云中转 + 本地 WeMM）。在**只订阅 MiniMax 一家**的个人/小团队高效生产场景下，深度定制可以带来四个质变：
 
-1. **订阅与工具链极简闭环**：文本/多模态/前端代码（M4）、生图与 1–16 图编辑（H3 Image）、生视频（H3 Video V2）、配音/配乐/字幕对齐（TTS / BGM / ASR）全部走 **MMX CLI + 同 Key 官方 HTTP API 双通道**，本地素材通过官方 `/v1/files/upload`（`mm_file://{file_id}`）直传，**彻底告别第三方公网图床与腾讯云中转**。
+1. **宿主优先的工具链**：默认由 MiniMax Code 中的 Agent 领取媒体工单，使用宿主已授权的生成工具，把本地文件交回引擎。引擎管理状态、预算估计、审核和剪辑。独立运行时可用 `generationMode: platform` 启用 MMX CLI 与官方 HTTP API。
 2. **发挥 M4 最大长板（前端 + 原生视频/图像多模态）**：
    - **代码视频一等公民**：文字动效、数据图表、产品 UI 演示、知识卡片、片头/转场不再硬凑给 AI 视频模型，直接由 M4 编写 **HyperFrames** 代码镜头渲染。
-   - **双层原生多模态质检**：通过官方 `purpose=video_understanding` 上传完整 MP4（`mm_file://{file_id}`，≤ 512MB）让 **M4 直看完整视频**，再辅以 FFmpeg 关键帧截图精查细节，无需部署吃显存的本地 WeMM。
+   - **双层原生多模态质检**：先用 FFmpeg 抽关键帧，再审阅完整 MP4。有平台凭据时可通过 `purpose=video_understanding` 生成 `mm_file://{file_id}` 引用（≤ 512MB）。缺少平台凭据时，由 MiniMax Code 会话使用审片工单附带的本地视频和质检帧。
 3. **补齐 M4 短板（创作解耦 + H3-Context-IR）**：将「**视频制作初始阶段**（剧本、锚点、分镜）」彻底模块化，既支持 M4 默认生成，更优先支持**外部强创作模型事前写好剧本直接注入**；生成前还可选调官方 `/v2/h3_context_ir` 深化多模态视频 Prompt（不消耗视频生成额度）。
 4. **H3 原生三档分辨率弹性**：H3 支持 `480P / 768P / 2K`、`4–15s` 逐秒时长、原生 `generate_audio` 开关与 6 种画幅；支持「`480P/768P` 试拍 → **官方 `/v2/video_regeneration` 768P→2K 再生** 或直出 `2K` → 按需 **ComfyUI 整片 2K 超分**」全梯度策略。
 

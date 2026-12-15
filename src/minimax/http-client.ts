@@ -59,6 +59,10 @@ export class MiniMaxHttp {
     private readonly key: () => string | undefined = () => process.env[config.apiKeyEnv],
   ) {}
 
+  hasCredentials(): boolean {
+    return Boolean(this.key()?.trim());
+  }
+
   private async request(path: string, body?: Json | FormData, timeout = 120000): Promise<Json> {
     const key = this.key();
     if (!key) throw new WorkflowError('PROVIDER_REJECTED', 'Missing MiniMax credential in ' + this.config.apiKeyEnv);

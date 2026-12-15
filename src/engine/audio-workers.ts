@@ -1,7 +1,9 @@
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { z } from 'zod';
 import { interpolate } from '../cli/exec-runner.js';
 import type { Shot } from '../schemas/script.js';
+import { checkedSpeechLines } from '../guards/narration.js';
 import { registerAsset } from '../storage/asset-manifest.js';
 import { WorkflowError, readJson, writeJson } from '../storage/fs-store.js';
 import { record } from '../minimax/http-client.js';
@@ -19,7 +21,25 @@ function register(ctx: WorkerContext, name: string, path: string, kind: 'voiceov
   return registerAsset(ctx.store.root, { id: name + '-r' + ctx.state.revision, localPath: path, kind }).localPath;
 }
 
-export async function buildDialogue(ctx: WorkerContext) {
+export function dialogueRequests(ctx: WorkerContext) {
+  return checkedSpeechLines(ctx.script, ctx.state.voices);
+}
+
+export async function buildDialogue(ctx: WorkerContext, imported?: Map<string, { localPath: string; subtitlesPath?: string; voiceId?: string }>) {
+  const requests = dialogueRequests(ctx);
+  if (ctx.config.generationMode === 'host') {
+    const narration = requests.filter(line => line.narration);
+    for (const line of narration) {
+      const voice = imported?.get(line.id)?.voiceId;
+      if (narration.length > 1 && !voice) {
+        throw new WorkflowError('NARRATION_VOICE_REQUIRED', `请为旁白 ${line.id} 回传实际使用的 voiceId。`);
+      }
+      if (voice && voice !== line.voice_setting.voice_id) {
+        throw new WorkflowError('NARRATION_VOICE_MISMATCH', `旁白 ${line.id} 应使用音色 ${line.voice_setting.voice_id}，收到 ${voice}。`);
+      }
+    }
+  }
+  const byId = new Map(requests.map(request => [request.id, request]));
   const segments: string[] = [];
   const subtitlePaths: string[] = [];
   const subtitleTimeline: { localPath: string; offset: number; start: number; end: number }[] = [];
@@ -34,39 +54,43 @@ export async function buildDialogue(ctx: WorkerContext) {
       const clips: { path: string; offset: number }[] = [];
       let nextOffset = 0;
       for (const [index, { beat, line }] of inputs.entries()) {
-        const voiceMatch = ctx.script.anchors.entities.find(item => item.kind === 'voice' &&
-          (item.anchor_id === line.speaker_anchor_id || item.name === line.speaker));
-        const anchor = voiceMatch?.anchor_id ?? shot.audio.speaker_voice_anchor_id ?? line.speaker;
-        const voice = ctx.state.voices[anchor];
-        if (!voice) throw new WorkflowError('VOICE_ANCHOR_REQUIRED', anchor + ' in ' + shot.shot_id);
-        const voiceSpec = ctx.script.anchors.entities.find(item => item.anchor_id === anchor)?.voice_spec;
         const prefix = 'tts-' + shot.shot_id + '-' + (index + 1);
         const output = ctx.store.path(relativeAudio(ctx, prefix + '.wav'));
         const receipt = ctx.store.path(relativeAudio(ctx, prefix + '.json'));
-        if (!existsSync(receipt)) {
-          if (ctx.store.dirty(ctx.state).dirty) throw new WorkflowError('HUMAN_DOC_EDIT_DETECTED', 'Sync script.md before speech synthesis');
-          const result = await ctx.provider.speech({
-            text: line.text,
-            voice_setting: { voice_id: voice, speed: voiceSpec?.speed ?? 1, emotion: voiceSpec?.emotion },
-            audio_setting: { format: 'wav', sample_rate: 32000, channel: 1 },
-          });
-          const data = result.data ? record(result.data) : result;
-          mkdirSync(dirname(receipt), { recursive: true });
-          writeJson(receipt, data);
+        let subtitle: unknown;
+        if (ctx.config.generationMode === 'host') {
+          const source = imported?.get(prefix);
+          if (!source) throw new WorkflowError('HOST_MEDIA_REQUIRED', prefix);
+          const sourcePath = ctx.store.path(source.localPath);
+          if (sourcePath !== output) await ctx.media.ffmpegOutput(['-i', sourcePath, '-vn', '-ar', '32000', '-ac', '1'], output);
+          if (source.subtitlesPath) subtitle = readJson(ctx.store.path(source.subtitlesPath));
+        } else {
+          if (!existsSync(receipt)) {
+            if (ctx.store.dirty(ctx.state).dirty) throw new WorkflowError('HUMAN_DOC_EDIT_DETECTED', 'Sync script.md before speech synthesis');
+            const { text, voice_setting } = byId.get(prefix)!;
+            const result = await ctx.provider.speech({
+              text, voice_setting,
+              audio_setting: { format: 'wav', sample_rate: 32000, channel: 1 },
+            });
+            const data = result.data ? record(result.data) : result;
+            mkdirSync(dirname(receipt), { recursive: true });
+            writeJson(receipt, data);
+          }
+          const data = readJson<Record<string, unknown>>(receipt);
+          if (!existsSync(output)) await ctx.provider.http.saveAudio(data, output);
+          subtitle = data.subtitle_file ?? data.subtitles;
         }
-        const data = readJson<Record<string, unknown>>(receipt);
-        if (!existsSync(output)) await ctx.provider.http.saveAudio(data, output);
-        register(ctx, prefix, output, 'voiceover');
         const clip = await ctx.media.probe(output);
+        if (!clip.hasAudio || !(clip.duration > 0)) throw new WorkflowError('INVALID_MEDIA', prefix);
+        register(ctx, prefix, output, 'voiceover');
         const timing = typeof line.timing === 'object' ? line.timing.start_sec :
           typeof line.timing === 'string' ? Number(line.timing.match(/^[\s]*([\d.]+)/)?.[1]) : undefined;
         const offset = Math.max(nextOffset, timing ?? beat.start_sec ?? 0);
         nextOffset = offset + clip.duration;
         clips.push({ path: output, offset });
-        const subtitle = data.subtitle_file ?? data.subtitles;
         if (subtitle !== undefined) {
           const subtitlePath = ctx.store.path(relativeAudio(ctx, prefix + '.subtitles.json'));
-          if (typeof subtitle === 'string' && /^https?:\/\//i.test(subtitle)) {
+          if (ctx.config.generationMode === 'platform' && typeof subtitle === 'string' && /^https?:\/\//i.test(subtitle)) {
             if (!existsSync(subtitlePath)) await ctx.provider.http.download(subtitle, subtitlePath);
           } else {
             writeJson(subtitlePath, subtitle);
@@ -143,15 +167,42 @@ export async function renderMusic(ctx: WorkerContext, mode: MusicMode, prompt: s
   await ctx.provider.http.saveAudio(readJson(receipt), output);
 }
 
-export async function buildMusic(ctx: WorkerContext) {
+export function musicPrompt(ctx: WorkerContext) {
   const tracks = ctx.script.post_production.audio_tracks.filter(track => track.kind === 'bgm');
-  if (tracks.length || ctx.script.global.audio_strategy === 'music_only') {
+  if (!tracks.length && ctx.script.global.audio_strategy !== 'music_only') return undefined;
+  return tracks.map(track => [track.style, track.description].filter(Boolean).join(' ')).join('\n') ||
+    'Instrumental score for ' + ctx.script.global.title + '. ' + ctx.script.global.style_bible;
+}
+
+export function localMusicMode(ctx: WorkerContext) {
+  const { mode, fallbackMode, localModel } = ctx.config.minimax.music;
+  const local = mode === 'api' ? fallbackMode : mode;
+  if (ctx.config.generationMode === 'host' && local && local !== 'local_file' &&
+      localModel?.toLowerCase() !== 'minimaxai/minimax-music3') return undefined;
+  if (local === 'local_comfyui' || local === 'local_diffusers') return ctx.config.tools[local] ? local : undefined;
+  return local;
+}
+
+export function canRunLocalMusic(ctx: WorkerContext) {
+  return Boolean(localMusicMode(ctx)) || existsSync(ctx.store.path(relativeAudio(ctx, 'bgm.wav')));
+}
+
+export async function buildMusic(ctx: WorkerContext, imported?: string) {
+  const tracks = ctx.script.post_production.audio_tracks.filter(track => track.kind === 'bgm');
+  const prompt = musicPrompt(ctx);
+  if (prompt) {
     const config = ctx.config.minimax.music;
-    const prompt = tracks.map(track => [track.style, track.description].filter(Boolean).join(' ')).join('\n') ||
-      'Instrumental score for ' + ctx.script.global.title + '. ' + ctx.script.global.style_bible;
     const output = ctx.store.path(relativeAudio(ctx, 'bgm.wav'));
     mkdirSync(dirname(output), { recursive: true });
-    if (!existsSync(output)) {
+    if (imported) {
+      const source = ctx.store.path(imported);
+      if (source !== output) await ctx.media.ffmpegOutput(['-i', source, '-vn', '-ar', '48000'], output);
+      if (!(await ctx.media.probe(output)).hasAudio) throw new WorkflowError('INVALID_MEDIA', imported);
+    } else if (!existsSync(output) && ctx.config.generationMode === 'host') {
+      const mode = localMusicMode(ctx);
+      if (!mode) throw new WorkflowError('HOST_MEDIA_REQUIRED', 'Import a music track or configure a local provider');
+      await renderMusic(ctx, mode, prompt, output);
+    } else if (!existsSync(output)) {
       try {
         await renderMusic(ctx, config.mode, prompt, output);
       } catch (error) {
@@ -188,18 +239,43 @@ export async function buildMusic(ctx: WorkerContext) {
   ctx.state.stage = 'asr';
 }
 
-export async function alignSubtitles(ctx: WorkerContext) {
+function subtitleModes(ctx: WorkerContext) {
   const subtitles = ctx.script.post_production.subtitles;
   const hasDialogue = ctx.script.shots.some(shot => shot.audio.mode === 'native_speech' || dialogue(shot).length);
-  if (subtitles.enabled && subtitles.engine !== 'none' && hasDialogue) {
+  const active = subtitles.enabled && subtitles.engine !== 'none' && hasDialogue;
+  const useTts = subtitles.engine === 'tts_timestamps' && Boolean(ctx.state.audio.ttsSubtitles?.length) &&
+    ctx.script.shots.every(shot => shot.audio.mode !== 'native_speech');
+  return { active, useTts };
+}
+
+export function needsTranscription(ctx: WorkerContext) {
+  const { active, useTts } = subtitleModes(ctx);
+  return active && !useTts && !existsSync(ctx.store.path(relativeAudio(ctx, 'subtitles.json')));
+}
+
+const timedTranscript = z.object({
+  segments: z.array(z.object({
+    start_sec: z.number().finite().nonnegative(),
+    end_sec: z.number().finite().positive(),
+    text: z.string().trim().min(1),
+  }).passthrough().refine(segment => segment.end_sec > segment.start_sec, 'Subtitle end must follow its start')).min(1),
+}).passthrough();
+
+export async function alignSubtitles(ctx: WorkerContext, imported?: string) {
+  const { active, useTts } = subtitleModes(ctx);
+  if (active) {
     const output = ctx.store.path(relativeAudio(ctx, 'subtitles.json'));
-    if (subtitles.engine === 'tts_timestamps' && ctx.state.audio.ttsSubtitles?.length &&
-        ctx.script.shots.every(shot => shot.audio.mode !== 'native_speech')) {
+    if (useTts) {
       writeJson(output, {
         format: 'tts_timestamps',
         tracks: readJson(ctx.store.path(relativeAudio(ctx, 'tts-timeline.json'))),
       });
+    } else if (imported) {
+      const data = timedTranscript.safeParse(readJson(ctx.store.path(imported)));
+      if (!data.success) throw new WorkflowError('INVALID_MEDIA', 'Supply timed JSON segments with start_sec, end_sec and text');
+      writeJson(output, data.data);
     } else if (!existsSync(output)) {
+      if (ctx.config.generationMode === 'host') throw new WorkflowError('HOST_MEDIA_REQUIRED', 'Import a timed transcript');
       const prepared = ctx.store.path(relativeAudio(ctx, 'asr-input.wav'));
       await ctx.media.prepForAsr(ctx.store.path(ctx.state.audio.dialogue!), prepared);
       if (ctx.store.dirty(ctx.state).dirty) throw new WorkflowError('HUMAN_DOC_EDIT_DETECTED', 'Sync script.md before transcription');

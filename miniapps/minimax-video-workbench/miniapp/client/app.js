@@ -4,8 +4,14 @@ import { reviewSectionForStage, splitDirectorScript } from './director-review.mj
 const $ = id => document.getElementById(id);
 const notice = text => { $('notice').textContent = text ?? ''; };
 
-async function api(path, options) {
-  const response = await fetch(path, options);
+const WORKSPACE_HEADER = 'x-mvw-workspace';
+let workspaceKey = null;
+let workspaceLabel = '';
+/** Header values must be ISO-8859-1; workspace directories may hold other characters, so the page percent-encodes the key. */
+const workspaceHeader = () => 'v1:' + encodeURIComponent(String(workspaceKey));
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: { ...(options.headers ?? {}), [WORKSPACE_HEADER]: workspaceHeader() } });
   const text = await response.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
@@ -16,6 +22,22 @@ async function api(path, options) {
   return body;
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+/** Identify the workspace of the chat this page is open in. Without it nothing is remembered. */
+async function resolveWorkspace() {
+  try {
+    const host = window.miniapp;
+    if (!host?.session?.get) throw new Error('unsupported');
+    const chat = await host.session.get();
+    const dir = typeof chat?.workspaceDir === 'string' ? chat.workspaceDir.trim() : '';
+    if (dir) { workspaceKey = dir; workspaceLabel = dir; return; }
+    if (chat) { workspaceKey = 'default'; workspaceLabel = '默认工作区（当前对话没有指定项目目录）'; return; }
+    throw new Error('no chat');
+  } catch {
+    workspaceKey = 'ephemeral:' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    workspaceLabel = '未识别工作区：本次打开不保存项目绑定';
+  }
+}
 
 let lastStatus = null;
 let projectDir = '';
@@ -46,6 +68,7 @@ const nextLabels = {
 
 async function loadSettings() {
   const settings = await api('/api/settings');
+  $('workspaceState').textContent = settings.workspace?.persistent ? '工作区：' + workspaceLabel : workspaceLabel;
   $('engineDir').value = settings.engineDir ?? '';
   $('projectDir').value = settings.projectDir ?? '';
   $('engineState').textContent = settings.engineReady ? '引擎就绪' : '引擎未就绪';
@@ -108,8 +131,12 @@ function renderStatus(status) {
 
 function renderNext(next) {
   nextAction = next;
-  $('nextBox').textContent = nextLabels[next?.code] ?? '选择项目后查看当前任务。';
-  $('runWorkers').hidden = next?.code !== 'WORKER_REQUIRED';
+  const localWorker = next?.ticket?.context?.localWorker;
+  $('nextBox').textContent = next?.ticket?.role === 'host_media'
+    ? '在 MiniMax Code 对话中处理媒体工单，或提交已有素材。'
+    : nextLabels[next?.code] ?? '选择项目后查看当前任务。';
+  $('runWorkers').textContent = localWorker === 'bgm' ? '使用本机配乐备选' : '运行后台步骤';
+  $('runWorkers').hidden = next?.code !== 'WORKER_REQUIRED' && !localWorker;
   $('reviewNow').hidden = !['BLOCKED_BY_HUMAN_CHECKPOINT', 'HUMAN_DOC_EDIT_DETECTED'].includes(next?.code);
   $('toChat').hidden = !next || ['WORKER_REQUIRED', 'RELEASED', 'EXTERNAL_SCRIPT_REQUIRED'].includes(next.code);
   $('toChat').textContent = next?.code === 'BLOCKED_BY_HUMAN_CHECKPOINT' ? '在对话中申请审批' : '发到 MiniMax Code 对话';
@@ -154,7 +181,7 @@ async function loadMedia() {
   box.textContent = '';
   for (const asset of assets) {
     const figure = document.createElement('figure');
-    const src = '/api/media?assetId=' + encodeURIComponent(asset.id);
+    const src = '/api/media?assetId=' + encodeURIComponent(asset.id) + '&workspace=' + encodeURIComponent(workspaceKey);
     const kind = String(asset.kind ?? '');
     let node;
     if (/video/.test(kind) || /\.(mp4|mov|webm)$/i.test(asset.localPath)) { node = document.createElement('video'); node.controls = true; node.preload = 'metadata'; }
@@ -233,7 +260,7 @@ function renderReview() {
 async function loadScript() {
   const request = ++scriptLoad;
   try {
-    const response = await fetch('/api/script');
+    const response = await fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } });
     const text = response.ok ? await response.text() : '';
     if (request !== scriptLoad) return;
     if (!text.trim()) {
@@ -347,7 +374,7 @@ document.addEventListener('click', async event => {
     } else if (target.id === 'runWorkers') {
       target.disabled = true;
       try {
-        await post('/api/run-workers', {});
+        await post('/api/run-workers', nextAction?.ticket?.context?.localWorker === 'bgm' ? { operation: 'bgm' } : {});
         notice('后台步骤已启动');
         await pollJob();
       } catch (error) {
@@ -378,7 +405,11 @@ async function pollJob() {
   await refresh();
 }
 
-refresh();
+async function start() {
+  await resolveWorkspace();
+  await refresh();
+}
+void start().catch(error => notice(error.message));
 const preferences = window.miniapp?.host?.ui?.subscribe?.(({ theme }) => {
   document.documentElement.dataset.theme = theme;
 });

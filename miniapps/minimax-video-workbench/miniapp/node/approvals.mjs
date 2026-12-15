@@ -12,11 +12,12 @@ const actions = {
 
 export const approvalTool = {
   name: 'mvw_request_approval',
-  description: 'Prepare a checkpoint decision. First post its reviewMarkdown file links as a visible chat message, then use the native ask_user questionnaire with Approve and Reject choices. This tool does not execute the decision.',
+  description: 'Prepare a checkpoint decision for one explicit project. First post its reviewMarkdown file links as a visible chat message, then use the native ask_user questionnaire with Approve and Reject choices. This tool does not execute the decision.',
   inputSchema: {
-    type: 'object', required: ['type'], additionalProperties: false,
+    type: 'object', required: ['type', 'projectDir'], additionalProperties: false,
     properties: {
       type: { enum: Object.keys(actions) },
+      projectDir: { type: 'string', minLength: 1 },
       shotId: { type: 'string' },
       in: { type: 'number', minimum: 0 },
       out: { type: 'number', exclusiveMinimum: 0 },
@@ -87,59 +88,60 @@ async function findReviewFiles(projectDir, status) {
   };
 }
 
-export function createApprovals(getSettings, getEngine) {
-  let pending = null;
+/** One pending request per project directory; projects never see each other's requests. */
+export function createApprovals({ getEngine, getEngineDir }) {
+  const pending = new Map();
   let resolving = false;
 
-  function current() {
-    const { projectDir, engineDir } = getSettings();
-    if (pending && (pending.expiresAt <= Date.now() || pending.projectDir !== projectDir || pending.engineDir !== engineDir)) {
-      pending = null;
-    }
-    return pending;
+  function current(projectDir) {
+    const request = pending.get(projectDir);
+    if (request && (request.expiresAt <= Date.now() || request.engineDir !== getEngineDir())) pending.delete(projectDir);
+    return pending.get(projectDir) ?? null;
   }
 
   async function propose(input) {
-    const { projectDir, engineDir } = getSettings();
-    if (!projectDir) fail('NO_PROJECT', '请先在工作台选择项目');
+    const projectDir = typeof input?.projectDir === 'string' ? input.projectDir.trim() : '';
+    if (!projectDir) fail('NO_PROJECT', '必须显式提供 projectDir');
+    const engineDir = getEngineDir();
     const engine = await getEngine();
     const status = await runOperation(engine, 'status', { projectDir }, ['status']);
     if (!Number.isSafeInteger(status.serial)) fail('ENGINE_UPDATE_REQUIRED', '请更新并重新构建工作流引擎');
     const decision = approvalDecision(input, status);
     const review = await findReviewFiles(projectDir, status);
-    if (getSettings().projectDir !== projectDir || getSettings().engineDir !== engineDir) {
-      fail('APPROVAL_STALE', '当前项目或引擎已切换');
-    }
-    const existing = current();
+    if (getEngineDir() !== engineDir) fail('APPROVAL_STALE', '引擎目录已切换');
+    const existing = current(projectDir);
     if (resolving) fail('APPROVAL_PENDING', '另一项审批正在提交');
     if (existing && existing.serial > status.serial) fail('APPROVAL_STALE', '已为更新的项目状态发起审批');
     if (existing && existing.serial === status.serial) {
       if (JSON.stringify(existing.decision) === JSON.stringify(decision)) return Object.assign(existing, review);
-      fail('APPROVAL_PENDING', '请先在 MiniMax Code 中处理已有的审批请求');
+      fail('APPROVAL_PENDING', '请先在 MiniMax Code 中处理该项目已有的审批请求');
     }
-    pending = {
+    const request = {
       id: randomUUID(), projectDir, engineDir, stage: status.stage, serial: status.serial,
       revision: status.revision, output: decision.type === 'release' ? status.output ?? status.master : undefined,
       decision, ...review, expiresAt: Date.now() + 15 * 60 * 1000,
     };
-    return pending;
+    pending.set(projectDir, request);
+    return request;
   }
 
   async function resolve(id, response) {
     if (response !== 'approve' && response !== 'reject') fail('INVALID_INPUT', '无效的审批结果');
-    const request = current();
+    let projectDir = null;
+    for (const [dir, request] of pending) { if (request.id === id) { projectDir = dir; break; } }
+    const request = projectDir === null ? null : current(projectDir);
     if (resolving || !request || request.id !== id) fail('APPROVAL_STALE', '审批已过期或已处理');
-    if (response === 'reject') { pending = null; return { status: 'rejected' }; }
+    if (response === 'reject') { pending.delete(projectDir); return { status: 'rejected' }; }
     resolving = true;
     try {
       const engine = await getEngine();
-      if (current() !== request) fail('APPROVAL_STALE', '审批已过期或项目已切换');
+      if (current(projectDir) !== request) fail('APPROVAL_STALE', '审批已过期或引擎已切换');
       const result = await runOperation(engine, 'human-decide', {
         projectDir: request.projectDir, decision: request.decision, expectedSerial: request.serial,
       }, ['human-decide']);
       return { status: 'approved', result };
     } finally {
-      pending = null;
+      pending.delete(projectDir);
       resolving = false;
     }
   }

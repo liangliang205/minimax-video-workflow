@@ -26,7 +26,7 @@ globalThis.fetch = async (input, init) => {
 };
 
 /** In-memory stand-in for the workflow engine: no HTTP, no CLI, no spend. */
-function mockEngine() {
+function mockEngine(options = {}) {
   const projects = new Map();
   const operations = [
     { name: 'mvw_project_init', command: 'project-init' },
@@ -70,15 +70,20 @@ function mockEngine() {
       return status(dir);
     }
     if (command === 'submit') return { ok: true };
-    if (command === 'run-workers') { project.stage = 'tts'; return status(dir); }
+    if (command === 'run-workers') {
+      if (options.runWorkersDelayMs) await new Promise(resolve => setTimeout(resolve, options.runWorkersDelayMs));
+      project.stage = 'tts';
+      return status(dir);
+    }
     throw new Error('unknown command ' + command);
   };
   module.operations = operations.map(item => ({ ...item, invoke: (_orchestrator, args) => runner(item.command, args) }));
   return { module, projects };
 }
 
-async function boot(engineModule) {
+async function boot(engineModule, options = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'mvw-workbench-'));
+  if (options.settings) await writeFile(join(dataDir, 'settings.json'), JSON.stringify(options.settings), 'utf8');
   const context = { pluginRoot: here, dataDir, listen: { host: '127.0.0.1', port: 0 }, signal: new AbortController().signal, logger: { info() {} } };
   const app = createRequestHandler(context, { engineModule, loadEngine: async () => ({ module: engineModule, orchestrator: {} }) });
   await app.init();
@@ -88,8 +93,12 @@ async function boot(engineModule) {
   return { base, dataDir, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
-const call = async (base, path, body, headers = {}) => {
-  const response = await fetch(base + path, body === undefined ? {} : {
+const WS_A = 'D:/workspaces/alpha';
+const WS_B = 'D:/workspaces/beta';
+const wsHeaders = key => ({ 'x-mvw-workspace': key });
+
+const call = async (base, path, body, headers = wsHeaders(WS_A)) => {
+  const response = await fetch(base + path, body === undefined ? { headers } : {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
   });
   const text = await response.text();
@@ -137,7 +146,7 @@ test('end to end: create project, import script, read status, human decision', a
   const status = await call(base, '/api/operation', { command: 'status' });
   assert.equal(status.body.result.blocker, 'BLOCKED_BY_HUMAN_CHECKPOINT');
 
-  const proposed = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script' });
+  const proposed = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir });
   const decided = await callMcpTool(base, 'mvw_apply_approval', { requestId: proposed.requestId, response: 'approve' });
   assert.equal(decided.result.stage, 'references_author');
   assert.deepEqual(engine.projects.get(projectDir).decisions, [{ type: 'approve_script' }]);
@@ -164,8 +173,13 @@ test('managed MCP exposes prepared approvals without the unrestricted decision t
   });
   assert.equal(blocked.body.result.isError, true);
 
+  const approval = list.body.result.tools.find(tool => tool.name === 'mvw_request_approval');
+  assert.deepEqual(approval.inputSchema.required, ['type', 'projectDir']);
+
+  const missing = await callMcpTool(base, 'mvw_status', {});
+  assert.equal(missing.error.code, 'NO_PROJECT');
   const status = await call(base, '/mcp/video-workbench', {
-    jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'mvw_status', arguments: {} },
+    jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'mvw_status', arguments: { projectDir } },
   });
   assert.equal(JSON.parse(status.body.result.content[0].text).result.stage, 'script_author');
   await close();
@@ -182,7 +196,7 @@ test('prepared chat approvals support cancellation and reject stale or repeated 
   const importScript = () => call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } });
   await importScript();
   const propose = async () => {
-    const request = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script' });
+    const request = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir });
     assert.equal(request.status, 'pending');
     assert.match(request.message, /ask_user/);
     assert.match(request.reviewFiles[0].path, /审批 # demo\/script\.md$/);
@@ -284,12 +298,13 @@ test('media is read by asset id, confined to the project, with HTTP range suppor
   const listed = await call(base, '/api/assets');
   assert.equal(listed.body.assets.length, 1);
 
-  const full = await fetch(base + '/api/media?assetId=clip');
+  const workspace = '&workspace=' + encodeURIComponent(WS_A);
+  const full = await fetch(base + '/api/media?assetId=clip' + workspace);
   assert.equal(full.status, 200);
   assert.equal(full.headers.get('accept-ranges'), 'bytes');
   assert.equal(Buffer.from(await full.arrayBuffer()).toString(), payload.toString());
 
-  const ranged = await fetch(base + '/api/media?assetId=clip', { headers: { Range: 'bytes=4-9' } });
+  const ranged = await fetch(base + '/api/media?assetId=clip' + workspace, { headers: { Range: 'bytes=4-9' } });
   assert.equal(ranged.status, 206);
   assert.equal(ranged.headers.get('content-range'), 'bytes 4-9/20');
   assert.equal(Buffer.from(await ranged.arrayBuffer()).toString(), '456789');
@@ -298,10 +313,10 @@ test('media is read by asset id, confined to the project, with HTTP range suppor
   await writeFile(join(projectDir, 'assets', 'manifest.json'), JSON.stringify({ assets: {
     composition: { localPath: 'shots/composition.html' }, outside: { localPath: '../secret.txt' },
   } }));
-  assert.equal((await fetch(base + '/api/media?assetId=composition')).status, 415);
-  assert.equal((await fetch(base + '/api/media?assetId=outside')).status, 403);
-  assert.equal((await fetch(base + '/api/project-file?path=shots/composition.html')).status, 404);
-  const missing = await fetch(base + '/api/media?assetId=nope');
+  assert.equal((await fetch(base + '/api/media?assetId=composition' + workspace)).status, 415);
+  assert.equal((await fetch(base + '/api/media?assetId=outside' + workspace)).status, 403);
+  assert.equal((await fetch(base + '/api/project-file?path=shots/composition.html' + workspace)).status, 404);
+  const missing = await fetch(base + '/api/media?assetId=nope' + workspace);
   assert.equal(missing.status, 404);
   await close();
 });
@@ -337,6 +352,100 @@ test('run-workers runs in the background and is reported by the job endpoint', a
   await close();
 });
 
+test('each workspace keeps its own project binding and the legacy global binding is dropped', async () => {
+  const engine = mockEngine();
+  const { base, dataDir, close } = await boot(engine.module, { settings: { engineDir: 'D:/engine', projectDir: 'D:/legacy/project' } });
+  const alpha = await call(base, '/api/settings');
+  assert.equal(alpha.status, 200);
+  assert.equal(alpha.body.projectDir, null);
+  const stored = JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8'));
+  assert.equal(stored.projectDir, undefined);
+  assert.deepEqual(stored.projects, {});
+
+  const projectA = join(dataDir, 'alpha-project');
+  const projectB = join(dataDir, 'beta-project');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'alpha' } } });
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectB, project: { project_id: 'beta' } } }, wsHeaders(WS_B));
+  assert.equal((await call(base, '/api/settings')).body.projectDir, projectA);
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders(WS_B))).body.projectDir, projectB);
+
+  const gamma = await call(base, '/api/settings', undefined, wsHeaders('D:/workspaces/gamma'));
+  assert.equal(gamma.body.projectDir, null);
+  const refused = await call(base, '/api/operation', { command: 'status' }, wsHeaders('D:/workspaces/gamma'));
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error.code, 'NO_PROJECT');
+
+  const other = join(dataDir, 'alpha-other');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: other, project: { project_id: 'alpha-other' } } });
+  assert.equal((await call(base, '/api/settings')).body.projectDir, other);
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders(WS_B))).body.projectDir, projectB);
+
+  await call(base, '/api/settings', { projectDir: null });
+  assert.equal((await call(base, '/api/settings')).body.projectDir, null);
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders(WS_B))).body.projectDir, projectB);
+
+  assert.equal((await fetch(base + '/api/settings')).status, 400);
+  await close();
+});
+
+test('an unidentified workspace is never written to disk', async () => {
+  const engine = mockEngine();
+  const { base, dataDir, close } = await boot(engine.module);
+  const projectDir = join(dataDir, 'ephemeral-project');
+  const created = await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'ephemeral-demo' } } }, wsHeaders('ephemeral:test-1'));
+  assert.equal(created.status, 200);
+  const settings = await call(base, '/api/settings', undefined, wsHeaders('ephemeral:test-1'));
+  assert.equal(settings.body.projectDir, projectDir);
+  assert.equal(settings.body.workspace.persistent, false);
+  const stored = await readFile(join(dataDir, 'settings.json'), 'utf8').catch(() => '{}');
+  assert.deepEqual(JSON.parse(stored).projects ?? {}, {});
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders('ephemeral:test-2'))).body.projectDir, null);
+  await close();
+});
+
+test('approvals and background jobs are kept per project', async () => {
+  const engine = mockEngine({ runWorkersDelayMs: 80 });
+  const { base, dataDir, close } = await boot(engine.module);
+  const projectA = join(dataDir, 'project-a');
+  const projectB = join(dataDir, 'project-b');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'project-a' } } });
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectB, project: { project_id: 'project-b' } } }, wsHeaders(WS_B));
+  await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectA, script: { shots: [] } } });
+  await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectB, script: { shots: [] } } });
+
+  const a = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: projectA });
+  const b = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: projectB });
+  assert.equal(a.status, 'pending');
+  assert.equal(b.status, 'pending');
+  assert.notEqual(a.requestId, b.requestId);
+  assert.equal((await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script' })).error.code, 'NO_PROJECT');
+
+  const decidedA = await callMcpTool(base, 'mvw_apply_approval', { requestId: a.requestId, response: 'approve' });
+  assert.equal(decidedA.status, 'approved');
+  assert.deepEqual(engine.projects.get(projectB).decisions, []);
+  const decidedB = await callMcpTool(base, 'mvw_apply_approval', { requestId: b.requestId, response: 'approve' });
+  assert.equal(decidedB.status, 'approved');
+  assert.equal((await callMcpTool(base, 'mvw_apply_approval', { requestId: a.requestId, response: 'approve' })).error.code, 'APPROVAL_STALE');
+
+  const startedA = await call(base, '/api/run-workers', {});
+  assert.equal(startedA.status, 202);
+  const startedB = await call(base, '/api/run-workers', {}, wsHeaders(WS_B));
+  assert.equal(startedB.status, 202);
+  const againA = await call(base, '/api/run-workers', {});
+  assert.equal(againA.status, 409);
+  assert.equal(againA.body.error.code, 'JOB_RUNNING');
+  for (const headers of [wsHeaders(WS_A), wsHeaders(WS_B)]) {
+    let job = null;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      job = (await call(base, '/api/job', undefined, headers)).body;
+      if (job?.status !== 'running') break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(job.status, 'finished');
+  }
+  await close();
+});
+
 test('package directory and zip contain every declared artifact', async () => {
   const dist = join(repo, 'miniapps', 'dist', 'minimax-video-workbench');
   const sourceManifest = JSON.parse(await readFile(join(here, '.minimax-plugin/plugin.json'), 'utf8'));
@@ -345,7 +454,8 @@ test('package directory and zip contain every declared artifact', async () => {
   for (const file of ['.minimax-plugin/plugin.json', 'package.json', 'servers.mcp.json', 'miniapp/miniapp.json',
     'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs',
     'miniapp/node/server.mjs', 'miniapp/node/mcp.mjs', 'miniapp/node/approvals.mjs',
-    'skills/minimax-video-workbench/SKILL.md', 'icon.png']) {
+    'skills/minimax-video-workbench/SKILL.md', 'skills/minimax-video-workbench/references/minimax-capabilities.md',
+    'skills/minimax-video-workbench/references/production.md', 'skills/minimax-video-workbench/references/review.md', 'icon.png']) {
     assert.ok(existsSync(join(dist, file)), 'missing in directory: ' + file);
   }
   const manifest = JSON.parse(await readFile(join(dist, '.minimax-plugin/plugin.json'), 'utf8'));
@@ -354,6 +464,7 @@ test('package directory and zip contain every declared artifact', async () => {
   assert.deepEqual(declaration.mcpEndpoints, [{ server: 'video-workbench', path: '/mcp/video-workbench' }]);
   assert.deepEqual(manifest.mcpServers, ['servers.mcp.json']);
   assert.equal(declaration.engines.mcode, '>=3.1.20');
+  assert.deepEqual(declaration.permissions, { session: ['read'] });
   assert.ok(!existsSync(join(dist, 'miniapp', 'node', 'node_modules')));
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
