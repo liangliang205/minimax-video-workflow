@@ -21,5 +21,6 @@
 { "action": "open", "pluginId": "minimax-video-workbench", "path": "/workbench" }
 ```
 
-4. 页面顶部应显示「引擎就绪」。在「项目与引擎」填入项目目录并点「切换项目」，即可看到进度、预算、素材和导演稿。
-5. 在 MiniMax Code 新一轮对话里引用工作台，确认 Agent 可用 `mvw_request_approval` 和 `mvw_apply_approval`。让 Agent 发起审批，核对左侧对话里的原生问卷，分别确认拒绝不变更状态、批准后按当前请求推进。将宿主的执行审批工具权限保留为询问。
+4. 页面顶部应显示「引擎就绪」。页首常显当前工作区、项目名和完整路径：在当前工作区里通过对话新建或导入项目后，页面会自动绑定；同一工作区有多个项目时用「切换项目」选择，损坏项目会显示诊断，旧版全局路径只作为迁移提示。切换后旧预览清空、旧审批作废、旧轮询停止。
+5. 打开「环境管理」页签（或运行 `mvw doctor --format json`）查看只读核查结果，页面不提供安装按钮。需要安装缺项时，在对话中让 Agent 用 `mvw_environment_plan` 生成计划，再用 `mvw_request_approval`（`type=install_environment`）贴出清单，经原生问卷确认后由 `mvw_apply_approval` 启动受控安装并复检。检测与计划不会下载软件或写入配置；安装只执行获批项，`dry-run` 通过不算模型就绪。
+6. 在 MiniMax Code 新一轮对话里引用工作台，确认 Agent 可用 `mvw_request_approval` 和 `mvw_apply_approval`（代码视频按风格确认一次、AI 视频逐镜确认、最终发布手动）。让 Agent 发起审批，核对左侧对话里的原生问卷，分别确认拒绝不变更状态、批准后按当前请求推进。需要恢复历史剧本时，在导演稿标题旁点击版本标记查看只读历史与对比，再在对话中让 Agent 用 `mvw_request_approval`（`type=restore_script`）预览影响并经原生问卷确认。将宿主的执行审批工具权限保留为询问。

@@ -14,11 +14,13 @@ await app.init();
 const server = createServer((request, response) => { void app.handle(request, response); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
+const workspace = dataDir;
+const ws = { 'x-mvw-workspace': workspace };
 const post = async (path, body) => (await fetch(base + path, {
-  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  method: 'POST', headers: { 'Content-Type': 'application/json', ...ws }, body: JSON.stringify(body),
 })).json();
 
-const settings = await (await fetch(base + '/api/settings')).json();
+const settings = await (await fetch(base + '/api/settings', { headers: ws })).json();
 const tools = await (await fetch(base + '/mcp/video-workbench', {
   method: 'POST', headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),

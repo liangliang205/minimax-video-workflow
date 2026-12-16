@@ -5,62 +5,209 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>视频制作工作台</title>
 <style>
-:root{color-scheme:light;--bg:#f5f6fa;--panel:#fff;--line:#e0e5ee;--text:#18243a;--muted:#53637a;--accent:#174ab1;--primary:#1c50be;--soft:#eaf1ff;--ok:#136549;--warn:#854505;--warn-bg:#fff4e1}
-:root[data-theme=dark]{color-scheme:dark;--bg:#141923;--panel:#1b2432;--line:#354155;--text:#ecf2fc;--muted:#aab9ce;--accent:#a4c1ff;--primary:#285ac8;--soft:#243b61;--ok:#92dec1;--warn:#ffcc8e;--warn-bg:#3d3028}
+:root{
+  color-scheme:light;
+  --bg:#eef3fa;
+  --panel:rgba(255,255,255,.68);
+  --panel-solid:#ffffff;
+  --glass-hi:rgba(255,255,255,.95);
+  --glass-edge:rgba(255,255,255,.75);
+  --line:rgba(20,46,92,.1);
+  --line-strong:rgba(20,46,92,.16);
+  --text:#14213a;
+  --muted:#54637b;
+  --accent:#0094fc;
+  --accent-strong:#0077cf;
+  --accent-2:#6a63ff;
+  --accent-3:#ff9556;
+  --soft:rgba(0,148,252,.11);
+  --ok:#0e6f4d;
+  --ok-bg:rgba(20,160,110,.13);
+  --warn:#8a4a08;
+  --warn-bg:rgba(255,160,60,.17);
+  --primary:linear-gradient(120deg,#0094fc,#4d7dff);
+  --btn-bg:linear-gradient(180deg,rgba(255,255,255,.92),rgba(255,255,255,.64));
+  --btn-bg-hover:rgba(255,255,255,.96);
+  --chip-bg:rgba(255,255,255,.55);
+  --input-bg:rgba(255,255,255,.78);
+  --track-bg:rgba(20,46,92,.09);
+  --pre-bg:rgba(20,40,80,.045);
+  --shadow:0 20px 44px -28px rgba(16,52,120,.42), inset 0 1px 0 var(--glass-hi);
+  --shadow-soft:0 10px 26px -22px rgba(16,52,120,.4), inset 0 1px 0 var(--glass-hi);
+  --badge-published-bg:rgba(106,99,255,.14);
+  --badge-published-text:#4b44d6;
+  --badge-restore-bg:rgba(255,149,86,.18);
+  --badge-restore-text:#96430d;
+  --diff-add-bg:#e4f6ed;
+  --diff-add-text:#0c6242;
+  --diff-del-bg:#fdeaec;
+  --diff-del-text:#9a2b35;
+  --tok-del-bg:#f7c9cd;
+  --tok-ins-bg:#bfe9d4;
+}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --bg:#10151f;
+  --panel:rgba(23,31,45,.62);
+  --panel-solid:#172031;
+  --glass-hi:rgba(255,255,255,.1);
+  --glass-edge:rgba(255,255,255,.11);
+  --line:rgba(180,205,240,.13);
+  --line-strong:rgba(180,205,240,.22);
+  --text:#eaf1fc;
+  --muted:#a8b7ce;
+  --accent:#42a9ff;
+  --accent-strong:#7cc4ff;
+  --accent-2:#a49bff;
+  --accent-3:#ffb27a;
+  --soft:rgba(0,148,252,.18);
+  --ok:#93e0c0;
+  --ok-bg:rgba(40,150,110,.22);
+  --warn:#ffcc8e;
+  --warn-bg:rgba(150,95,30,.28);
+  --btn-bg:linear-gradient(180deg,rgba(255,255,255,.09),rgba(255,255,255,.03));
+  --btn-bg-hover:rgba(255,255,255,.12);
+  --chip-bg:rgba(255,255,255,.07);
+  --input-bg:rgba(10,16,28,.55);
+  --track-bg:rgba(255,255,255,.1);
+  --pre-bg:rgba(5,10,20,.4);
+  --shadow:0 20px 44px -26px rgba(0,0,0,.65), inset 0 1px 0 var(--glass-hi);
+  --shadow-soft:0 10px 26px -22px rgba(0,0,0,.6), inset 0 1px 0 var(--glass-hi);
+  --badge-published-bg:rgba(164,155,255,.2);
+  --badge-published-text:#c9c3ff;
+  --badge-restore-bg:rgba(255,178,122,.18);
+  --badge-restore-text:#ffd2b0;
+  --diff-add-bg:rgba(30,125,86,.32);
+  --diff-add-text:#b8f1d6;
+  --diff-del-bg:rgba(155,45,60,.32);
+  --diff-del-text:#ffc3c9;
+  --tok-del-bg:rgba(190,60,75,.5);
+  --tok-ins-bg:rgba(35,140,95,.5);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme=light]){
+    color-scheme:dark;
+    --bg:#10151f;
+    --panel:rgba(23,31,45,.62);
+    --panel-solid:#172031;
+    --glass-hi:rgba(255,255,255,.1);
+    --glass-edge:rgba(255,255,255,.11);
+    --line:rgba(180,205,240,.13);
+    --line-strong:rgba(180,205,240,.22);
+    --text:#eaf1fc;
+    --muted:#a8b7ce;
+    --accent:#42a9ff;
+    --accent-strong:#7cc4ff;
+    --accent-2:#a49bff;
+    --accent-3:#ffb27a;
+    --soft:rgba(0,148,252,.18);
+    --ok:#93e0c0;
+    --ok-bg:rgba(40,150,110,.22);
+    --warn:#ffcc8e;
+    --warn-bg:rgba(150,95,30,.28);
+    --btn-bg:linear-gradient(180deg,rgba(255,255,255,.09),rgba(255,255,255,.03));
+    --btn-bg-hover:rgba(255,255,255,.12);
+    --chip-bg:rgba(255,255,255,.07);
+    --input-bg:rgba(10,16,28,.55);
+    --track-bg:rgba(255,255,255,.1);
+    --pre-bg:rgba(5,10,20,.4);
+    --shadow:0 20px 44px -26px rgba(0,0,0,.65), inset 0 1px 0 var(--glass-hi);
+    --shadow-soft:0 10px 26px -22px rgba(0,0,0,.6), inset 0 1px 0 var(--glass-hi);
+    --badge-published-bg:rgba(164,155,255,.2);
+    --badge-published-text:#c9c3ff;
+    --badge-restore-bg:rgba(255,178,122,.18);
+    --badge-restore-text:#ffd2b0;
+    --diff-add-bg:rgba(30,125,86,.32);
+    --diff-add-text:#b8f1d6;
+    --diff-del-bg:rgba(155,45,60,.32);
+    --diff-del-text:#ffc3c9;
+    --tok-del-bg:rgba(190,60,75,.5);
+    --tok-ins-bg:rgba(35,140,95,.5);
+  }
+}
 *{box-sizing:border-box} [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
-header,main{max-width:1160px;margin:auto;padding:20px clamp(14px,3.4vw,36px)}
+html{background:var(--bg)}
+body{
+  margin:0;min-height:100vh;background:var(--bg);color:var(--text);position:relative;overflow-x:hidden;
+  font:14px/1.58 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+}
+body::before{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(44% 36% at 6% -2%, rgba(0,148,252,.2), transparent 70%),
+    radial-gradient(38% 32% at 98% 4%, rgba(106,99,255,.16), transparent 72%),
+    radial-gradient(36% 30% at 80% 98%, rgba(255,149,86,.13), transparent 74%);
+}
+header,main{max-width:1160px;margin:auto;padding:22px clamp(14px,3.4vw,36px)}
 header{padding-bottom:0}
-.project-header,.toolbar,.row,.tabs,.section-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
-.project-header,.section-head{justify-content:space-between}
+.project-header,.toolbar,.row,.tabs,.section-head,.history-toolbar,.history-diffbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.project-header,.section-head,.history-toolbar{justify-content:space-between}
 h1,h2,h3,p{margin:0}
-h1{font-size:clamp(20px,3vw,29px);font-weight:680;letter-spacing:-.025em;overflow-wrap:anywhere}
-h2{font-size:17px;font-weight:670}
-.eyebrow{font-size:12px;font-weight:650;color:var(--muted);margin-bottom:3px}
+h1{font-size:clamp(21px,3vw,30px);font-weight:680;letter-spacing:-.025em;overflow-wrap:anywhere}
+h2{font-size:17px;font-weight:670;letter-spacing:-.01em}
+.eyebrow{font-size:12px;font-weight:650;color:var(--accent-strong);letter-spacing:.04em;margin-bottom:4px}
+.workspace-line{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+#projectPath{margin-top:3px;font-family:ui-monospace,Consolas,monospace}
 .muted{color:var(--muted)}
-.pill{display:inline-flex;border-radius:999px;padding:2px 9px;background:var(--bg);color:var(--muted);font-size:12px;white-space:nowrap}
-.pill.done{color:var(--ok)} .pill.in_progress{background:var(--soft);color:var(--accent)} .pill.blocked{background:var(--warn-bg);color:var(--warn)}
+.pill{display:inline-flex;border-radius:999px;padding:2px 9px;background:var(--chip-bg);color:var(--muted);font-size:12px;white-space:nowrap}
+.pill.done,.pill.ok{color:var(--ok);background:var(--ok-bg)}
+.pill.in_progress,.pill.reusable{background:var(--soft);color:var(--accent-strong)}
+.pill.blocked,.pill.missing,.pill.incompatible,.pill.path_error,.pill.service_offline{background:var(--warn-bg);color:var(--warn)}
+.pill.unknown,.pill.unchecked{color:var(--muted)}
 #notice{margin-top:10px;color:var(--muted);overflow-wrap:anywhere} #notice:empty{display:none}
-main{padding-top:14px}
-.tabs{gap:16px;border-bottom:1px solid var(--line);margin-bottom:16px}
+main{padding-top:16px}
+.tabs{gap:18px;border-bottom:1px solid var(--line);margin-bottom:18px}
 button,input,textarea,select{font:inherit;color:inherit}
-button{border:1px solid var(--line);border-radius:8px;padding:7px 12px;background:var(--panel);cursor:pointer;line-height:1.4}
-button:hover{border-color:var(--accent)} button:disabled{opacity:.5;cursor:not-allowed}
+button{
+  border:1px solid var(--line-strong);border-radius:10px;padding:7px 12px;background:var(--btn-bg);cursor:pointer;line-height:1.4;
+  box-shadow:0 1px 0 var(--glass-hi) inset;transition:border-color .15s ease,background .15s ease,color .15s ease;
+}
+button:hover{border-color:var(--accent);background:var(--btn-bg-hover)} button:disabled{opacity:.5;cursor:not-allowed}
 button:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-button.primary{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
-.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:10px 4px;color:var(--muted)}
-.tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--accent);font-weight:650}
-.card{border:1px solid var(--line);border-radius:12px;padding:15px 17px;background:var(--panel);min-width:0}
+button.primary{background:var(--primary);border-color:transparent;color:#fff;font-weight:600}
+button.ghost{background:transparent;box-shadow:none;border-color:var(--line-strong);color:var(--muted)}
+button.ghost:hover{color:var(--text);background:var(--chip-bg)}
+button.ghost[aria-pressed=true]{color:var(--accent-strong);border-color:rgba(0,148,252,.45);background:var(--soft)}
+input,select{border:1px solid var(--line-strong);border-radius:9px;padding:6px 9px;background:var(--input-bg)}
+input[type=checkbox]{padding:0;width:15px;height:15px;accent-color:var(--accent)}
+.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;box-shadow:none;padding:10px 4px;color:var(--muted)}
+.tabs button:hover{background:transparent;color:var(--text)}
+.tabs button[aria-selected=true]{border-bottom-color:transparent;color:var(--accent-strong);font-weight:650;background:linear-gradient(90deg,var(--accent),var(--accent-2)) bottom/100% 2px no-repeat}
+.card{
+  position:relative;border:1px solid var(--glass-edge);border-radius:18px;padding:16px 18px;min-width:0;
+  background:var(--panel);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);
+  box-shadow:var(--shadow);
+}
 .overview{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
-.stack{display:grid;gap:12px;min-width:0}
+.stack{display:grid;gap:14px;min-width:0}
 #budget{margin-top:8px;color:var(--muted);font-variant-numeric:tabular-nums}
 .progress-wrap{display:flex;align-items:center;gap:10px;margin:12px 0 4px}
-.progress-track{flex:1;height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
-.progress-fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--accent));transition:width .25s ease}
-.progress-percent{font-variant-numeric:tabular-nums;font-size:13px;font-weight:650;color:var(--accent);min-width:3.4em;text-align:right}
+.progress-track{flex:1;height:10px;border-radius:999px;background:var(--track-bg);border:1px solid var(--line);overflow:hidden}
+.progress-fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent-2) 62%,var(--accent-3));transition:width .25s ease}
+.progress-percent{font-variant-numeric:tabular-nums;font-size:13px;font-weight:650;color:var(--accent-strong);min-width:3.4em;text-align:right}
 .progress-details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
-.progress-details>summary{color:var(--accent)}
+.progress-details>summary{color:var(--accent-strong)}
 .step-list{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:6px}
-.step-item{border:1px solid var(--line);border-radius:8px;background:var(--bg);overflow:hidden}
+.step-item{border:1px solid var(--line);border-radius:10px;background:var(--pre-bg);overflow:hidden}
 .step-item>summary{display:flex;align-items:center;gap:9px;padding:8px 10px;font-weight:600;list-style:none;cursor:pointer}
 .step-item>summary::-webkit-details-marker{display:none}
 .step-item>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease}
 .step-item[open]>summary::before{transform:rotate(90deg)}
-.step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;background:var(--soft);color:var(--accent);font-size:11px;flex:none}
+.step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;background:var(--soft);color:var(--accent-strong);font-size:11px;flex:none}
 .step-title{flex:1;min-width:0;overflow-wrap:anywhere}
 .step-body{padding:0 12px 10px 39px;color:var(--muted);font-size:12.5px;line-height:1.7}
 #nextBox{margin-top:8px;font-size:14px;overflow-wrap:anywhere}
 #nextDetail{margin-top:12px}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
+pre{background:var(--pre-bg);border:1px solid var(--line);border-radius:10px;padding:9px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
 summary{cursor:pointer;font-weight:650}
 details>div,details>.detail-body{margin-top:10px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:12px;margin-top:12px}
-figure{margin:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;min-width:0}
+figure{margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0;background:var(--pre-bg)}
 figure video,figure img{width:100%;display:block;background:#1a2130;aspect-ratio:16/9;object-fit:contain}
 figure audio{width:100%;display:block}
 figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 #media{margin-top:12px}
-.asset-stage{border:1px solid var(--line);border-radius:10px;background:var(--bg);margin-top:12px;overflow:hidden}
+.asset-stage{border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);margin-top:12px;overflow:hidden}
 .asset-stage>summary{display:flex;align-items:center;gap:8px;padding:10px 12px;font-weight:650;list-style:none;cursor:pointer}
 .asset-stage>summary::-webkit-details-marker{display:none}
 .asset-stage>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease}
@@ -69,11 +216,40 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 .asset-group{margin-top:10px}
 .asset-group h3{font-size:12px;color:var(--muted);font-weight:650;margin:0 0 6px;display:flex;gap:6px;align-items:center}
 .asset-group .grid{margin-top:0}
+.media-summary{margin:0 0 10px;font-size:12.5px;line-height:1.7}
+.asset-stage>summary{flex-wrap:wrap;row-gap:2px}
+.asset-stage-title{font-weight:650}
+.asset-stage-note{font-size:12px;font-weight:400;color:var(--muted);line-height:1.55;min-width:0;overflow-wrap:anywhere}
+.asset-history{margin-top:12px;border-top:1px dashed var(--line);padding-top:10px}
+.asset-history>summary{font-size:12.5px;color:var(--muted);font-weight:600;list-style:none;cursor:pointer}
+.asset-history>summary::-webkit-details-marker{display:none}
+.asset-history>summary::before{content:'▸';display:inline-block;margin-right:6px;font-size:10px;transition:transform .15s ease}
+.asset-history[open]>summary::before{transform:rotate(90deg)}
+.asset-history-body{display:grid;gap:10px;margin-top:8px}
+.asset-history-item{border:1px solid var(--line);border-radius:10px;background:var(--pre-bg);overflow:hidden}
+.asset-history-item>summary{padding:8px 10px;font-size:12.5px;font-weight:600;list-style:none;cursor:pointer;overflow-wrap:anywhere}
+.asset-history-item>summary::-webkit-details-marker{display:none}
+.asset-history-item>summary::before{content:'▸';display:inline-block;margin-right:6px;font-size:10px;color:var(--muted);transition:transform .15s ease}
+.asset-history-item[open]>summary::before{transform:rotate(90deg)}
+.asset-history-slot{padding:0 10px 10px}
+.asset-history-item figure{border:0;border-radius:0;background:transparent}
+.asset-frames{margin:0 8px 8px;border-top:1px dashed var(--line);padding-top:6px}
+.asset-frames>summary{font-size:12px;color:var(--muted);font-weight:600;list-style:none;cursor:pointer;padding:2px 0}
+.asset-frames>summary::-webkit-details-marker{display:none}
+.asset-frames>summary::before{content:'▸';display:inline-block;margin-right:5px;font-size:10px;transition:transform .15s ease}
+.asset-frames[open]>summary::before{transform:rotate(90deg)}
+.frame-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,120px),1fr));gap:8px;margin-top:8px}
+.frame-grid img{width:100%;display:block;border-radius:8px;border:1px solid var(--line);background:#1a2130;aspect-ratio:16/9;object-fit:cover}
+.asset-caption-head{display:block;font-weight:650;color:var(--text)}
+.asset-caption-sub{display:block;font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.asset-caption-path{display:block;font-size:11px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}
+.asset-file-badge{padding:10px 10px 0;font-size:11px;letter-spacing:.06em;color:var(--accent-strong);font-weight:700}
+.asset-master-head{padding:8px 8px 0}
 .script-preview{overflow:auto;overflow-wrap:anywhere;margin-top:10px}
 .script-preview h1,.script-preview h2,.script-preview h3,.script-preview h4{margin:1em 0 .35em}
 .script-preview p{margin:.6em 0}
 .script-preview ul,.script-preview ol{padding-left:1.5em}
-.script-preview blockquote{margin:8px 0;border-left:3px solid var(--line);padding-left:10px;color:var(--muted)}
+.script-preview blockquote{margin:8px 0;border-left:3px solid var(--line-strong);padding-left:10px;color:var(--muted)}
 .script-preview table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px}
 .script-preview th,.script-preview td{border:1px solid var(--line);padding:6px;text-align:left;vertical-align:top}
 .script-preview th{background:var(--soft)}
@@ -86,29 +262,133 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 .shot-index button{text-align:left}
 .help-intro{margin:8px 0 14px}
 .help-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}
-.help-card{border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:14px 16px;min-width:0}
+.help-card{border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);padding:14px 16px;min-width:0}
 .help-card h3{font-size:14px;margin:0 0 8px}
 .help-card ul,.help-card ol{margin:0;padding-left:1.3em;display:grid;gap:6px}
 .help-card li{overflow-wrap:anywhere}
 .help-card p{margin:8px 0 0;font-size:13px}
 .help-card .pill{vertical-align:1px}
 #scriptDetails{margin-top:18px;padding-top:12px;border-top:1px solid var(--line)}
-@media(max-width:680px){.toolbar{margin-top:7px}}
+.picker{margin-bottom:14px;border-color:rgba(0,148,252,.35)}
+.picker-list{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:8px}
+.picker-list li{border:1px solid var(--line);border-radius:10px;background:var(--pre-bg);padding:9px 11px;overflow-wrap:anywhere}
+.picker-list button{width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.picker-diagnostics{margin-top:10px;border:1px solid var(--warn-bg);background:var(--warn-bg);color:var(--warn);border-radius:10px;padding:9px 11px;overflow-wrap:anywhere}
+.picker-diagnostics ul{margin:6px 0 0;padding-left:1.2em}
+.env-mini-list{margin:8px 0 0;padding-left:1.2em;color:var(--muted);font-size:12.5px;display:grid;gap:4px}
+.env-list{display:grid;gap:8px;margin-top:12px}
+.env-item{border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);overflow:hidden}
+.env-item>summary{display:flex;align-items:center;gap:8px;padding:9px 11px;list-style:none;cursor:pointer;flex-wrap:wrap}
+.env-item>summary::-webkit-details-marker{display:none}
+.env-item>summary::before{content:'▸';color:var(--muted);font-size:11px}
+.env-item[open]>summary::before{transform:rotate(90deg)}
+.env-item-body{padding:0 12px 12px;display:grid;gap:8px}
+.env-check{border-top:1px solid var(--line);padding-top:8px;font-size:12.5px;overflow-wrap:anywhere}
+.env-check .row{gap:6px}
+.env-check .path{font-family:ui-monospace,Consolas,monospace;color:var(--muted);overflow-wrap:anywhere}
+.env-meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.env-readonly-note{margin-top:8px;color:var(--muted);font-size:12.5px}
+#versionChip{font-size:12px;font-weight:650;padding:3px 11px;border-radius:999px;white-space:nowrap;align-self:center}
+.script-head-title{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.history-layout{display:grid;grid-template-columns:minmax(220px,272px) minmax(0,1fr);gap:16px;margin-top:6px}
+.history-side{display:flex;flex-direction:column;gap:9px;min-width:0;border-right:1px solid var(--line);padding-right:14px}
+.history-side-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#historySearch{flex:1 1 120px;min-width:0}
+.history-meta{margin:0;font-size:12px}
+.history-list{list-style:none;margin:0;padding:0 2px 0 0;display:grid;gap:5px;max-height:min(60vh,560px);overflow:auto}
+.history-item{
+  width:100%;text-align:left;display:grid;gap:3px;padding:9px 10px;border-radius:12px;border:1px solid transparent;
+  background:transparent;box-shadow:none;
+}
+.history-item:hover{background:var(--chip-bg);border-color:var(--line)}
+.history-item[aria-current=true]{border-color:rgba(0,148,252,.42);background:linear-gradient(120deg,var(--soft),transparent 82%);box-shadow:inset 2px 0 0 var(--accent)}
+.history-item-top{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.history-rev{font-weight:700;font-size:13px;color:var(--accent-strong)}
+.history-item-title{font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.history-item-sub{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+.history-hint{margin:0;font-size:12px;line-height:1.6;border-top:1px solid var(--line);padding-top:9px}
+.badge{display:inline-flex;align-items:center;border-radius:999px;padding:1px 7px;font-size:11px;line-height:1.55;background:var(--chip-bg);color:var(--muted);white-space:nowrap}
+.badge.current{background:var(--soft);color:var(--accent-strong)}
+.badge.published{background:var(--badge-published-bg);color:var(--badge-published-text)}
+.badge.restore{background:var(--badge-restore-bg);color:var(--badge-restore-text)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.added{background:var(--diff-add-bg);color:var(--diff-add-text)}
+.badge.removed{background:var(--diff-del-bg);color:var(--diff-del-text)}
+.history-main{min-width:0;display:grid;gap:10px;align-content:start}
+.history-title{font-weight:670;overflow-wrap:anywhere;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.history-controls{gap:7px}
+.history-diffbar{justify-content:flex-start;gap:8px;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--pre-bg)}
+.history-diffbar label{font-size:12.5px;color:var(--muted)}
+.history-diffbar select{max-width:min(240px,46vw)}
+.history-diffbar .check{display:inline-flex;align-items:center;gap:5px;color:var(--text)}
+.history-summary{font-size:12.5px;overflow-wrap:anywhere}
+.history-body{min-width:0;display:grid;gap:12px}
+.history-note{border:1px solid var(--line);border-radius:10px;padding:8px 11px;font-size:12.5px;color:var(--muted);background:var(--pre-bg);overflow-wrap:anywhere}
+.history-note.warn{border-color:rgba(255,160,60,.4);background:var(--warn-bg);color:var(--warn)}
+.history-note.accent{border-color:rgba(0,148,252,.35);background:var(--soft);color:var(--accent-strong)}
+.diff-panel{border:1px solid var(--line);border-radius:12px;padding:11px 12px;background:var(--pre-bg);display:grid;gap:8px;min-width:0}
+.diff-panel>h3{font-size:13px;color:var(--muted);letter-spacing:.02em;margin:0}
+.diff-item{border-top:1px solid var(--line);padding-top:8px;display:grid;gap:5px;min-width:0}
+.diff-item:first-of-type{border-top:0;padding-top:0}
+.diff-item-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:650}
+.diff-item-meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.diff-field{border-top:1px dashed var(--line);padding-top:6px;display:grid;gap:4px;min-width:0}
+.diff-field:first-child{border-top:0;padding-top:0}
+.diff-label{font-size:12px;font-weight:650;color:var(--muted)}
+.diff-before,.diff-after{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace;font-size:12px;padding:6px 8px;border-radius:8px;line-height:1.55}
+.diff-before{background:var(--diff-del-bg);color:var(--diff-del-text)}
+.diff-after{background:var(--diff-add-bg);color:var(--diff-add-text)}
+.tok-del{background:var(--tok-del-bg);text-decoration:line-through;border-radius:3px;padding:0 1px}
+.tok-ins{background:var(--tok-ins-bg);border-radius:3px;padding:0 1px}
+.diff-lines{font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.55;border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:560px;background:var(--pre-bg)}
+.diff-line{display:block;padding:0 10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.diff-line.add{background:var(--diff-add-bg);color:var(--diff-add-text)}
+.diff-line.del{background:var(--diff-del-bg);color:var(--diff-del-text)}
+.diff-line.hunk{color:var(--muted);background:var(--chip-bg)}
+.diff-line.meta{color:var(--muted)}
+.related-list{list-style:none;margin:0;padding:0;display:grid;gap:5px}
+.related-list li{font-size:12.5px;overflow-wrap:anywhere;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.related-list code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .card{background:var(--panel-solid)}
+}
+@media(max-width:800px){
+  .history-layout{grid-template-columns:minmax(0,1fr)}
+  .history-side{border-right:0;padding-right:0;border-bottom:1px solid var(--line);padding-bottom:10px}
+  .history-list{max-height:230px}
+  .history-diffbar select{max-width:100%;flex:1 1 140px}
+}
+@media(max-width:680px){
+  .toolbar{margin-top:7px}
+  .card{padding:14px}
+}
 </style>
 </head>
 <body>
 <header>
   <div class="project-header">
-    <div><p class="eyebrow">视频制作工作台</p><h1 id="projectState">尚未选择项目</h1></div>
-    <div class="toolbar"><span id="engineState" class="pill">正在检查引擎</span><button id="refresh">刷新</button></div>
+    <div><p class="eyebrow">视频制作工作台</p><h1 id="projectState">尚未选择项目</h1><p id="projectPath" class="workspace-line">未绑定项目</p></div>
+    <div class="toolbar"><span id="engineState" class="pill">正在检查引擎</span><button id="switchProject" title="切换当前工作区的项目">切换项目</button><button id="refresh">刷新</button></div>
   </div>
+  <p class="workspace-line"><span id="workspaceState">正在识别工作区…</span></p>
   <p id="notice" role="status" aria-live="polite"></p>
 </header>
 <main>
+  <section id="projectPicker" class="card picker" hidden aria-live="polite">
+    <div class="section-head"><h2>选择项目</h2><span id="pickerState" class="pill"></span></div>
+    <p id="pickerMessage" class="muted"></p>
+    <ul id="pickerCandidates" class="picker-list"></ul>
+    <div id="pickerDiagnostics" class="picker-diagnostics" hidden></div>
+    <p id="pickerLegacy" class="muted" hidden></p>
+    <div class="row actions">
+      <button id="pickerClear" hidden>清除当前绑定</button><button id="pickerCancel" hidden>取消</button>
+    </div>
+  </section>
   <nav class="tabs" role="tablist" aria-label="工作台视图">
     <button id="overviewTab" role="tab" aria-controls="overview" aria-selected="true">概览</button>
     <button id="scriptTab" role="tab" aria-controls="script" aria-selected="false" tabindex="-1">导演稿</button>
     <button id="assetsTab" role="tab" aria-controls="assets" aria-selected="false" tabindex="-1">素材</button>
+    <button id="envTab" role="tab" aria-controls="env" aria-selected="false" tabindex="-1">环境管理</button>
     <button id="helpTab" role="tab" aria-controls="help" aria-selected="false" tabindex="-1">帮助</button>
   </nav>
   <div id="overview" class="overview" role="tabpanel" aria-labelledby="overviewTab">
@@ -116,8 +396,12 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
       <section class="card">
         <div class="section-head"><h2>下一步</h2><span id="currentStage" class="pill">等待项目</span></div>
         <p id="nextBox" class="muted">在 MiniMax Code 对话中新建或打开视频项目后，这里会显示当前任务。</p>
-        <div class="row actions"><button id="runWorkers" class="primary" hidden>运行后台步骤</button><button id="reviewNow" hidden>查看待审内容</button><button id="toChat" hidden>发到 MiniMax Code 对话</button><span id="job" class="muted" role="status"></span></div>
         <details id="nextDetail" hidden><summary>工单详情</summary><pre id="nextRaw"></pre></details>
+      </section>
+      <section class="card" id="envSummaryCard">
+        <div class="section-head"><h2>环境状态</h2><span id="envSummaryPill" class="pill">未检测</span></div>
+        <p id="envSummaryText" class="muted">等待 Agent 回填环境核查结果。</p>
+        <ul id="envBlocking" class="env-mini-list"></ul>
       </section>
       <section class="card">
         <div class="section-head"><h2>制作进度</h2><span id="progressCount" class="muted"></span></div>
@@ -135,7 +419,7 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
   </div>
   <section id="script" class="card" role="tabpanel" aria-labelledby="scriptTab" hidden>
     <div class="section-head">
-      <h2>导演稿</h2>
+      <div class="script-head-title"><h2>导演稿</h2><button id="versionChip" class="ghost" type="button" hidden aria-pressed="false"></button></div>
       <div class="row review-toolbar" id="reviewToolbar" hidden>
         <label for="reviewSection">审阅范围</label>
         <select id="reviewSection"></select>
@@ -147,32 +431,73 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     </div>
     <article id="scriptDoc" class="script-preview" aria-label="导演稿预览">选择项目后查看导演稿。</article>
     <details id="scriptDetails" hidden><summary>制作参数与参考</summary><div id="scriptDetailDoc" class="script-preview"></div></details>
+    <div id="historyLayout" class="history-layout" hidden>
+      <aside class="history-side" aria-label="版本历史">
+        <div class="history-side-head">
+          <input id="historySearch" type="search" placeholder="搜索版本号、摘要或备注" aria-label="搜索版本历史">
+          <button id="historyExit" class="ghost" type="button">返回当前稿</button>
+        </div>
+        <p id="historyMeta" class="history-meta muted"></p>
+        <ul id="historyList" class="history-list"></ul>
+        <button id="historyMore" class="ghost" type="button" hidden>加载更早版本</button>
+        <p class="history-hint muted">恢复请在对话中让 Agent 预览影响并由你确认，例如：“把剧本恢复到 V12”。页面只读展示历史、预览与对比。</p>
+      </aside>
+      <section class="history-main" aria-label="版本预览与对比">
+        <div class="history-toolbar">
+          <div id="historyTitle" class="history-title">选择一个版本查看</div>
+          <div class="row history-controls">
+            <button id="historyCompare" class="ghost" type="button" hidden aria-pressed="false">与当前版对比</button>
+            <button id="historyRawMode" class="ghost" type="button" hidden aria-pressed="false">查看原文</button>
+            <button id="historyTextMode" class="ghost" type="button" hidden aria-pressed="false">逐行文本</button>
+            <button id="historyYamlMode" class="ghost" type="button" hidden aria-pressed="false">原始 YAML</button>
+          </div>
+        </div>
+        <div id="historyBadges" class="history-badges"></div>
+        <div id="historyDiffBar" class="history-diffbar" hidden>
+          <label for="diffFrom">对比</label><select id="diffFrom" aria-label="对比起点版本"></select>
+          <span class="muted">→</span>
+          <select id="diffTo" aria-label="对比终点版本"></select>
+          <button id="diffSwap" class="ghost" type="button">交换</button>
+          <label class="check"><input id="diffChangesOnly" type="checkbox" checked> 仅看变化</label>
+        </div>
+        <div id="historySummary" class="history-summary muted"></div>
+        <div id="historyBody" class="history-body"></div>
+      </section>
+    </div>
   </section>
   <section id="assets" class="card" role="tabpanel" aria-labelledby="assetsTab" hidden>
     <h2>项目素材</h2><div id="media">选择项目后查看素材。</div>
   </section>
-<section id="help" class="card" role="tabpanel" aria-labelledby="helpTab" hidden>
+  <section id="env" class="card" role="tabpanel" aria-labelledby="envTab" hidden>
+    <div class="section-head"><h2>环境管理</h2><span id="envOverall" class="pill">未检测</span></div>
+    <p id="envHeadline" class="muted">工作台只读展示 Agent 回填的核查结果。</p>
+    <p class="env-readonly-note">需要核查、复验或安装缺项时，请在 MiniMax Code 对话里让 Agent 准备清单并再次向你确认；页面不会下载软件或修改配置。</p>
+    <div id="envFeatures" class="env-list"></div>
+  </section>
+  <section id="help" class="card" role="tabpanel" aria-labelledby="helpTab" hidden>
     <div class="section-head"><h2>帮助</h2><span class="pill">使用说明</span></div>
-    <p class="help-intro muted">这个页面用于查看和推进当前工作区的视频项目。创建项目、导入项目、配置引擎和审批等操作都在 MiniMax Code 对话中由 Agent 完成，页面负责展示状态、审阅和素材。</p>
+    <p class="help-intro muted">这个页面主要展示项目信息，操作通过自然语言在 MiniMax Code 对话中指挥 Agent 完成：创建或导入项目、提交工单、审批、恢复剧本、安装环境缺项和配置引擎都不需要页面按钮。</p>
     <div class="help-grid">
       <article class="help-card">
         <h3>页面能力</h3>
         <ul>
-          <li><strong>概览</strong>：查看下一步提示和制作进度条；展开「进度详情」后，可逐项展开每个制作步骤，查看对应镜头、阶段中文名和状态。</li>
-          <li><strong>导演稿</strong>：按当前阶段推荐审阅范围（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。逐镜审阅可切换待审镜头，并展开「制作参数与参考」。</li>
-          <li><strong>素材</strong>：按制作阶段分组（参考素材、镜头素材、音频字幕、交付母版等），每个阶段内再按视频、图片、音频分类，可直接预览播放。</li>
-          <li><strong>后台步骤</strong>：当工单需要可运行的本机步骤时，点击「运行后台步骤」；配置了本机配乐时显示「使用本机配乐备选」。</li>
-          <li><strong>发到对话</strong>：把当前项目和阶段加入聊天输入框，由你确认后发送给 Agent 继续处理。</li>
+          <li><strong>概览</strong>：查看下一步提示、环境状态和制作进度条；展开「进度详情」后，可逐项展开每个制作步骤，查看对应镜头、阶段中文名和状态。</li>
+          <li><strong>导演稿</strong>：按当前阶段推荐审阅范围（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。标题旁的版本标记可进入版本历史，只读查看任意历史版本与结构化对比。</li>
+          <li><strong>版本历史</strong>：左侧搜索与加载更早版本，右侧预览历史导演稿、逐行文本与原始 YAML 对比，并列出剧本改动关联的代码或合成文件。恢复剧本需在对话中由 Agent 准备影响预览并请你确认。</li>
+          <li><strong>素材</strong>：按制作阶段汇总当前项目在用的素材——参考图按路径去重，镜头只列当前渲染版本并折叠历史渲染，字幕合并到对应配音，成片只显示当前版本并折叠历史版本；展开历史仍可查看和播放。审阅帧是 Agent 审片用的中间产物，不在素材页展示，也会在审片完成后自动清理。</li>
+          <li><strong>环境管理</strong>：只读查看 Agent 回填的工具、服务、节点、权重与缺项建议；安装缺项由 Agent 在对话中列出清单并经你确认后执行。</li>
         </ul>
       </article>
       <article class="help-card">
         <h3>推荐使用流程</h3>
         <ol>
-          <li>在对话里说明创意或提供剧本，让 Agent 创建项目或导入项目；位于当前工作区内的项目会自动显示在这里。</li>
-          <li>按「下一步」提示审阅导演稿、确认定妆、审核镜头或发布成片；审批由 Agent 在对话中发起，页面展示待审内容。</li>
+          <li>在对话里说明创意或提供剧本，让 Agent 新建项目、导入剧本或打开已有项目；位于当前工作区内的项目会自动显示在这里。</li>
+          <li>页首常显当前工作区、项目名和完整路径；点击「切换项目」可切换或重新选择当前工作区内的项目。</li>
+          <li>按「下一步」提示，在对话中让 Agent 推进审阅、确认、生成或发布；页面只展示待审内容与项目状态。</li>
+          <li>代码视频默认每种风格确认一次，AI 视频镜头仍逐镜暂停；最终发布始终手动确认。</li>
           <li>AI 视频镜头进入「镜头提示词」阶段时，再按镜头选择生成分辨率（480P / 768P / 2K，以所用模型支持范围为准）。创建项目时无需预先填写分辨率和预算上限；未设置预算上限时不做预算拦截。</li>
-          <li>硬字幕擦除、镜头或母版插帧、2K 超分等后期步骤仅在明确要求后执行。</li>
-          <li>交付后的成片保存在「素材」的交付母版阶段。</li>
+          <li>硬字幕擦除、镜头或母版插帧、AI 镜头超分等后期步骤仅在明确要求后由 Agent 通过技能发起。</li>
+          <li>需要恢复历史剧本时，在对话里说“把剧本恢复到 V12”，Agent 会先贴出影响预览，再由你在问卷中确认。</li>
         </ol>
       </article>
       <article class="help-card">
@@ -182,16 +507,19 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
           <li><span class="pill blocked">待处理</span> 需要你在对话中审批、确认或处理阻塞。</li>
           <li><span class="pill done">已完成</span> 已通过的步骤。</li>
           <li><span class="pill">待开始</span> 尚未开始的步骤。</li>
+          <li><span class="pill ok">就绪</span> / <span class="pill reusable">可复用</span> / <span class="pill missing">缺失</span> 环境检测状态。</li>
         </ul>
-        <p class="muted">页面不会直接生成付费内容；创建项目、提交工单、付费生成和审批都需要在 MiniMax Code 对话中由 Agent 协助完成。</p>
+        <p class="muted">页面不会直接生成付费内容、修改项目或执行安装；创建项目、提交工单、付费生成、恢复剧本和审批都在 MiniMax Code 对话中由 Agent 协助完成。</p>
       </article>
       <article class="help-card">
         <h3>注意事项</h3>
         <ul>
           <li>工作台固定使用宿主模式；若引擎配置里设为平台直连，页面顶部会给出提示。</li>
-          <li>页面按对话所在工作区保存项目绑定，换一个工作区打开需要重新选择项目。</li>
+          <li>页面按对话所在工作区保存项目绑定，切换项目会停止旧轮询、清空预览并作废旧审批；原项目已启动的任务仍记在原项目下。</li>
           <li>进度和工单不是实时推送，Agent 处理完成后点击右上角「刷新」。</li>
-          <li>引擎目录由 Agent 通过对话配置；页面不显示相关设置、创建项目、导入项目或插帧表单。</li>
+          <li>版本历史只读取项目自身的 Git 提交，不会写入或修改项目；恢复必须由你确认后由 Agent 创建新版本，不会自动重新生成、超分或覆盖已发布成片。</li>
+          <li>环境安装许可只覆盖本次明确确认的计划项，不会自动启用其他增强或触发付费调用。</li>
+          <li>引擎目录由 Agent 在对话中配置；页面不提供建项、导入剧本或插帧表单。</li>
         </ul>
       </article>
     </div>

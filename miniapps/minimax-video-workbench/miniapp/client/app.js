@@ -1,6 +1,6 @@
 import { renderMarkdown } from './markdown.mjs';
 import { reviewSectionForStage, splitDirectorScript } from './director-review.mjs';
-import { assetMediaTypes, classifyAsset, groupAssets } from './media-groups.mjs';
+import { classifyAsset, organizeAssets } from './media-groups.mjs';
 
 const $ = id => document.getElementById(id);
 const notice = text => { $('notice').textContent = text ?? ''; };
@@ -12,6 +12,14 @@ let workspaceLabel = '';
 const workspaceHeader = () => 'v1:' + encodeURIComponent(String(workspaceKey));
 
 async function api(path, options = {}) {
+  if (options.method === 'POST') {
+    const key = workspaceKey;
+    const current = await currentWorkspace().catch(() => ({ key: pageKey }));
+    if (key !== current.key || key !== workspaceKey) {
+      recheckWorkspace();
+      throw new Error('工作区已切换，请核对当前项目后重试');
+    }
+  }
   const response = await fetch(path, { ...options, headers: { ...(options.headers ?? {}), [WORKSPACE_HEADER]: workspaceHeader() } });
   const text = await response.text();
   let body = null;
@@ -25,36 +33,87 @@ async function api(path, options = {}) {
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
 /** Identify the workspace of the chat this page is open in. Without it nothing is remembered. */
-async function resolveWorkspace() {
+const pageKey = 'ephemeral:' + Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+async function currentWorkspace() {
+  const chat = await window.miniapp?.session?.get?.();
+  const dir = typeof chat?.workspaceDir === 'string' ? chat.workspaceDir.trim() : '';
+  if (dir && /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(dir)) return { key: dir, label: dir };
+  const id = chat?.sessionId ?? chat?.chatId ?? chat?.id;
+  return { key: id ? 'ephemeral:session-' + encodeURIComponent(String(id)) : pageKey,
+    label: '未识别工作区：仅本次会话有效' };
+}
+
+let checkingWorkspace = false;
+async function syncWorkspace() {
+  if (checkingWorkspace) return;
+  checkingWorkspace = true;
   try {
-    const host = window.miniapp;
-    if (!host?.session?.get) throw new Error('unsupported');
-    const chat = await host.session.get();
-    const dir = typeof chat?.workspaceDir === 'string' ? chat.workspaceDir.trim() : '';
-    if (dir) { workspaceKey = dir; workspaceLabel = dir; return; }
-    if (chat) { workspaceKey = 'default'; workspaceLabel = '默认工作区（当前对话没有指定项目目录）'; return; }
-    throw new Error('no chat');
-  } catch {
-    workspaceKey = 'ephemeral:' + Date.now().toString(36) + Math.random().toString(36).slice(2);
-    workspaceLabel = '未识别工作区：本次打开不保存项目绑定';
-  }
+    const next = await currentWorkspace().catch(() => ({ key: pageKey, label: '未识别工作区' }));
+    if (workspaceKey === next.key) return;
+    if (projectDir) saveReviewPref(projectDir);
+    settingsCache = null;
+    pickerForced = false;
+    $('projectState').textContent = '切换中…';
+    $('projectPath').textContent = '未绑定项目';
+    $('projectPath').title = '';
+    $('projectPicker').hidden = true;
+    notice('');
+    workspaceKey = next.key;
+    workspaceLabel = next.label;
+    const epoch = ++pageEpoch;
+    projectDir = '';
+    resetProjectView('');
+    await refresh(epoch);
+    if (epoch === pageEpoch) void loadEnvironment(epoch);
+  } finally { checkingWorkspace = false; }
 }
 
 let lastStatus = null;
 let projectDir = '';
+let settingsCache = null;
+let resolutionState = 'unknown';
+let projectCandidates = [];
 let selectedView = 'overview';
 let nextAction = null;
 let directorScript = null;
 let reviewSection = 'auto';
 let selectedShot = null;
 let scriptLoad = 0;
+/** Incremented on every switch; late responses from older epochs are discarded. */
+let pageEpoch = 0;
+let pickerForced = false;
+let envReport = null;
+
+let versionsData = null;
+let versionsProject = '';
+let versionsLoaded = false;
+let historyMode = false;
+let historyEntries = [];
+let historyNextCursor = null;
+let historyQuery = '';
+let historySelected = null;
+let historyDetail = null;
+let historyDetailToken = 0;
+let historyDiff = null;
+let historyDiffToken = 0;
+let historyCompare = false;
+let historyDiffFrom = '';
+let historyDiffTo = '';
+let historyRaw = false;
+let historyDiffMode = 'structured';
+let historyChangesOnly = true;
+let historySearchTimer = null;
+let historyPageToken = 0;
+
+const reviewPrefs = new Map();
+
 const reviewLabels = {
   summary: '项目概览', visual: '视觉与定妆', shots: '逐镜审阅',
   post: '后期音画', notes: '修改意见', full: '完整稿',
 };
 const stageLabels = {
-  script_checkpoint: '审阅剧本', references_checkpoint: '确认定妆',
-  human_checkpoint: '审核镜头', release_checkpoint: '发布交付', released: '已交付',
+  script_checkpoint: '审阅剧本', references_checkpoint: '确认定妆', style_checkpoint: '确认风格',
+  human_checkpoint: '审核镜头', code_qa_failed: '代码镜头待处理', release_checkpoint: '发布交付', released: '已交付',
 };
 const statusLabels = { pending: '待开始', in_progress: '进行中', done: '已完成', blocked: '待处理' };
 const stageNames = {
@@ -62,35 +121,178 @@ const stageNames = {
   references_author: '定妆与音色', references_checkpoint: '确认定妆', images: '定妆图生成',
   video_prompt: '镜头提示词', code_video_author: '代码镜头编写', code_render: '代码镜头渲染',
   video_submit: '镜头生成', video_poll: '镜头生成中', media_qa: '镜头质检', shot_review: '镜头审阅',
+  style_checkpoint: '确认风格', code_qa_failed: '代码镜头待处理',
   human_checkpoint: '审核镜头', tail: '尾帧提取', vsr: '硬字幕擦除', interpolate: '镜头插帧',
   tts: '旁白配音', bgm: '配乐', asr: '字幕对齐', master_composition: '总剪辑编排',
-  master_render: '母版渲染', upscale: '2K 超分', interpolate_master: '母版插帧',
+  master_render: '母版渲染', upscale_shot: 'AI 镜头超分', upscale: '母版超分', interpolate_master: '母版插帧',
   release_checkpoint: '发布交付', released: '已交付', video_regeneration: '镜头再生',
 };
 const nextLabels = {
   BLOCKED_BY_HUMAN_CHECKPOINT: '请在 MiniMax Code 对话里处理当前审批。',
-  WORKER_REQUIRED: '可以运行当前后台步骤。',
+  WORKER_REQUIRED: '请在 MiniMax Code 对话里让 Agent 运行当前后台步骤。',
   TICKET_READY: '请在 MiniMax Code 对话里处理当前工单。',
   HUMAN_DOC_EDIT_DETECTED: '导演稿有更改，请在对话中同步剧本。',
   UNKNOWN_JOB_LOCKED: '有结果未确认的生成任务，请先在对话中核实。',
   EXTERNAL_SCRIPT_REQUIRED: '请在 MiniMax Code 对话中导入剧本。',
   RELEASED: '成片已交付，可在「素材」中查看。',
 };
+const envStatusLabels = {
+  ok: '就绪', reusable: '可复用', missing: '缺失', incompatible: '版本不兼容', path_error: '路径错误',
+  service_offline: '服务未启动', unknown: '无法判断', unchecked: '未检查',
+};
+const envOverallLabels = { ready: '已核查项就绪', partial: '有待处理项', blocked: '有缺项', unknown: '等待 Agent' };
+const changeLabels = {
+  added: '新增', removed: '删除', modified: '修改', moved: '移位', 'moved-modified': '移位并修改', unchanged: '未变化',
+};
 
-async function loadSettings() {
+const reviewKey = dir => 'mwv.review:' + dir;
+function loadReviewPref(dir) {
+  if (!dir) return null;
+  try { const raw = localStorage.getItem(reviewKey(dir)); if (raw) return JSON.parse(raw); } catch { /* storage may be unavailable */ }
+  return reviewPrefs.get(dir) ?? null;
+}
+function saveReviewPref(dir) {
+  if (!dir) return;
+  const value = { reviewSection, selectedShot };
+  reviewPrefs.set(dir, value);
+  try { localStorage.setItem(reviewKey(dir), JSON.stringify(value)); } catch { /* storage may be unavailable */ }
+}
+
+function resetProjectView(dir) {
+  directorScript = null;
+  envReport = null;
+  versionsData = null; versionsProject = ''; versionsLoaded = false;
+  historyMode = false; historyEntries = []; historyNextCursor = null; historyQuery = '';
+  historySelected = null; historyDetail = null; historyDiff = null; historyCompare = false;
+  historyDiffFrom = ''; historyDiffTo = ''; historyRaw = false; historyDiffMode = 'structured';
+  historyChangesOnly = true; historyDetailToken++; historyDiffToken++; historyPageToken++;
+  if (historySearchTimer) { clearTimeout(historySearchTimer); historySearchTimer = null; }
+  $('envFeatures').replaceChildren();
+  $('envBlocking').replaceChildren();
+  $('envSummaryText').textContent = '等待 Agent 回填环境核查结果。';
+  $('envSummaryPill').textContent = '未检测'; $('envSummaryPill').className = 'pill';
+  $('envOverall').textContent = '未检测'; $('envOverall').className = 'pill';
+  $('envHeadline').textContent = '工作台只读展示 Agent 回填的核查结果。';
+  lastStatus = null;
+  nextAction = null;
+  scriptLoad++;
+  reviewSection = 'auto';
+  selectedShot = null;
+  $('historyLayout').hidden = true;
+  $('historyList').replaceChildren();
+  $('historyMeta').textContent = '';
+  $('historyTitle').textContent = '选择一个版本查看';
+  $('historyBadges').replaceChildren();
+  $('historySummary').textContent = '';
+  $('historyBody').replaceChildren();
+  $('historyDiffBar').hidden = true;
+  $('historySearch').value = '';
+  $('versionChip').hidden = true; $('versionChip').textContent = ''; $('versionChip').setAttribute('aria-pressed', 'false');
+  $('scriptDoc').hidden = false;
+  const prefs = dir ? loadReviewPref(dir) : null;
+  if (prefs) { reviewSection = prefs.reviewSection ?? 'auto'; selectedShot = prefs.selectedShot ?? null; }
+  $('media').textContent = dir ? '正在加载素材…' : '选择项目后查看素材。';
+  showScriptMessage(dir ? '正在加载导演稿…' : '选择项目后查看导演稿。');
+  $('steps').replaceChildren();
+  $('progressWrap').hidden = true;
+  $('progressFill').style.width = '0%';
+  $('progressPercent').textContent = '';
+  $('progressCount').textContent = '';
+  $('currentStage').textContent = dir ? '加载中' : '等待项目';
+  $('budget').textContent = dir ? '加载中…' : '在 MiniMax Code 对话中创建或打开项目后显示进度';
+  renderNext(null);
+}
+
+const pickerMessages = {
+  diagnostics: '项目文件存在损坏或归属不一致，为避免误建新项目已停止自动加载。请修复文件或选择其他项目。',
+  ambiguous: '当前工作区内发现多个视频项目，请选择要打开的项目。',
+  none: '当前工作区内还没有有效的视频项目。可在对话中让 Agent 新建项目、导入剧本或打开已有项目。',
+  unknown: '无法确认当前工作区路径，停在选择页；不会回退到其他工作区或旧版全局路径。',
+};
+
+function renderPicker(info) {
+  const picker = $('projectPicker');
+  picker.hidden = false;
+  const forced = Boolean(info.forced);
+  $('pickerState').textContent = forced ? '切换项目' : (info.state ?? 'unknown');
+  $('pickerMessage').textContent = forced
+    ? '选择要切换的项目；切换后会停止旧轮询、清空预览并作废旧审批。已启动的任务仍记在原项目下。'
+    : (pickerMessages[info.state] ?? '请选择当前工作区的项目。');
+  const list = $('pickerCandidates');
+  list.replaceChildren();
+  const candidates = info.candidates ?? [];
+  if (!candidates.length) {
+    const empty = document.createElement('li');
+    empty.className = 'muted';
+    empty.textContent = forced ? '当前工作区内没有发现其他有效项目。' : '没有可显示的项目。';
+    list.append(empty);
+  }
+  for (const item of candidates) {
+    const entry = document.createElement('li');
+    const button = document.createElement('button');
+    button.dataset.selectProject = item.dir;
+    const current = info.current && item.dir === info.current;
+    button.textContent = (item.name || item.projectId || '项目') + (current ? '（当前）' : '') + ' · ' + item.dir;
+    entry.append(button);
+    list.append(entry);
+  }
+  const diagnosticsBox = $('pickerDiagnostics');
+  diagnosticsBox.replaceChildren();
+  const diagnostics = info.diagnostics ?? [];
+  if (diagnostics.length) {
+    diagnosticsBox.hidden = false;
+    const heading = document.createElement('strong');
+    heading.textContent = '诊断信息';
+    const ul = document.createElement('ul');
+    for (const entry of diagnostics) {
+      const li = document.createElement('li');
+      li.textContent = (entry.code ?? 'ERROR') + '：' + (entry.message ?? '') + (entry.path ? '（' + entry.path + '）' : '');
+      ul.append(li);
+    }
+    diagnosticsBox.append(heading, ul);
+  } else diagnosticsBox.hidden = true;
+  const legacy = $('pickerLegacy');
+  if (info.legacyHint?.path) {
+    legacy.hidden = false;
+    legacy.textContent = '迁移提示：旧版全局项目路径 ' + info.legacyHint.path + ' 已停用，不会自动激活。' + (info.legacyHint.message ?? '');
+  } else legacy.hidden = true;
+  $('pickerCancel').hidden = !forced;
+  $('pickerClear').hidden = !(forced || info.current);
+  projectCandidates = candidates;
+}
+
+function renderPickerFromSettings(settings) {
+  if (projectDir && !pickerForced) { $('projectPicker').hidden = true; return; }
+  renderPicker({
+    state: settings.resolution?.state ?? 'unknown',
+    current: projectDir || null,
+    candidates: settings.resolution?.candidates ?? [],
+    diagnostics: settings.resolution?.diagnostics ?? [],
+    legacyHint: settings.legacyHint ?? null,
+    forced: pickerForced,
+  });
+}
+
+async function loadSettings(epoch) {
   const settings = await api('/api/settings');
+  if (epoch !== undefined && epoch !== pageEpoch) return null;
+  settingsCache = settings;
+  resolutionState = settings.resolution?.state ?? 'unknown';
   $('engineState').textContent = settings.engineReady ? '引擎就绪' : '引擎未就绪';
   $('engineState').className = 'pill ' + (settings.engineReady ? 'done' : 'blocked');
-  if (projectDir !== (settings.projectDir ?? '')) {
-    directorScript = null;
-    reviewSection = 'auto';
-    selectedShot = null;
-    scriptLoad++;
+  $('workspaceState').textContent = '工作区：' + (settings.workspace?.label ?? workspaceLabel ?? '未识别工作区');
+  const nextDir = settings.projectDir ?? '';
+  if (nextDir !== projectDir) {
+    if (projectDir) saveReviewPref(projectDir);
+    projectDir = nextDir;
+    resetProjectView(projectDir);
   }
-  projectDir = settings.projectDir ?? '';
-  $('projectState').textContent = projectDir.split(/[\\/]/).filter(Boolean).at(-1) ?? '尚未选择项目';
-  $('projectState').title = projectDir || workspaceLabel;
-  if (settings.engineError) notice('引擎错误：' + settings.engineError.message);
+  $('projectState').textContent = settings.project?.title || settings.project?.name
+    || (projectDir ? projectDir.split(/[\\/]/).filter(Boolean).at(-1) : '尚未选择项目');
+  $('projectPath').textContent = projectDir || '未绑定项目';
+  $('projectPath').title = projectDir || '';
+  renderPickerFromSettings(settings);
+  if (settings.engineError) notice('引擎错误：' + settings.engineError.message + '（仍可在「环境管理」查看诊断记录）');
   else if (settings.generationModeOverridden) {
     notice('providers.yaml 设置了 generationMode: platform；工作台固定使用宿主模式，直连平台请改用 mvw CLI 或独立 MCP。');
   }
@@ -100,7 +302,7 @@ async function loadSettings() {
 function renderStatus(status) {
   lastStatus = status;
   const cap = status.budgetCap;
-  $('budget').textContent = '预估花费 ' + status.estimatedCost + (cap === null || cap === undefined ? '（未设置预算上限）' : ' / ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
+  $('budget').textContent = '图像与视频生成预估费用 ' + status.estimatedCost + (cap === null || cap === undefined ? '（未设置预算上限）' : ' / ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
   const items = status.stepsSnapshot ?? [];
   const done = items.filter(step => step.status === 'done').length;
   const total = items.length;
@@ -151,16 +353,9 @@ function renderStatus(status) {
 
 function renderNext(next) {
   nextAction = next;
-  const localWorker = next?.ticket?.context?.localWorker;
   $('nextBox').textContent = next?.ticket?.role === 'host_media'
     ? '在 MiniMax Code 对话中处理媒体工单，或提交已有素材。'
     : nextLabels[next?.code] ?? '在 MiniMax Code 对话中新建或打开项目后查看当前任务。';
-  $('runWorkers').textContent = localWorker === 'bgm' ? '使用本机配乐备选' : '运行后台步骤';
-  $('runWorkers').hidden = next?.code !== 'WORKER_REQUIRED' && !localWorker;
-  $('reviewNow').hidden = !['BLOCKED_BY_HUMAN_CHECKPOINT', 'HUMAN_DOC_EDIT_DETECTED'].includes(next?.code);
-  $('toChat').hidden = !next || ['WORKER_REQUIRED', 'RELEASED'].includes(next.code);
-  $('toChat').textContent = next?.code === 'BLOCKED_BY_HUMAN_CHECKPOINT' ? '在对话中申请审批'
-    : next?.code === 'EXTERNAL_SCRIPT_REQUIRED' ? '在对话中导入剧本' : '发到 MiniMax Code 对话';
   $('nextDetail').hidden = !next?.ticket;
   $('nextRaw').textContent = next?.ticket ? JSON.stringify(next.ticket, null, 2) : '';
 }
@@ -173,78 +368,261 @@ async function loadView() {
   else if (selectedView === 'assets') await loadMedia();
 }
 
-async function refresh() {
+function renderEmptyProject(settings) {
+  lastStatus = null;
+  $('budget').textContent = '在 MiniMax Code 对话中创建或打开项目后显示进度';
+  $('steps').replaceChildren();
+  $('progressWrap').hidden = true;
+  $('progressFill').style.width = '0%';
+  $('progressPercent').textContent = '';
+  $('progressCount').textContent = '';
+  $('allSteps').hidden = true;
+  $('currentStage').textContent = '等待项目';
+  renderNext(null);
+}
+
+async function refresh(epoch = pageEpoch) {
+  const mine = epoch;
   try {
-    const settings = await loadSettings();
+    const settings = await loadSettings(mine);
+    if (!settings || mine !== pageEpoch) return;
     if (!projectDir || !settings.engineReady) {
-      lastStatus = null;
-      $('budget').textContent = projectDir ? '尚无项目数据' : '在 MiniMax Code 对话中创建或打开项目后显示进度';
-      $('steps').replaceChildren();
-      $('progressWrap').hidden = true;
-      $('progressFill').style.width = '0%';
-      $('progressPercent').textContent = '';
-      $('progressCount').textContent = '';
-      $('allSteps').hidden = true;
-      $('currentStage').textContent = '等待项目';
-      renderNext(null);
+      renderEmptyProject(settings);
       await loadView();
       return;
     }
     const status = await post('/api/operation', { command: 'status' });
+    if (mine !== pageEpoch) return;
     const next = await post('/api/operation', { command: 'next' });
+    if (mine !== pageEpoch) return;
     renderStatus(status.result);
     renderNext(next.result);
     await loadView();
-  } catch (error) { notice(error.message); }
+  } catch (error) { if (mine === pageEpoch) notice(error.message); }
 }
 
-function renderAssetFigure(asset) {
-  const figure = document.createElement('figure');
-  const src = '/api/media?assetId=' + encodeURIComponent(asset.id) + '&workspace=' + encodeURIComponent(workspaceKey);
-  const kind = String(asset.kind ?? '');
-  const kindLower = kind.toLowerCase();
-  const { type } = classifyAsset(asset);
-  let node;
-  if (type === 'video') { node = document.createElement('video'); node.controls = true; node.preload = 'metadata'; }
-  else if (type === 'audio' && kindLower !== 'subtitle') { node = document.createElement('audio'); node.controls = true; node.preload = 'metadata'; }
-  else if (type === 'image') { node = document.createElement('img'); node.loading = 'lazy'; node.alt = asset.id; }
-  if (node) { node.src = src; figure.append(node); }
+function assetMediaSrc(asset) {
+  return '/api/media?assetId=' + encodeURIComponent(asset.id) + '&workspace=' + encodeURIComponent(workspaceKey);
+}
+
+function assetBaseName(localPath) {
+  const value = String(localPath ?? '');
+  const index = value.lastIndexOf('/');
+  return index < 0 ? value : value.slice(index + 1);
+}
+
+function appendAssetCaption(figure, asset, options = {}) {
   const caption = document.createElement('figcaption');
-  caption.textContent = asset.id + ' · ' + kind + ' · ' + asset.localPath;
+  const head = document.createElement('span');
+  head.className = 'asset-caption-head';
+  head.textContent = options.title || (asset.id + ' · ' + (asset.kind || 'file'));
+  caption.append(head);
+  if (options.subtitle) {
+    const sub = document.createElement('span');
+    sub.className = 'asset-caption-sub';
+    sub.textContent = options.subtitle;
+    caption.append(sub);
+  }
+  if (options.publishPath) {
+    const pub = document.createElement('span');
+    pub.className = 'asset-caption-sub';
+    pub.textContent = '发布文件：' + options.publishPath;
+    caption.append(pub);
+  }
+  const pathLine = document.createElement('span');
+  pathLine.className = 'asset-caption-path';
+  pathLine.textContent = options.path || asset.localPath || '';
+  caption.append(pathLine);
   figure.append(caption);
+  return caption;
+}
+
+function createMediaElement(asset, options = {}) {
+  const kind = String(asset.kind ?? '').toLowerCase();
+  const { type } = classifyAsset(asset);
+  let node = null;
+  if (type === 'video') {
+    node = document.createElement('video');
+    node.controls = true;
+    node.preload = options.preload || 'metadata';
+  } else if (type === 'audio' && kind !== 'subtitle') {
+    node = document.createElement('audio');
+    node.controls = true;
+    node.preload = options.preload || 'metadata';
+  } else if (type === 'image') {
+    node = document.createElement('img');
+    node.loading = 'lazy';
+    node.alt = asset.id || 'asset';
+  }
+  if (node) node.src = assetMediaSrc(asset);
+  return node;
+}
+
+function renderAssetFigure(asset, options = {}) {
+  const figure = document.createElement('figure');
+  const node = createMediaElement(asset, options);
+  if (node) figure.append(node);
+  if (String(asset.kind ?? '').toLowerCase() === 'subtitle') {
+    const badge = document.createElement('div');
+    badge.className = 'asset-file-badge';
+    badge.textContent = 'JSON';
+    figure.append(badge);
+  }
+  appendAssetCaption(figure, asset, options);
   return figure;
 }
 
+function renderShotFigure(item, options = {}) {
+  const figure = document.createElement('figure');
+  figure.className = 'asset-shot';
+  const asset = item.asset;
+  const meta = asset.metadata || {};
+  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
+  const titleParts = ['镜头 ' + item.shotId];
+  if (meta.duration) titleParts.push(Math.round(Number(meta.duration)) + 's');
+  if (meta.width && meta.height) titleParts.push(meta.width + '×' + meta.height);
+  const history = Boolean(options.history || item.history);
+  appendAssetCaption(figure, asset, {
+    title: titleParts.join(' · '),
+    subtitle: history ? ('第 ' + item.attempt + ' 次渲染 · ' + item.renderId) : ('当前渲染 · ' + item.renderId),
+    path: asset.localPath,
+  });
+  return figure;
+}
+
+function renderAudioFigure(item, options = {}) {
+  const figure = document.createElement('figure');
+  const asset = item.asset;
+  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
+  const role = asset.metadata?.role;
+  const kindLabel = role === 'tts' ? '配音' : role === 'dialogue' ? '对白' : (asset.kind || 'audio');
+  appendAssetCaption(figure, asset, {
+    title: asset.id + ' · ' + kindLabel,
+    subtitle: item.subtitle ? ('含字幕 · ' + assetBaseName(item.subtitle.localPath)) : null,
+  });
+  return figure;
+}
+
+function renderMasterFigure(item, options = {}) {
+  const figure = document.createElement('figure');
+  const asset = item.asset;
+  const meta = asset.metadata || {};
+  if (item.current) {
+    const head = document.createElement('div');
+    head.className = 'asset-master-head';
+    head.append(makeBadge('当前成片', 'current'));
+    figure.append(head);
+  }
+  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
+  const titleParts = [asset.id];
+  if (meta.width && meta.height) titleParts.push(meta.width + '×' + meta.height);
+  if (meta.fps) titleParts.push(meta.fps + 'fps');
+  if (meta.duration) titleParts.push(Math.round(Number(meta.duration)) + 's');
+  appendAssetCaption(figure, asset, {
+    title: titleParts.join(' · '),
+    publishPath: item.publishPath || null,
+  });
+  return figure;
+}
+
+function renderHistoryItem(item) {
+  if (item.kind === 'shot') {
+    const details = document.createElement('details');
+    details.className = 'asset-history-item';
+    const summary = document.createElement('summary');
+    summary.textContent = '镜头 ' + item.shotId + ' · ' + item.renderId;
+    const body = document.createElement('div');
+    body.className = 'asset-history-slot';
+    body.append(renderShotFigure(item, { preload: 'none', history: true }));
+    details.append(summary, body);
+    return details;
+  }
+  if (item.kind === 'master') return renderMasterFigure(item, { preload: 'none' });
+  if (item.kind === 'audio') return renderAudioFigure(item, { preload: 'none' });
+  return renderAssetFigure(item.asset, { preload: 'none' });
+}
+
+function defaultAssetStage(stage) {
+  const value = String(stage ?? '').toLowerCase();
+  if (value.includes('release')) return 'masters';
+  if (value.includes('reference') || value.includes('visual') || value.includes('style')) return 'references';
+  if (value.includes('audio') || value.includes('bgm') || value.includes('asr') || value.includes('post') || value.includes('subtitle')) return 'audio';
+  return 'shots';
+}
+
 async function loadMedia() {
-  const { assets } = await api('/api/assets');
+  const epoch = pageEpoch;
+  const body = await api('/api/assets');
+  if (epoch !== pageEpoch) return;
+  const assets = body.assets ?? [];
   const box = $('media');
-  box.textContent = '';
+  box.replaceChildren();
   if (!assets.length) { box.innerHTML = '<p class="muted">项目还没有登记素材。</p>'; return; }
-  const stages = groupAssets(assets);
-  for (const stage of stages) {
-    if (!stage.count) continue;
+  const view = organizeAssets(assets, body.context || {});
+  const summary = document.createElement('p');
+  summary.className = 'muted media-summary';
+  const top = view.stages.filter(stage => stage.count > 0).map(stage => stage.label + ' ' + stage.count);
+  summary.textContent = '当前项目素材：' + top.join(' · ') + '。审阅帧是 Agent 审片用的中间产物，不在此展示；同一路径的重复登记已去重，历史版本和旧音频记录折叠在对应阶段底部，展开即可查看。';
+  box.append(summary);
+  const openStage = defaultAssetStage(body.context?.stage);
+  for (const stage of view.stages) {
+    if (!stage.count && !stage.history?.count) continue;
     const section = document.createElement('details');
     section.className = 'asset-stage';
-    section.open = true;
-    const summary = document.createElement('summary');
-    summary.textContent = stage.label + ' · ' + stage.count + ' 件';
-    section.append(summary);
-    const body = document.createElement('div');
-    body.className = 'asset-stage-body';
-    for (const mediaType of assetMediaTypes) {
-      const list = stage.types.get(mediaType.id);
-      if (!list?.length) continue;
-      const group = document.createElement('div');
-      group.className = 'asset-group';
+    section.open = stage.id === openStage;
+    const summaryEl = document.createElement('summary');
+    const title = document.createElement('span');
+    title.className = 'asset-stage-title';
+    title.textContent = stage.label + ' · ' + stage.countLabel;
+    summaryEl.append(title);
+    if (stage.note) {
+      const note = document.createElement('span');
+      note.className = 'asset-stage-note';
+      note.textContent = stage.note;
+      summaryEl.append(note);
+    }
+    section.append(summaryEl);
+    const stageBody = document.createElement('div');
+    stageBody.className = 'asset-stage-body';
+    for (const group of stage.groups ?? []) {
+      if (!group.items?.length) continue;
+      const groupEl = document.createElement('div');
+      groupEl.className = 'asset-group';
       const heading = document.createElement('h3');
-      heading.textContent = mediaType.label + '（' + list.length + '）';
+      heading.textContent = group.label;
       const grid = document.createElement('div');
       grid.className = 'grid';
-      for (const asset of list) grid.append(renderAssetFigure(asset));
-      group.append(heading, grid);
-      body.append(group);
+      for (const item of group.items) {
+        let node;
+        if (item.kind === 'shot') node = renderShotFigure(item);
+        else if (item.kind === 'audio') node = renderAudioFigure(item);
+        else if (item.kind === 'master') node = renderMasterFigure(item);
+        else if (item.kind === 'file') node = renderAssetFigure(item.asset, { title: (item.note ? item.note + ' · ' : '') + item.asset.id, preload: 'none' });
+        else node = renderAssetFigure(item.asset);
+        grid.append(node);
+      }
+      groupEl.append(heading, grid);
+      stageBody.append(groupEl);
     }
-    section.append(body);
+    if (stage.history?.count) {
+      const history = document.createElement('details');
+      history.className = 'asset-history';
+      const historySummary = document.createElement('summary');
+      historySummary.textContent = stage.history.label;
+      history.append(historySummary);
+      const mount = document.createElement('div');
+      mount.className = 'asset-history-body';
+      let built = false;
+      const build = () => {
+        if (built) return;
+        built = true;
+        for (const item of stage.history.items ?? []) mount.append(renderHistoryItem(item));
+      };
+      history.addEventListener('toggle', () => { if (history.open) build(); });
+      history.append(mount);
+      stageBody.append(history);
+    }
+    section.append(stageBody);
     box.append(section);
   }
 }
@@ -253,6 +631,10 @@ function showScriptMessage(message) {
   $('reviewToolbar').hidden = true;
   $('shotNavigation').hidden = true;
   $('scriptDetails').hidden = true;
+  if (!historyMode) {
+    $('historyLayout').hidden = true;
+    $('scriptDoc').hidden = false;
+  }
   $('scriptDoc').textContent = message;
 }
 
@@ -274,6 +656,7 @@ function appendShotIndex(shots) {
 }
 
 function renderReview() {
+  if (!directorScript || historyMode) return;
   const { chapters, shots, full } = directorScript;
   const sections = {
     summary: chapters.summary, visual: [chapters.visual, chapters.anchors].filter(Boolean).join('\n\n'),
@@ -287,6 +670,8 @@ function renderReview() {
   chooser.replaceChildren(new Option('当前阶段 · ' + reviewLabels[recommended], 'auto'),
     ...Object.keys(sections).filter(key => sections[key]).map(key => new Option(reviewLabels[key], key)));
   chooser.value = reviewSection;
+  $('scriptDoc').hidden = false;
+  $('historyLayout').hidden = true;
   $('reviewToolbar').hidden = recommended === 'full' && !Object.keys(chapters).length;
   $('shotNavigation').hidden = true;
   $('scriptDetails').hidden = true;
@@ -296,7 +681,7 @@ function renderReview() {
     const index = Math.max(0, match);
     const shot = shots[index];
     const select = $('reviewShot');
-    select.replaceChildren(...shots.map(shot => new Option(shot.label, shot.id)));
+    select.replaceChildren(...shots.map(entry => new Option(entry.label, entry.id)));
     select.value = shot.id;
     $('previousShot').disabled = index === 0;
     $('nextShot').disabled = index === shots.length - 1;
@@ -312,33 +697,790 @@ function renderReview() {
 
 async function loadScript() {
   const request = ++scriptLoad;
+  const epoch = pageEpoch;
+  const dir = projectDir;
   try {
-    const response = await fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } });
-    const text = response.ok ? await response.text() : '';
-    if (request !== scriptLoad) return;
-    if (!text.trim()) {
+    const [text, versions] = await Promise.all([
+      fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } })
+        .then(async response => ({ ok: response.ok, status: response.status, text: response.ok ? await response.text() : '' })),
+      loadVersions().catch(() => null),
+    ]);
+    if (request !== scriptLoad || epoch !== pageEpoch || projectDir !== dir) return;
+    renderVersionChip();
+    if (!text.text.trim()) {
       directorScript = null;
-      showScriptMessage(response.ok || response.status === 404 ? '当前项目暂无导演稿。' : '导演稿读取失败，请刷新后重试。');
+      if (!historyMode) showScriptMessage(text.ok || text.status === 404 ? '当前项目暂无导演稿。' : '导演稿读取失败，请刷新后重试。');
       return;
     }
-    directorScript = splitDirectorScript(text);
-    renderReview();
+    directorScript = splitDirectorScript(text.text);
+    if (!historyMode) renderReview();
   } catch {
-    if (request === scriptLoad) showScriptMessage('导演稿读取失败，请刷新后重试。');
+    if (request === scriptLoad && epoch === pageEpoch && !historyMode) showScriptMessage('导演稿读取失败，请刷新后重试。');
   }
 }
 
-$('reviewSection').addEventListener('change', event => {
-  reviewSection = event.target.value;
-  if (reviewSection === 'auto') selectedShot = null;
-  renderReview();
-});
-$('reviewShot').addEventListener('change', event => {
-  selectedShot = event.target.value;
-  renderReview();
-});
+// ---------------------------------------------------------------- version history (read-only)
 
-const tabs = [...document.querySelectorAll('[role=tab]')];
+function formatDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function makeBadge(text, kind = '') {
+  const span = document.createElement('span');
+  span.className = 'badge' + (kind ? ' ' + kind : '');
+  span.textContent = text;
+  return span;
+}
+
+function changeBadge(change) {
+  const label = changeLabels[change] ?? change;
+  const kind = change === 'added' ? 'added' : change === 'removed' ? 'removed'
+    : change === 'moved' || change === 'moved-modified' ? 'restore'
+    : change === 'modified' ? 'current' : '';
+  return makeBadge(label, kind);
+}
+
+function noteEl(text, kind = '') {
+  const p = document.createElement('p');
+  p.className = 'history-note' + (kind ? ' ' + kind : '');
+  p.textContent = text;
+  return p;
+}
+
+function currentVersionCommit() {
+  return versionsData?.currentCommit ?? versionsData?.entries?.find(entry => entry.current)?.commit ?? null;
+}
+
+function renderVersionChip() {
+  const chip = $('versionChip');
+  if (!versionsData?.available || versionsData.currentRevision == null) {
+    chip.hidden = true; chip.textContent = ''; chip.setAttribute('aria-pressed', 'false');
+    return;
+  }
+  chip.hidden = false;
+  const dirty = Boolean(versionsData.current?.dirty);
+  chip.textContent = 'V' + versionsData.currentRevision + (dirty ? ' · 有未同步修改' : '');
+  chip.setAttribute('aria-pressed', String(historyMode));
+  chip.title = historyMode ? '返回当前稿' : (dirty ? '查看版本历史与未同步修改差异' : '查看剧本版本历史与只读对比');
+}
+
+async function loadVersions(force = false) {
+  if (!projectDir) return null;
+  if (!force && versionsLoaded && versionsProject === projectDir) return versionsData;
+  const dir = projectDir;
+  const epoch = pageEpoch;
+  try {
+    const body = await api('/api/script/versions?limit=30');
+    if (epoch !== pageEpoch || projectDir !== dir) return null;
+    versionsProject = dir; versionsLoaded = true; versionsData = body.result;
+    renderVersionChip();
+    return versionsData;
+  } catch (error) {
+    if (epoch === pageEpoch && projectDir === dir) {
+      versionsProject = dir; versionsLoaded = true;
+      versionsData = { available: false, message: error.message, entries: [], total: 0, currentRevision: null, current: null };
+      renderVersionChip();
+    }
+    return versionsData;
+  }
+}
+
+function renderHistoryListLoading() {
+  if (historyEntries.length) return;
+  const list = $('historyList');
+  list.replaceChildren();
+  const li = document.createElement('li');
+  li.className = 'muted';
+  li.textContent = '正在读取版本历史…';
+  list.append(li);
+}
+
+function renderHistoryList() {
+  const list = $('historyList');
+  list.replaceChildren();
+  if (versionsData?.available) {
+    $('historyMeta').textContent = '共 ' + (versionsData.total ?? historyEntries.length) + ' 个版本'
+      + (versionsData.query ? '（筛选：' + versionsData.query + '）' : '') + (versionsData.current?.dirty ? ' · 当前稿有未同步修改' : '');
+  } else {
+    $('historyMeta').textContent = '';
+  }
+  if (!historyEntries.length) {
+    const li = document.createElement('li');
+    li.className = 'muted';
+    li.textContent = historyQuery ? '没有匹配的版本。' : '还没有可显示的历史版本。';
+    list.append(li);
+  }
+  for (const entry of historyEntries) {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'history-item';
+    button.dataset.historyCommit = entry.commit;
+    if (entry.commit === historySelected) button.setAttribute('aria-current', 'true');
+    const top = document.createElement('span');
+    top.className = 'history-item-top';
+    const rev = document.createElement('span');
+    rev.className = 'history-rev';
+    rev.textContent = 'V' + (entry.revision ?? '?');
+    top.append(rev);
+    if (entry.current) top.append(makeBadge('当前', 'current'));
+    if (entry.published === true) top.append(makeBadge('已发布', 'published'));
+    if (entry.restoredFrom) top.append(makeBadge('恢复来源', 'restore'));
+    if (entry.conflict) top.append(makeBadge('修订冲突', 'warn'));
+    if (entry.parseError) top.append(makeBadge('旧格式', 'warn'));
+    const title = document.createElement('span');
+    title.className = 'history-item-title';
+    title.textContent = entry.summary || entry.subject || entry.shortCommit;
+    const sub = document.createElement('span');
+    sub.className = 'history-item-sub';
+    sub.textContent = [entry.changeSummary, formatDate(entry.committedAt), entry.shortCommit].filter(Boolean).join(' · ');
+    button.append(top, title, sub);
+    li.append(button);
+    list.append(li);
+  }
+  $('historyMore').hidden = !historyNextCursor;
+}
+
+async function fetchVersionsPage({ cursor = null, append = false } = {}) {
+  if (!projectDir) return;
+  const dir = projectDir;
+  const epoch = pageEpoch;
+  const token = ++historyPageToken;
+  const params = new URLSearchParams();
+  params.set('limit', '30');
+  if (historyQuery) params.set('query', historyQuery);
+  if (cursor) params.set('cursor', cursor);
+  if (!append) renderHistoryListLoading();
+  try {
+    const body = await api('/api/script/versions?' + params.toString());
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyPageToken) return;
+    versionsData = body.result; versionsProject = dir; versionsLoaded = true;
+    const entries = body.result.entries ?? [];
+    historyEntries = append ? [...historyEntries, ...entries] : entries;
+    historyNextCursor = body.result.nextCursor ?? null;
+    if (!append && historySelected && !historyEntries.some(entry => entry.commit === historySelected)) historySelected = null;
+    renderVersionChip();
+    renderHistoryList();
+    if (!body.result.available) renderHistoryUnavailable();
+  } catch (error) {
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyPageToken) return;
+    versionsData = { available: false, message: error.message, entries: [], total: 0, currentRevision: null, current: null };
+    historyEntries = []; historyNextCursor = null;
+    renderVersionChip(); renderHistoryList(); renderHistoryUnavailable();
+  }
+}
+
+function renderHistoryUnavailable() {
+  const message = versionsData?.message || '当前项目没有可用的版本历史。';
+  $('historyTitle').textContent = '版本历史不可用';
+  $('historyBadges').replaceChildren();
+  $('historySummary').textContent = '';
+  $('historyDiffBar').hidden = true;
+  $('historyCompare').hidden = true; $('historyRawMode').hidden = true;
+  $('historyTextMode').hidden = true; $('historyYamlMode').hidden = true;
+  $('historyBody').replaceChildren(noteEl(message + ' 版本历史只读取项目自身的 Git 仓库；需要历史对比时请在对话中让 Agent 检查项目仓库。', 'warn'));
+}
+
+function renderHistoryEmpty() {
+  $('historyTitle').textContent = '选择一个版本查看';
+  $('historyBadges').replaceChildren();
+  $('historySummary').textContent = '';
+  $('historyDiffBar').hidden = true;
+  $('historyCompare').hidden = true; $('historyRawMode').hidden = true;
+  $('historyTextMode').hidden = true; $('historyYamlMode').hidden = true;
+  $('historyBody').replaceChildren(noteEl('从左侧选择历史版本即可只读预览导演稿；可使用「与当前版对比」或选择任意两个版本进行结构化对比。'));
+}
+
+async function enterHistory(commit) {
+  if (!projectDir) return;
+  historyMode = true;
+  historyCompare = false; historyDiff = null; historyRaw = false; historyDiffMode = 'structured';
+  $('scriptDoc').hidden = true; $('scriptDetails').hidden = true;
+  $('reviewToolbar').hidden = true; $('shotNavigation').hidden = true;
+  $('historyLayout').hidden = false;
+  renderVersionChip();
+  historyQuery = '';
+  $('historySearch').value = '';
+  await fetchVersionsPage({ cursor: null, append: false });
+  if (!historyMode) return;
+  if (!versionsData?.available) { renderHistoryUnavailable(); return; }
+  const target = commit && historyEntries.some(entry => entry.commit === commit)
+    ? commit : (versionsData.currentCommit || historyEntries[0]?.commit);
+  if (target) await selectHistoryVersion(target);
+  else renderHistoryEmpty();
+}
+
+function exitHistory() {
+  historyMode = false;
+  historyCompare = false; historyDiff = null;
+  $('historyLayout').hidden = true;
+  $('scriptDoc').hidden = false;
+  renderVersionChip();
+  if (directorScript) renderReview();
+  else void loadScript();
+}
+
+function versionOptionLabel(commit) {
+  const entry = historyEntries.find(item => item.commit === commit);
+  if (entry) return 'V' + (entry.revision ?? '?') + ' · ' + (entry.changeSummary || entry.summary || entry.shortCommit);
+  if (commit === currentVersionCommit()) return '当前 V' + (versionsData?.currentRevision ?? '?') + ' · ' + commit.slice(0, 7);
+  return commit.slice(0, 7);
+}
+
+function fillDiffSelect(select, value) {
+  const commits = historyEntries.map(entry => entry.commit);
+  const extra = [];
+  for (const candidate of [currentVersionCommit(), value]) {
+    if (candidate && !commits.includes(candidate) && !extra.includes(candidate)) extra.push(candidate);
+  }
+  select.replaceChildren(...[...commits, ...extra].map(commit => new Option(versionOptionLabel(commit), commit)));
+  select.value = value;
+}
+
+function syncHistoryControls() {
+  const detail = historyDetail;
+  const currentCommit = currentVersionCommit();
+  const compareAvailable = Boolean(currentCommit && detail && detail.commit !== currentCommit);
+  const compareBtn = $('historyCompare');
+  compareBtn.hidden = !compareAvailable && !historyCompare;
+  compareBtn.textContent = historyCompare ? '退出对比' : '与当前版对比';
+  compareBtn.setAttribute('aria-pressed', String(historyCompare));
+  const rawBtn = $('historyRawMode');
+  rawBtn.hidden = historyCompare || !detail;
+  rawBtn.textContent = historyRaw ? '查看渲染稿' : '查看原文';
+  rawBtn.setAttribute('aria-pressed', String(historyRaw));
+  $('historyTextMode').hidden = !historyCompare;
+  $('historyYamlMode').hidden = !historyCompare;
+  $('historyTextMode').setAttribute('aria-pressed', String(historyDiffMode === 'text'));
+  $('historyYamlMode').setAttribute('aria-pressed', String(historyDiffMode === 'yaml'));
+  $('historyDiffBar').hidden = !historyCompare;
+  $('historyBadges').hidden = !$('historyBadges').childNodes.length;
+  if (historyCompare) {
+    if (!historyDiffFrom) historyDiffFrom = historySelected || currentCommit || historyEntries[0]?.commit || '';
+    if (!historyDiffTo) historyDiffTo = currentCommit || historyEntries[0]?.commit || '';
+    fillDiffSelect($('diffFrom'), historyDiffFrom);
+    fillDiffSelect($('diffTo'), historyDiffTo);
+    $('diffChangesOnly').checked = historyChangesOnly;
+  }
+}
+
+function defaultComparePair(commit) {
+  const currentCommit = currentVersionCommit();
+  const other = historyEntries.find(entry => entry.commit !== (currentCommit || commit))?.commit || commit;
+  if (currentCommit && commit && commit !== currentCommit) return { from: commit, to: currentCommit };
+  if (commit && currentCommit && commit === currentCommit) return { from: other, to: currentCommit };
+  return { from: other || commit || '', to: currentCommit || commit || other || '' };
+}
+
+async function selectHistoryVersion(commit) {
+  if (!commit) return;
+  historySelected = commit;
+  if (historyCompare) {
+    const pair = defaultComparePair(commit);
+    historyDiffFrom = pair.from; historyDiffTo = pair.to;
+    historyDiff = null;
+  } else {
+    historyRaw = false;
+    historyDiff = null;
+  }
+  renderHistoryList();
+  const dir = projectDir;
+  const epoch = pageEpoch;
+  const token = ++historyDetailToken;
+  $('historyTitle').textContent = '读取版本…';
+  $('historyBadges').replaceChildren();
+  $('historySummary').textContent = '';
+  $('historyBody').replaceChildren();
+  try {
+    const body = await api('/api/script/version?commit=' + encodeURIComponent(commit));
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyDetailToken) return;
+    historyDetail = body.result;
+    renderHistoryDetail();
+  } catch (error) {
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyDetailToken) return;
+    historyDetail = null;
+    $('historyTitle').textContent = '读取失败';
+    $('historySummary').textContent = '';
+    $('historyBody').replaceChildren(noteEl(error.message, 'warn'));
+  }
+}
+
+function renderHistoryDetail() {
+  const detail = historyDetail;
+  if (!detail) return;
+  syncHistoryControls();
+  $('historyTitle').textContent = (detail.revision != null ? 'V' + detail.revision : '历史版本') + ' · ' + (detail.summary || detail.subject || detail.shortCommit);
+  const badges = $('historyBadges');
+  badges.replaceChildren();
+  if (detail.current) badges.append(makeBadge('当前工作稿', 'current'));
+  if (detail.published === true) badges.append(makeBadge('已发布', 'published'));
+  else if (detail.published === false) badges.append(makeBadge('未发布', ''));
+  if (detail.restoredFrom) badges.append(makeBadge('恢复来源：' + (detail.restoredFrom.revision != null ? 'V' + detail.restoredFrom.revision : '历史版本'), 'restore'));
+  if (detail.conflict) badges.append(makeBadge('与当前修订号重复', 'warn'));
+  if (detail.parseError) badges.append(makeBadge('旧格式', 'warn'));
+  badges.hidden = !badges.childNodes.length;
+  const summaryParts = [detail.shortCommit, formatDate(detail.committedAt), detail.author];
+  if (detail.shotCount != null) summaryParts.push(detail.shotCount + ' 个镜头');
+  if (detail.changedShotIds?.length) summaryParts.push('涉及镜头 ' + detail.changedShotIds.join('、'));
+  if (detail.restoredFrom?.note) summaryParts.push('恢复备注：' + detail.restoredFrom.note);
+  $('historySummary').textContent = summaryParts.filter(Boolean).join(' · ');
+  if (historyCompare) {
+    if (!historyDiff || historyDiff.from?.commit !== historyDiffFrom || historyDiff.to?.commit !== historyDiffTo) {
+      void runHistoryDiff().catch(error => notice(error.message));
+    } else {
+      renderCompareBody();
+    }
+    return;
+  }
+  renderDetailBody(detail);
+}
+
+function unsyncedBlock() {
+  const details = document.createElement('details');
+  details.className = 'diff-panel';
+  details.open = true;
+  const summary = document.createElement('summary');
+  summary.textContent = '当前工作稿有未同步修改（相对上次提交）';
+  details.append(summary, renderDiffLines(versionsData.current?.dirtyDiff || '（没有可显示的差异内容）'));
+  return details;
+}
+
+function renderDetailBody(detail) {
+  const body = $('historyBody');
+  body.replaceChildren();
+  if (detail.parseError) body.append(noteEl('该历史版本使用旧格式或无法解析，只展示原始文本，不能作为恢复目标：' + detail.parseError, 'warn'));
+  if (detail.conflict) body.append(noteEl('这个版本的修订号与当前相同，可能来自并行或旧分支；仅供参考。', 'warn'));
+  if (detail.markdownSource === 'rebuilt') body.append(noteEl('该历史提交未保存 script.md，以下内容由历史 script.yaml 重建。' + (detail.markdownNote ? ' ' + detail.markdownNote : ''), 'accent'));
+  else if (detail.markdownSource === 'raw') body.append(noteEl(detail.markdownNote || '仅能展示该历史版本的原始文本。', 'accent'));
+  if (detail.current && versionsData?.current?.dirty) body.append(unsyncedBlock());
+  const markdown = typeof detail.markdown === 'string' ? detail.markdown : '';
+  if (historyRaw || detail.markdownSource === 'raw' || detail.parseError) {
+    const pre = document.createElement('pre');
+    pre.textContent = markdown || '（该版本没有可显示的导演稿文本）';
+    body.append(pre);
+  } else if (markdown.trim()) {
+    const article = document.createElement('article');
+    article.className = 'script-preview';
+    article.innerHTML = renderMarkdown(markdown);
+    body.append(article);
+  } else {
+    body.append(noteEl('该版本没有可显示的导演稿文本。'));
+  }
+  if (detail.markdownExtra) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '旧导演稿中额外的手写文字';
+    const pre = document.createElement('pre');
+    pre.textContent = detail.markdownExtra;
+    details.append(summary, pre);
+    body.append(details);
+  }
+}
+
+async function runHistoryDiff() {
+  if (!historyCompare) { historyDiff = null; return; }
+  if (!historyDiffFrom || !historyDiffTo) return;
+  if (historyDiffFrom === historyDiffTo) {
+    historyDiff = null;
+    renderCompareBody();
+    return;
+  }
+  const dir = projectDir;
+  const epoch = pageEpoch;
+  const token = ++historyDiffToken;
+  $('historySummary').textContent = '正在对比版本…';
+  $('historyBody').replaceChildren(noteEl('正在对比…'));
+  try {
+    const body = await api('/api/script/diff?from=' + encodeURIComponent(historyDiffFrom) + '&to=' + encodeURIComponent(historyDiffTo));
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyDiffToken) return;
+    historyDiff = body.result;
+    renderCompareBody();
+  } catch (error) {
+    if (epoch !== pageEpoch || projectDir !== dir || token !== historyDiffToken) return;
+    historyDiff = null;
+    $('historySummary').textContent = '';
+    $('historyBody').replaceChildren(noteEl('对比失败：' + error.message, 'warn'));
+  }
+}
+
+function renderDiffLines(text) {
+  const box = document.createElement('div');
+  box.className = 'diff-lines';
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', '逐行差异');
+  const value = String(text ?? '');
+  if (!value.trim()) {
+    const line = document.createElement('span');
+    line.className = 'diff-line meta';
+    line.textContent = '（没有差异内容）';
+    box.append(line);
+    return box;
+  }
+  for (const line of value.split(/\r?\n/)) {
+    const span = document.createElement('span');
+    let cls = 'diff-line';
+    if (line.startsWith('@@')) cls += ' hunk';
+    else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) cls += ' meta';
+    else if (line.startsWith('+')) cls += ' add';
+    else if (line.startsWith('-')) cls += ' del';
+    span.className = cls;
+    span.textContent = line || ' ';
+    box.append(span);
+  }
+  return box;
+}
+
+function renderTokens(tokens, side) {
+  const box = document.createElement('div');
+  box.className = side === 'before' ? 'diff-before' : 'diff-after';
+  for (const token of tokens ?? []) {
+    if (!token || !token.text) continue;
+    if (token.changed) {
+      const span = document.createElement('span');
+      span.className = side === 'before' ? 'tok-del' : 'tok-ins';
+      span.textContent = token.text;
+      box.append(span);
+    } else {
+      box.append(document.createTextNode(token.text));
+    }
+  }
+  return box;
+}
+
+function renderFieldDiff(field) {
+  const wrap = document.createElement('div');
+  wrap.className = 'diff-field';
+  const label = document.createElement('div');
+  label.className = 'diff-label';
+  label.textContent = (field.label ?? field.key) + (field.change && field.change !== 'unchanged' ? ' · ' + (changeLabels[field.change] ?? field.change) : '');
+  wrap.append(label);
+  if (field.inline && (field.inline.before?.length || field.inline.after?.length)) {
+    if (field.change !== 'added' && field.inline.before?.length) wrap.append(renderTokens(field.inline.before, 'before'));
+    if (field.change !== 'removed' && field.inline.after?.length) wrap.append(renderTokens(field.inline.after, 'after'));
+    return wrap;
+  }
+  if (field.change !== 'added' && (field.change !== 'unchanged' || field.before)) {
+    const before = document.createElement('div');
+    before.className = 'diff-before';
+    before.textContent = field.before === '' ? '（空）' : String(field.before ?? '');
+    wrap.append(before);
+  }
+  if (field.change !== 'removed' && (field.change !== 'unchanged' || field.after)) {
+    const after = document.createElement('div');
+    after.className = 'diff-after';
+    after.textContent = field.after === '' ? '（空）' : String(field.after ?? '');
+    wrap.append(after);
+  }
+  return wrap;
+}
+
+function renderCompareBody() {
+  const body = $('historyBody');
+  body.replaceChildren();
+  if (historyDiffFrom === historyDiffTo) {
+    $('historySummary').textContent = '请选择两个不同的版本进行对比。';
+    body.append(noteEl('选择的起点与终点是同一版本，请更换其中一个版本。'));
+    return;
+  }
+  const diff = historyDiff;
+  if (!diff) return;
+  if (diff.from?.commit !== historyDiffFrom || diff.to?.commit !== historyDiffTo) return;
+  const fromLabel = 'V' + (diff.from.revision ?? '?') + '（' + diff.from.shortCommit + '）';
+  const toLabel = 'V' + (diff.to.revision ?? '?') + '（' + diff.to.shortCommit + '）';
+  const stats = diff.stats ?? {};
+  const statsText = diff.comparable
+    ? '分镜 ' + stats.shotsBefore + ' → ' + stats.shotsAfter + ' · 时长 ' + stats.durationBefore + ' → ' + stats.durationAfter + ' 秒 · 修改 ' + stats.modified + ' · 新增 ' + stats.added + ' · 删除 ' + stats.removed + ' · 移位 ' + stats.moved
+    : '无法结构化对比';
+  $('historySummary').textContent = fromLabel + ' → ' + toLabel + ' · ' + statsText + (diff.notes?.length ? ' · ' + diff.notes.join('；') : '');
+
+  const makePanel = title => {
+    const section = document.createElement('section');
+    section.className = 'diff-panel';
+    const heading = document.createElement('h3');
+    heading.textContent = title;
+    section.append(heading);
+    return section;
+  };
+  const appendFields = (panel, fields) => {
+    const list = (fields ?? []).filter(field => !historyChangesOnly || field.change !== 'unchanged');
+    for (const field of list) panel.append(renderFieldDiff(field));
+    return list.length;
+  };
+
+  if (historyDiffMode === 'yaml' || historyDiffMode === 'text') {
+    const panel = makePanel(historyDiffMode === 'yaml' ? '原始 YAML 逐行差异' : '导演稿逐行文本差异');
+    panel.append(renderDiffLines(historyDiffMode === 'yaml' ? diff.yamlDiff : diff.textDiff));
+    body.append(panel);
+    return;
+  }
+
+  if (!diff.comparable) {
+    body.append(noteEl('至少一个版本无法解析为结构化剧本，以下仅展示逐行文本对比。', 'warn'));
+    const panel = makePanel('导演稿逐行文本差异');
+    panel.append(renderDiffLines(diff.textDiff));
+    body.append(panel);
+  } else {
+    const overview = makePanel('概览');
+    if (appendFields(overview, diff.overview?.fields)) body.append(overview);
+
+    const anchors = diff.anchors?.items ?? [];
+    const exclusions = diff.anchors?.exclusions ?? [];
+    if (anchors.length || exclusions.length) {
+      const panel = makePanel('角色与场景');
+      for (const item of anchors) {
+        const node = document.createElement('div');
+        node.className = 'diff-item';
+        const head = document.createElement('div');
+        head.className = 'diff-item-head';
+        head.append(document.createTextNode((item.name ?? item.id) + '（' + (item.kind ?? 'anchor') + ' · ' + item.id + '）'), changeBadge(item.change));
+        const meta = document.createElement('div');
+        meta.className = 'diff-item-meta';
+        meta.textContent = [item.summary, item.referencedBy?.length ? '被这些镜头引用：' + item.referencedBy.join('、') : null].filter(Boolean).join(' · ');
+        node.append(head);
+        if (meta.textContent) node.append(meta);
+        appendFields(node, item.fields);
+        panel.append(node);
+      }
+      for (const item of exclusions) {
+        const node = document.createElement('div');
+        node.className = 'diff-item';
+        const head = document.createElement('div');
+        head.className = 'diff-item-head';
+        head.append(document.createTextNode('排除项 ' + item.id), changeBadge(item.change));
+        node.append(head);
+        appendFields(node, item.fields);
+        panel.append(node);
+      }
+      body.append(panel);
+    }
+
+    const shotItems = (diff.shots?.items ?? []).filter(shot => !historyChangesOnly || shot.change !== 'unchanged');
+    if (shotItems.length) {
+      const panel = makePanel('分镜');
+      for (const shot of shotItems) {
+        const node = document.createElement('div');
+        node.className = 'diff-item';
+        const head = document.createElement('div');
+        head.className = 'diff-item-head';
+        const title = shot.titleBefore || shot.titleAfter;
+        head.append(document.createTextNode('镜头 ' + shot.shotId + (title ? ' · ' + title : '')), changeBadge(shot.change));
+        const meta = document.createElement('div');
+        meta.className = 'diff-item-meta';
+        const parts = [];
+        if (shot.moved) parts.push('位置：第 ' + (shot.indexBefore != null ? shot.indexBefore + 1 : '—') + ' 位 → 第 ' + (shot.indexAfter != null ? shot.indexAfter + 1 : '—') + ' 位');
+        if (shot.engineBefore && shot.engineAfter && shot.engineBefore !== shot.engineAfter) parts.push('引擎：' + shot.engineBefore + ' → ' + shot.engineAfter);
+        else if (shot.engineAfter || shot.engineBefore) parts.push('引擎：' + (shot.engineAfter ?? shot.engineBefore));
+        if (shot.summary) parts.push(shot.summary);
+        meta.textContent = parts.join(' · ');
+        node.append(head);
+        if (meta.textContent) node.append(meta);
+        appendFields(node, shot.fields);
+        if (!historyChangesOnly && shot.unchangedFields?.length) {
+          const unchanged = document.createElement('div');
+          unchanged.className = 'diff-item-meta';
+          unchanged.textContent = '未变化字段：' + shot.unchangedFields.join('、');
+          node.append(unchanged);
+        }
+        panel.append(node);
+      }
+      if ((diff.shots.orderBefore ?? []).join(',') !== (diff.shots.orderAfter ?? []).join(',')) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = '查看镜头顺序变化';
+        const pre = document.createElement('pre');
+        pre.textContent = '之前：' + (diff.shots.orderBefore ?? []).join(' → ') + '\n之后：' + (diff.shots.orderAfter ?? []).join(' → ');
+        details.append(summary, pre);
+        panel.append(details);
+      }
+      body.append(panel);
+    }
+
+    const postGroups = (diff.post ?? []).filter(group => (group.fields ?? []).some(field => !historyChangesOnly || field.change !== 'unchanged'));
+    if (postGroups.length) {
+      const panel = makePanel('声音与字幕');
+      for (const group of postGroups) {
+        const node = document.createElement('div');
+        node.className = 'diff-item';
+        const head = document.createElement('div');
+        head.className = 'diff-item-head';
+        head.textContent = group.label ?? group.key;
+        node.append(head);
+        appendFields(node, group.fields);
+        panel.append(node);
+      }
+      body.append(panel);
+    }
+
+    const metadata = makePanel('制作参数');
+    if (appendFields(metadata, diff.metadata?.fields)) body.append(metadata);
+  }
+
+  const related = diff.relatedFiles ?? [];
+  if (related.length || diff.relatedNote) {
+    const panel = document.createElement('section');
+    panel.className = 'diff-panel';
+    const heading = document.createElement('h3');
+    heading.textContent = '关联文件';
+    panel.append(heading);
+    if (diff.relatedNote) {
+      const note = document.createElement('p');
+      note.className = 'diff-item-meta';
+      note.textContent = diff.relatedNote;
+      panel.append(note);
+    }
+    if (related.length) {
+      const list = document.createElement('ul');
+      list.className = 'related-list';
+      const categoryLabels = { code: '代码', composition: '合成', other: '其他' };
+      for (const file of related) {
+        const li = document.createElement('li');
+        li.append(makeBadge(categoryLabels[file.category] ?? file.category ?? '文件', ''));
+        const code = document.createElement('code');
+        code.textContent = file.path;
+        li.append(code);
+        const metaText = [file.kind, file.shotId].filter(Boolean).join(' · ');
+        if (metaText) {
+          const meta = document.createElement('span');
+          meta.className = 'muted';
+          meta.textContent = metaText;
+          li.append(meta);
+        }
+        list.append(li);
+      }
+      panel.append(list);
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'diff-item-meta';
+      empty.textContent = '没有关联文件变化。';
+      panel.append(empty);
+    }
+    body.append(panel);
+  } else if (!historyChangesOnly || diff.comparable) {
+    const panel = document.createElement('section');
+    panel.className = 'diff-panel';
+    const heading = document.createElement('h3');
+    heading.textContent = '关联文件';
+    panel.append(heading);
+    const empty = document.createElement('p');
+    empty.className = 'diff-item-meta';
+    empty.textContent = '两个版本的剧本改动没有关联的代码或合成文件变化。';
+    panel.append(empty);
+    body.append(panel);
+  }
+}
+
+// ---------------------------------------------------------------- environment (read-only)
+
+function renderEnvReport(report) {
+  envReport = report;
+  const summary = report.summary ?? {};
+  const overall = envOverallLabels[summary.overall] ?? summary.overall ?? '未知';
+  $('envOverall').textContent = overall;
+  $('envOverall').className = 'pill ' + (summary.overall === 'ready' ? 'ok' : summary.overall === 'partial' ? 'reusable' : summary.overall === 'unknown' ? 'unknown' : 'missing');
+  $('envSummaryPill').textContent = overall;
+  $('envSummaryPill').className = $('envOverall').className;
+  $('envHeadline').textContent = summary.headline ?? '';
+  $('envSummaryText').textContent = (summary.headline ?? '') + (report.generatedAt ? ' · 最近回填 ' + new Date(report.generatedAt).toLocaleString() : '');
+  const blocking = $('envBlocking');
+  blocking.replaceChildren();
+  const featureLabels = Object.fromEntries((report.features ?? []).map(item => [item.id, item.label]));
+  const issues = [];
+  for (const id of summary.blockedFeatures ?? []) issues.push('阻塞：' + (featureLabels[id] ?? id));
+  for (const id of summary.optionalMissing ?? []) issues.push('可选未就绪：' + (featureLabels[id] ?? id));
+  for (const action of (report.nextActions ?? []).slice(0, 6)) issues.push((featureLabels[action.feature] ?? action.feature) + ' · ' + (envStatusLabels[action.status] ?? action.status) + ' · ' + action.label);
+  if (!issues.length && !report.features?.length) issues.push('可在对话中让 Agent 核查并回填已有工具与环境。');
+  for (const text of issues) {
+    const li = document.createElement('li');
+    li.textContent = text;
+    blocking.append(li);
+  }
+  const box = $('envFeatures');
+  box.replaceChildren();
+  if (!report.features?.length) {
+    const empty = document.createElement('p');
+    empty.className = 'env-meta';
+    empty.textContent = '尚无核查结果。请在对话中让 Agent 核查环境并回填结果，页面只读展示回填内容。';
+    box.append(empty);
+    return;
+  }
+  for (const item of report.features ?? []) {
+    const detail = document.createElement('details');
+    detail.className = 'env-item';
+    const summaryEl = document.createElement('summary');
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = item.label;
+    const pill = document.createElement('span');
+    pill.className = 'pill ' + item.status;
+    pill.textContent = envStatusLabels[item.status] ?? item.status;
+    const note = document.createElement('span');
+    note.className = 'muted';
+    note.textContent = item.summary + (item.optional ? ' · 可选' : '');
+    summaryEl.append(nameEl, pill, note);
+    detail.append(summaryEl);
+    const body = document.createElement('div');
+    body.className = 'env-item-body';
+    const impact = document.createElement('p');
+    impact.className = 'muted';
+    impact.textContent = '影响：' + (item.impact ?? '—');
+    body.append(impact);
+    for (const check of item.checks ?? []) {
+      const row = document.createElement('div');
+      row.className = 'env-check';
+      const head = document.createElement('div');
+      head.className = 'row';
+      const label = document.createElement('strong');
+      label.textContent = check.label;
+      const badge = document.createElement('span');
+      badge.className = 'pill ' + check.status;
+      badge.textContent = envStatusLabels[check.status] ?? check.status;
+      head.append(label, badge);
+      if (check.required === false) {
+        const optional = document.createElement('span');
+        optional.className = 'pill';
+        optional.textContent = '可选';
+        head.append(optional);
+      }
+      row.append(head);
+      const location = document.createElement('div');
+      location.className = 'path';
+      location.textContent = [check.path, check.version].filter(Boolean).join(' · ');
+      if (location.textContent) row.append(location);
+      if (check.detail) {
+        const desc = document.createElement('div');
+        desc.textContent = check.detail;
+        row.append(desc);
+      }
+      if (check.action) {
+        const action = document.createElement('div');
+        action.textContent = '下一步：' + check.action;
+        row.append(action);
+      }
+      const stamp = document.createElement('div');
+      stamp.className = 'env-meta';
+      stamp.textContent = '最近检测：' + (check.lastCheckedAt ?? report.generatedAt ?? '—');
+      row.append(stamp);
+      body.append(row);
+    }
+    detail.append(body);
+    box.append(detail);
+  }
+}
+
+async function loadEnvironment(epoch = pageEpoch) {
+  try {
+    const report = await api('/api/env/findings');
+    if (epoch !== pageEpoch) return;
+    renderEnvReport(report);
+  } catch (error) {
+    if (epoch !== pageEpoch) return;
+    $('envHeadline').textContent = '环境检测失败：' + error.message;
+    $('envSummaryText').textContent = '环境检测失败：' + error.message;
+  }
+}
+
 async function selectTab(target) {
   selectedView = target.getAttribute('aria-controls');
   for (const tab of tabs) {
@@ -348,7 +1490,87 @@ async function selectTab(target) {
     $(tab.getAttribute('aria-controls')).hidden = !selected;
   }
   await loadView();
+  if (selectedView === 'env') await loadEnvironment(pageEpoch);
 }
+
+async function switchProject(target) {
+  saveReviewPref(projectDir);
+  const epoch = ++pageEpoch;
+  pickerForced = false;
+  projectDir = '';
+  resetProjectView('');
+  $('projectState').textContent = '切换中…';
+  $('projectPath').textContent = target ?? '未绑定项目';
+  $('projectPicker').hidden = true;
+  try {
+    await post('/api/settings', { projectDir: target });
+    if (epoch !== pageEpoch) return;
+    notice(target ? '已切换项目；旧审批已作废，旧轮询已停止' : '已清除当前工作区项目绑定');
+    await refresh(epoch);
+    await loadEnvironment(epoch);
+  } catch (error) {
+    if (epoch !== pageEpoch) return;
+    notice('切换失败：' + error.message);
+    await refresh(epoch);
+  }
+}
+
+async function openSwitchPicker() {
+  const epoch = pageEpoch;
+  try {
+    const data = await api('/api/projects');
+    if (epoch !== pageEpoch) return;
+    pickerForced = true;
+    renderPicker({
+      state: data.state, current: data.projectDir ?? projectDir, candidates: data.candidates ?? [],
+      diagnostics: data.diagnostics ?? [], legacyHint: data.legacyHint ?? null, forced: true,
+    });
+    $('projectPicker').hidden = false;
+    $('projectPicker').scrollIntoView({ block: 'nearest' });
+  } catch (error) { notice(error.message); }
+}
+
+const tabs = [...document.querySelectorAll('[role=tab]')];
+
+$('reviewSection').addEventListener('change', event => {
+  reviewSection = event.target.value;
+  if (reviewSection === 'auto') selectedShot = null;
+  saveReviewPref(projectDir);
+  renderReview();
+});
+$('reviewShot').addEventListener('change', event => {
+  selectedShot = event.target.value;
+  saveReviewPref(projectDir);
+  renderReview();
+});
+$('diffFrom').addEventListener('change', event => {
+  historyDiffFrom = event.target.value;
+  historyDiff = null;
+  void runHistoryDiff().catch(error => notice(error.message));
+});
+$('diffTo').addEventListener('change', event => {
+  historyDiffTo = event.target.value;
+  historyDiff = null;
+  void runHistoryDiff().catch(error => notice(error.message));
+});
+$('diffChangesOnly').addEventListener('change', event => {
+  historyChangesOnly = event.target.checked;
+  if (historyCompare && historyDiff) renderCompareBody();
+});
+$('historySearch').addEventListener('input', event => {
+  historyQuery = event.target.value.trim();
+  if (historySearchTimer) clearTimeout(historySearchTimer);
+  historySearchTimer = setTimeout(() => {
+    historySearchTimer = null;
+    void fetchVersionsPage({ cursor: null, append: false }).then(async () => {
+      if (!historyMode || !versionsData?.available) return;
+      const target = historySelected && historyEntries.some(entry => entry.commit === historySelected)
+        ? historySelected : historyEntries[0]?.commit;
+      if (target) await selectHistoryVersion(target);
+      else renderHistoryEmpty();
+    }).catch(error => notice(error.message));
+  }, 260);
+});
 
 document.querySelector('[role=tablist]').addEventListener('keydown', event => {
   const index = tabs.indexOf(event.target);
@@ -365,64 +1587,95 @@ document.addEventListener('click', async event => {
   if (!target) return;
   try {
     if (tabs.includes(target)) await selectTab(target);
-    else if (target.id === 'reviewNow') {
-      reviewSection = 'auto';
-      selectedShot = null;
-      await selectTab($('scriptTab'));
-      $('scriptTab').focus();
+    else if (target.dataset.selectProject) await switchProject(target.dataset.selectProject);
+    else if (target.id === 'switchProject') await openSwitchPicker();
+    else if (target.id === 'pickerCancel') {
+      pickerForced = false;
+      if (settingsCache) renderPickerFromSettings(settingsCache);
+      $('projectPicker').hidden = Boolean(projectDir);
+    } else if (target.id === 'pickerClear') {
+      await switchProject(null);
+    } else if (target.id === 'versionChip') {
+      if (historyMode) exitHistory();
+      else await enterHistory();
+    } else if (target.id === 'historyExit') {
+      exitHistory();
+    } else if (target.id === 'historyMore') {
+      if (historyNextCursor) await fetchVersionsPage({ cursor: historyNextCursor, append: true });
+    } else if (target.dataset.historyCommit) {
+      if (historyCompare) {
+        const commit = target.dataset.historyCommit;
+        const currentCommit = currentVersionCommit();
+        if (currentCommit && commit !== currentCommit) { historyDiffFrom = commit; historyDiffTo = currentCommit; }
+        else {
+          historyDiffTo = commit;
+          historyDiffFrom = historyEntries.find(entry => entry.commit !== commit)?.commit || historyDiffFrom;
+          if (historyDiffFrom === historyDiffTo) historyDiffFrom = currentCommit && currentCommit !== commit ? currentCommit : historyDiffFrom;
+        }
+      }
+      await selectHistoryVersion(target.dataset.historyCommit);
+    } else if (target.id === 'historyCompare') {
+      if (!historyMode) return;
+      historyCompare = !historyCompare;
+      historyDiff = null;
+      if (historyCompare) {
+        const pair = defaultComparePair(historySelected || currentVersionCommit());
+        historyDiffFrom = pair.from; historyDiffTo = pair.to;
+        historyDiffMode = 'structured';
+        if (historyDetail) renderHistoryDetail();
+        else void runHistoryDiff();
+      } else if (historyDetail) {
+        renderHistoryDetail();
+      }
+    } else if (target.id === 'historyRawMode') {
+      historyRaw = !historyRaw;
+      if (historyDetail) renderHistoryDetail();
+    } else if (target.id === 'historyTextMode') {
+      historyDiffMode = historyDiffMode === 'text' ? 'structured' : 'text';
+      syncHistoryControls();
+      if (historyDiff) renderCompareBody();
+    } else if (target.id === 'historyYamlMode') {
+      historyDiffMode = historyDiffMode === 'yaml' ? 'structured' : 'yaml';
+      syncHistoryControls();
+      if (historyDiff) renderCompareBody();
+    } else if (target.id === 'diffSwap') {
+      const swap = historyDiffFrom; historyDiffFrom = historyDiffTo; historyDiffTo = swap;
+      historyDiff = null;
+      syncHistoryControls();
+      await runHistoryDiff();
     } else if (target.dataset.reviewShot) {
+      if (historyMode) exitHistory();
       reviewSection = 'shots';
       selectedShot = target.dataset.reviewShot;
+      saveReviewPref(projectDir);
       renderReview();
       $('reviewShot').focus();
     } else if (['previousShot', 'nextShot'].includes(target.id)) {
       const select = $('reviewShot');
       const index = select.selectedIndex + (target.id === 'previousShot' ? -1 : 1);
+      if (index < 0 || index >= select.options.length) return;
       selectedShot = select.options[index].value;
+      saveReviewPref(projectDir);
       renderReview();
-    }
-    else if (target.id === 'refresh') await refresh();
-    else if (target.id === 'runWorkers') {
-      target.disabled = true;
-      try {
-        await post('/api/run-workers', nextAction?.ticket?.context?.localWorker === 'bgm' ? { operation: 'bgm' } : {});
-        notice('后台步骤已启动');
-        await pollJob();
-      } catch (error) {
-        target.disabled = false;
-        throw error;
-      }
-    } else if (target.id === 'toChat') {
-      const api = window.miniapp;
-      if (!api?.host?.composer?.append) return notice('当前宿主不支持把内容加入聊天输入框');
-      const instruction = nextAction?.code === 'BLOCKED_BY_HUMAN_CHECKPOINT'
-        ? '请读取视频制作工作台的当前检查点，在 MiniMax Code 对话里用原生问卷向我申请审批。'
-        : nextAction?.code === 'EXTERNAL_SCRIPT_REQUIRED'
-          ? '请读取视频制作工作台的当前项目，在对话中向我确认剧本或素材并继续导入。'
-          : '请读取视频制作工作台的当前工单并继续。';
-      await api.host.composer.append(instruction + '\n项目：' + projectDir + '\n阶段：' + (lastStatus?.stage ?? ''));
-      notice('已加入聊天输入框，发送仍由你确认');
+    } else if (target.id === 'refresh') {
+      versionsLoaded = false;
+      await refresh(pageEpoch);
+      await loadEnvironment(pageEpoch);
+      if (selectedView === 'script' && historyMode && projectDir) await enterHistory(historySelected || undefined);
     }
   } catch (error) { notice(error.message); }
 });
 
-async function pollJob() {
-  const job = await api('/api/job');
-  if (!job) return;
-  $('runWorkers').disabled = job.status === 'running';
-  $('job').textContent = job.status === 'running' ? '后台步骤运行中…' : job.error ? '失败：' + job.error.message : '后台步骤已完成';
-  if (job.status === 'running') {
-    setTimeout(() => { void pollJob().catch(error => notice(error.message)); }, 2000);
-    return;
-  }
-  await refresh();
+function recheckWorkspace() {
+  if (!document.hidden) void syncWorkspace().catch(error => notice(error.message));
 }
-
-async function start() {
-  await resolveWorkspace();
-  await refresh();
-}
-void start().catch(error => notice(error.message));
+recheckWorkspace();
+addEventListener('focus', async () => {
+  await syncWorkspace().catch(error => notice(error.message));
+  if (workspaceKey && selectedView === 'env') await loadEnvironment(pageEpoch);
+});
+document.addEventListener('visibilitychange', recheckWorkspace);
+setInterval(() => { if (workspaceKey !== pageKey) recheckWorkspace(); }, 2500);
 const preferences = window.miniapp?.host?.ui?.subscribe?.(({ theme }) => {
   document.documentElement.dataset.theme = theme;
 });

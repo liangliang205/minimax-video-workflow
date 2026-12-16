@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { parseRange, resolveInside } from '../miniapp/node/paths.mjs';
 import { renderMarkdown } from '../miniapp/client/markdown.mjs';
 import { splitDirectorScript, reviewSectionForStage } from '../miniapp/client/director-review.mjs';
 import { DEFAULT_ENGINE_DIR, loadEngine } from '../miniapp/node/engine.mjs';
-import { classifyAsset, groupAssets } from '../miniapp/client/media-groups.mjs';
+import { classifyAsset, groupAssets, organizeAssets } from '../miniapp/client/media-groups.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = join(here, '..', '..');
@@ -38,6 +38,11 @@ function mockEngine(options = {}) {
     { name: 'mvw_run_workers', command: 'run-workers' },
     { name: 'mvw_human_decide', command: 'human-decide' },
     { name: 'mvw_import_script', command: 'import-script' },
+    { name: 'mvw_script_versions', command: 'script-versions' },
+    { name: 'mvw_script_version', command: 'script-version' },
+    { name: 'mvw_script_diff', command: 'script-diff' },
+    { name: 'mvw_script_restore_preview', command: 'script-restore-preview' },
+    { name: 'mvw_script_restore', command: 'script-restore' },
   ];
   const status = dir => ({
     stage: projects.get(dir).stage, revision: projects.get(dir).revision, serial: projects.get(dir).revision, estimatedCost: 0, budgetCap: 50,
@@ -57,7 +62,11 @@ function mockEngine(options = {}) {
     if (!dir) { const error = new Error('projectDir required'); error.code = 'INVALID_INPUT'; throw error; }
     if (command === 'project-init') {
       if (!args.project?.project_id) { const error = new Error('project_id required'); error.code = 'INVALID_INPUT'; throw error; }
-      projects.set(dir, { stage: 'script_author', revision: 0, decisions: [] });
+      projects.set(dir, { stage: 'script_author', revision: 0, decisions: [], restores: [] });
+      await mkdir(join(dir, 'ledger'), { recursive: true });
+      await mkdir(join(dir, 'source'), { recursive: true });
+      await writeFile(join(dir, 'project.yaml'), 'project_id: ' + args.project.project_id + '\ntitle: ' + (args.project.title ?? args.project.project_id) + '\n', 'utf8');
+      await writeFile(join(dir, 'ledger', 'state.json'), JSON.stringify({ stage: 'script_author', index: 0, shots: {}, explicitRequests: {} }), 'utf8');
       return status(dir);
     }
     if (!projects.has(dir)) { const error = new Error('no project'); error.code = 'NOT_FOUND'; throw error; }
@@ -65,6 +74,55 @@ function mockEngine(options = {}) {
     if (command === 'status') return status(dir);
     if (command === 'next') return { code: 'TICKET_READY', ticket: { ticketId: 'ticket-1', role: project.stage } };
     if (command === 'import-script') { project.stage = 'script_checkpoint'; project.revision++; return { code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status(dir) }; }
+    if (command === 'script-versions') {
+      const entries = options.versionEntries ?? [{
+        commit: 'b'.repeat(40), shortCommit: 'bbbbbbb', committedAt: '2026-01-02T03:04:05.000Z', author: 'tester',
+        subject: 'Update canonical script to revision 2', body: '', summary: '修订剧本 V2', changeSummary: '分镜 1 → 1 · 修改 1',
+        revision: 2, scriptSha256: '2'.repeat(64), shotCount: 1, changedShotIds: ['s01'], conflict: false, current: true, published: false,
+      }];
+      const query = args.query ?? '';
+      const filtered = query ? entries.filter(entry => JSON.stringify(entry).includes(query)) : entries;
+      return { available: true, currentRevision: project.revision || 2, currentCommit: entries[0]?.commit ?? null,
+        current: { revision: project.revision || 2, scriptSha256: null, docSha256: null, dirty: Boolean(options.dirty), dirtyDiff: options.dirtyDiff ?? '', stage: project.stage },
+        published: { present: false, known: false, hint: '尚未发布' }, entries: filtered, total: filtered.length, limit: 30, query, nextCursor: null };
+    }
+    if (command === 'script-version') {
+      return { available: true, commit: args.commit, shortCommit: args.commit.slice(0, 7), revision: 1, committedAt: '2026-01-01T00:00:00.000Z',
+        author: 'tester', subject: 'Update canonical script to revision 1', body: '', summary: '修订剧本 V1', changeSummary: '', current: false, published: false,
+        conflict: false, restorable: true, script: { shots: [] }, shotCount: 1, markdown: '# V1 历史导演稿', markdownSource: 'stored', scriptSha256: '1'.repeat(64), changedShotIds: [] };
+    }
+    if (command === 'script-diff') {
+      return { ok: true, from: { commit: args.from, shortCommit: args.from.slice(0, 7), revision: 1, committedAt: '', author: '', subject: '', body: '', summary: '' },
+        to: { commit: args.to, shortCommit: args.to.slice(0, 7), revision: 2, committedAt: '', author: '', subject: '', body: '', summary: '' },
+        comparable: true, notes: [], stats: { shotsBefore: 1, shotsAfter: 1, durationBefore: 5, durationAfter: 6, modified: 1, added: 0, removed: 0, moved: 0 },
+        overview: { fields: [] }, anchors: { items: [], exclusions: [] }, shots: { items: [], orderBefore: ['s01'], orderAfter: ['s01'] }, post: [], metadata: { fields: [] },
+        relatedFiles: [], relatedNote: '', textDiff: '--- V1\n+++ V2\n-旧\n+新', yamlDiff: '-revision: 1\n+revision: 2', text: { before: '', after: '', sourceBefore: '', sourceAfter: '' } };
+    }
+    if (command === 'script-restore-preview') {
+      const expiresAtMs = Date.now() + 600000;
+      if (args.targetCommit === 'deadbee') {
+        return { planId: 'plan-blocked', planHash: 'e'.repeat(64), expiresAt: new Date(expiresAtMs).toISOString(), expiresAtMs,
+          restorable: false, blocks: [{ code: 'RESTORE_TARGET_NOT_FOUND', message: '找不到该历史版本' }], warnings: [], reviewMarkdown: '## 无法恢复' };
+      }
+      const commit = (args.targetCommit + '0'.repeat(40)).slice(0, 40);
+      return { planId: 'plan-restore-1', planHash: 'f'.repeat(64), expiresAt: new Date(expiresAtMs).toISOString(), expiresAtMs,
+        generatedAt: new Date().toISOString(), restorable: true, sameAsCurrent: false, project: { id: 'demo', title: 'demo' },
+        current: { revision: project.revision, commit: 'c'.repeat(40), shortCommit: 'ccccccc', head: 'c'.repeat(40), scriptSha256: null, docSha256: null, serial: project.revision, dirty: false, stage: project.stage },
+        target: { commit, shortCommit: commit.slice(0, 7), revision: 1, committedAt: '2026-01-01T00:00:00.000Z', subject: 'Update canonical script to revision 1', summary: '修订剧本 V1' },
+        newRevision: project.revision + 1, ...(args.note ? { note: args.note } : {}),
+        release: { present: false, known: false, revision: null, commit: null, shortCommit: null, outputPath: null, archivePath: null, sha256: null, action: 'none', summary: '尚未发布' },
+        summary: { restore: ['恢复'], preserve: [], needsReview: [], reusable: [], pendingReview: [] },
+        counts: { shots: 1, totalDurationSec: 5, targetShots: 1, targetDurationSec: 5, modified: 0, added: 0, removed: 0, moved: 0, redo: 0, review: 0, reusable: 0, pendingReview: 0 },
+        shots: [], resume: { mode: 'notes', stage: 'script_checkpoint', index: 0, resetShots: [], reusableShots: [], reviewShotIds: [], recheckShotIds: [] },
+        blocks: [], warnings: [], reviewMarkdown: '## 恢复预览\n\n- 将恢复 V1' };
+    }
+    if (command === 'script-restore') {
+      if (args.expectedSerial !== project.revision) { const error = new Error('计划已过期'); error.code = 'RESTORE_PLAN_STALE'; throw error; }
+      project.revision++;
+      project.restores.push(args);
+      project.stage = 'script_checkpoint';
+      return { ok: true, duplicate: false, planId: args.planId, revision: project.revision, commit: 'd'.repeat(40), fromRevision: project.revision - 1, targetRevision: 1, restoredFromCommit: args.targetCommit, release: null, message: '已恢复为 V1', stage: 'script_checkpoint', requiresConfirmation: true };
+    }
     if (command === 'human-decide') {
       if (args.expectedSerial !== undefined && args.expectedSerial !== project.revision) throw Object.assign(new Error('changed checkpoint'), { code: 'APPROVAL_STALE' });
       project.decisions.push(args.decision);
@@ -87,7 +145,7 @@ async function boot(engineModule, options = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'mvw-workbench-'));
   if (options.settings) await writeFile(join(dataDir, 'settings.json'), JSON.stringify(options.settings), 'utf8');
   const context = { pluginRoot: here, dataDir, listen: { host: '127.0.0.1', port: 0 }, signal: new AbortController().signal, logger: { info() {} } };
-  const app = createRequestHandler(context, { engineModule, loadEngine: options.loadEngine ?? (async () => ({ module: engineModule, orchestrator: {} })) });
+  const app = createRequestHandler(context, { ...(options.deps ?? {}), engineModule, loadEngine: options.loadEngine ?? (async () => ({ module: engineModule, orchestrator: {} })) });
   await app.init();
   const server = createServer((request, response) => { void app.handle(request, response); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -116,15 +174,31 @@ async function callMcpTool(base, name, args) {
   return JSON.parse(response.body.result.content[0].text);
 }
 
-test('page and static assets are served by the plugin backend', async () => {
+test('page and static assets are served by the plugin backend', async t => {
   const { base, close } = await boot(mockEngine().module);
+  t.after(close);
   const page = await fetch(base + '/workbench');
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /视频制作工作台/);
   assert.match(html, /role="tablist"/);
   assert.doesNotMatch(html, /approveRequest|rejectRequest|data-decision/);
-  assert.doesNotMatch(html, /projectSettings|newDir|scriptText|interpolateShots|engineDir|本地插帧|新建项目|导入剧本|项目与引擎/);
+  assert.doesNotMatch(html, /projectSettings|newDir|scriptText|interpolateShots|engineDir|本地插帧|项目与引擎/);
+  assert.match(html, /id="projectPath"/);
+  assert.match(html, /id="workspaceState"/);
+  assert.match(html, /id="switchProject"/);
+  assert.match(html, /id="projectPicker"/);
+  assert.match(html, /新建项目/);
+  assert.match(html, /导入剧本/);
+  assert.match(html, /打开已有项目/);
+  assert.match(html, /id="envTab"/);
+  assert.match(html, /id="env"/);
+  assert.match(html, /id="envSummaryCard"/);
+  assert.match(html, /id="versionChip"/);
+  assert.match(html, /id="historyLayout"/);
+  assert.match(html, /id="historyList"/);
+  assert.doesNotMatch(html, /id="shotUpscaleCard"|id="askUpscale"|id="runWorkers"|id="reviewNow"|id="toChat"|id="pickerNew"|id="pickerImport"|id="pickerOpen"/);
+  assert.doesNotMatch(html, /id="envRefresh"|id="envRecheck"|id="envPlanAll"|id="envExport"|id="envLogsToggle"|id="envReportRaw"|id="envPlanWrap"|id="envApprovalWrap"|id="envJob"|id="envInstall"/);
   assert.match(html, /id="progressBar"/);
   assert.match(html, /id="progressFill"/);
   assert.match(html, /id="allSteps" class="progress-details"/);
@@ -136,7 +210,6 @@ test('page and static assets are served by the plugin backend', async () => {
   assert.equal((await fetch(base + '/markdown.mjs')).status, 200);
   assert.equal((await fetch(base + '/director-review.mjs')).status, 200);
   assert.equal((await fetch(base + '/media-groups.mjs')).status, 200);
-  await close();
 });
 
 test('end to end: create project, import script, read status, human decision', async () => {
@@ -179,7 +252,17 @@ test('managed MCP exposes prepared approvals without the unrestricted decision t
   assert.ok(names.includes('mvw_request_approval'));
   assert.ok(names.includes('mvw_apply_approval'));
   assert.ok(names.includes('mvw_request_interpolate'));
+  assert.ok(names.includes('mvw_request_shot_upscale'));
   assert.ok(names.includes('mvw_configure_engine'));
+  assert.ok(names.includes('mvw_environment_job'));
+  assert.ok(names.includes('mvw_script_versions') && names.includes('mvw_script_version'));
+  assert.ok(names.includes('mvw_script_diff') && names.includes('mvw_script_restore_preview'));
+  assert.ok(!names.includes('mvw_script_restore'));
+
+  const restoreViaMcp = await callMcpTool(base, 'mvw_script_restore', { projectDir: 'x', planId: 'p', planHash: 'f'.repeat(64), targetCommit: '1234567', expiresAt: Date.now() + 1000, expectedSerial: 0, expectedRevision: 0, expectedHead: null });
+  assert.equal(restoreViaMcp.ok, false);
+  assert.equal(restoreViaMcp.error.code, 'WORKFLOW_ERROR');
+  assert.match(restoreViaMcp.error.message, /未授权/);
 
   const blocked = await call(base, '/mcp/video-workbench', {
     jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'mvw_human_decide', arguments: { decision: { type: 'release' } } },
@@ -187,7 +270,10 @@ test('managed MCP exposes prepared approvals without the unrestricted decision t
   assert.equal(blocked.body.result.isError, true);
 
   const approval = list.body.result.tools.find(tool => tool.name === 'mvw_request_approval');
-  assert.deepEqual(approval.inputSchema.required, ['type', 'projectDir']);
+  assert.deepEqual(approval.inputSchema.required, ['type']);
+  assert.ok(approval.inputSchema.properties.type.enum.includes('restore_script'));
+  assert.ok(approval.inputSchema.properties.type.enum.includes('install_environment'));
+  assert.ok(approval.inputSchema.properties.targetCommit && approval.inputSchema.properties.planId && approval.inputSchema.properties.itemIds);
 
   const missing = await callMcpTool(base, 'mvw_status', {});
   assert.equal(missing.error.code, 'NO_PROJECT');
@@ -257,6 +343,10 @@ test('explicit interpolation requests are recorded from the page and refuse othe
   const viaMcp = await callMcpTool(base, 'mvw_request_interpolate', { projectDir, shotIds: ['shot_01'], master: true, multiplier: 3 });
   assert.equal(viaMcp.status, 'requested');
   assert.deepEqual(engine.projects.get(projectDir).decisions.at(-1), { type: 'request_interpolate', shotIds: ['shot_01'], master: true, multiplier: 3 });
+  const upscaled = await callMcpTool(base, 'mvw_request_shot_upscale', { projectDir, shotIds: ['shot_01'], model: 'seedvr2' });
+  assert.equal(upscaled.ok, true);
+  assert.deepEqual(engine.projects.get(projectDir).decisions.at(-1), { type: 'request_upscale', shotIds: ['shot_01'], model: 'seedvr2' });
+  assert.equal(classifyAsset({ kind: 'upscaled', id: 'shot-2k-shot_01-seedvr2', localPath: 'assets/upscale/shot_01/example.mp4' }).stage, 'shots');
   const empty = await callMcpTool(base, 'mvw_request_interpolate', { projectDir });
   assert.equal(empty.error.code, 'INVALID_INPUT');
   await close();
@@ -277,6 +367,8 @@ test('assets are grouped by production stage and then by media type', () => {
   assert.deepEqual(classifyAsset(assets[0]), { stage: 'references', type: 'image' });
   assert.deepEqual(classifyAsset(assets[1]), { stage: 'shots', type: 'video' });
   assert.deepEqual(classifyAsset(assets[7]), { stage: 'masters', type: 'video' });
+  assert.deepEqual(classifyAsset({ kind: 'other', id: 'mix-r5', localPath: 'assets/audio/r5/mix.wav' }), { stage: 'audio', type: 'audio' });
+
   const stages = groupAssets(assets).filter(stage => stage.count);
   assert.deepEqual(stages.map(stage => [stage.id, stage.count]), [['references', 1], ['shots', 2], ['audio', 3], ['masters', 2], ['other', 1]]);
   const audio = stages.find(stage => stage.id === 'audio');
@@ -362,6 +454,153 @@ test('media is read by asset id, confined to the project, with HTTP range suppor
   await close();
 });
 
+test('organizeAssets summarises current material, folds history and hides agent review frames', () => {
+  const assets = [
+    { id: 'anchor-a-r1', kind: 'anchor', localPath: 'assets/anchors/a.png', metadata: {} },
+    { id: 'anchor-a-r2', kind: 'anchor', localPath: 'assets/anchors/a.png', metadata: {} },
+    { id: 'anchor-b-r1', kind: 'anchor', localPath: 'assets/anchors/b.png', metadata: {} },
+    { id: 'shot-s01-1', kind: 'shot', localPath: 'assets/shots/history/shot-s01-1.mp4', metadata: { duration: 5, width: 1920, height: 1080 } },
+    { id: 'shot-s01-2', kind: 'shot', localPath: 'assets/shots/history/shot-s01-2.mp4', metadata: {} },
+    { id: 'shot-s01-1-frame-1', kind: 'keyframe', derivedFrom: 'shot-s01-1', localPath: 'assets/review/shot-s01-1/frame-1.png' },
+    { id: 'shot-s01-2-frame-1', kind: 'keyframe', derivedFrom: 'shot-s01-2', localPath: 'assets/review/shot-s01-2/frame-1.png' },
+    { id: 'shot-s02-1', kind: 'shot', localPath: 'assets/shots/history/shot-s02-1.mp4', metadata: {} },
+    { id: 'shot-s02-1-frame-1', kind: 'keyframe', derivedFrom: 'shot-s02-1', localPath: 'assets/review/shot-s02-1/frame-1.png' },
+    { id: 'tts-s01-1-r5', kind: 'voiceover', localPath: 'assets/audio/r5/tts-s01-1.wav' },
+    { id: 'tts-s01-1-subtitles-r5', kind: 'subtitle', localPath: 'assets/audio/r5/tts-s01-1.subtitles.json' },
+    { id: 'bgm-r5', kind: 'music', localPath: 'assets/audio/r5/bgm.wav' },
+    { id: 'mix-r5', kind: 'other', localPath: 'assets/audio/r5/mix.wav' },
+    { id: 'subtitles-r5', kind: 'subtitle', localPath: 'assets/audio/r5/subtitles.json' },
+    { id: 'live-tts-s01-1', kind: 'voiceover', localPath: 'assets/audio/r7/tts-s01-1.wav', metadata: { current: true, role: 'tts' } },
+    { id: 'live-tts-s01-1-subtitles', kind: 'subtitle', localPath: 'assets/audio/r7/tts-s01-1.subtitles.json', metadata: { current: true, role: 'tts-subtitles' } },
+    { id: 'live-dialogue', kind: 'voiceover', localPath: 'assets/audio/r7/dialogue.wav', metadata: { current: true, role: 'dialogue' } },
+    { id: 'live-bgm', kind: 'music', localPath: 'assets/audio/r7/bgm.wav', metadata: { current: true, role: 'music' } },
+    { id: 'live-mix', kind: 'other', localPath: 'assets/audio/r7/mix.wav', metadata: { current: true, role: 'mix' } },
+    { id: 'live-subtitles', kind: 'subtitle', localPath: 'assets/audio/r7/subtitles.json', metadata: { current: true, role: 'subtitles' } },
+    { id: 'master-r1', kind: 'master', localPath: 'exports/history/master-r1.mp4', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'master-r2', kind: 'master', localPath: 'exports/history/master-r2.mp4', createdAt: '2026-01-02T00:00:00.000Z' },
+    { id: 'notes', kind: 'other', localPath: 'notes/readme.txt' },
+  ];
+  const context = {
+    stage: 'released', revision: 2,
+    shots: { s01: 'assets/shots/history/shot-s01-2.mp4' },
+    anchors: { a: 'assets/anchors/a.png' },
+    master: 'exports/master.mp4',
+    masterAssetId: 'master-r2',
+  };
+  const view = organizeAssets(assets, context);
+  assert.equal(view.totalRegistered, assets.length);
+  const stage = id => view.stages.find(item => item.id === id);
+
+  const references = stage('references');
+  assert.equal(references.count, 2);
+  assert.equal(references.groups[0].items.length, 2);
+  assert.match(references.note, /已合并 1 条重复登记/);
+  assert.deepEqual(references.groups[0].items.map(item => item.asset.id).sort(), ['anchor-a-r2', 'anchor-b-r1']);
+
+  const shots = stage('shots');
+  assert.equal(shots.count, 1);
+  assert.equal(shots.countLabel, '1 个当前镜头');
+  const current = shots.groups[0].items[0];
+  assert.equal(current.asset.id, 'shot-s01-2');
+  assert.equal(current.frames, undefined);
+  assert.equal(shots.history.count, 2);
+  assert.deepEqual(shots.history.items.map(item => item.renderId), ['shot-s01-1', 'shot-s02-1']);
+  assert.match(shots.history.label, /历史渲染（2 个）/);
+  assert.doesNotMatch(shots.note + shots.history.label, /审阅帧/);
+  assert.equal(JSON.stringify(view).includes('frame-1.png'), false);
+  assert.equal(JSON.stringify(view).includes('审阅帧'), false);
+
+  const audio = stage('audio');
+  assert.equal(audio.count, 5);
+  assert.equal(audio.countLabel, '5 件');
+  const voices = audio.groups.find(group => group.id === 'voices');
+  assert.equal(voices.items.length, 2);
+  const tts = voices.items.find(item => item.asset.id === 'live-tts-s01-1');
+  assert.equal(tts.subtitle.id, 'live-tts-s01-1-subtitles');
+  assert.equal(audio.groups.find(group => group.id === 'music').items.length, 2);
+  assert.equal(audio.groups.find(group => group.id === 'subtitles').items.length, 1);
+  assert.equal(audio.history.count, 5);
+  assert.match(audio.note, /字幕已合并到对应配音 1 份/);
+  assert.match(audio.note, /历史音频登记 5 条已折叠/);
+
+  const masters = stage('masters');
+  assert.equal(masters.count, 1);
+  assert.equal(masters.groups[0].items[0].asset.id, 'master-r2');
+  assert.equal(masters.groups[0].items[0].publishPath, 'exports/master.mp4');
+  assert.equal(masters.history.count, 1);
+  assert.equal(masters.history.items[0].asset.id, 'master-r1');
+
+  assert.equal(stage('other').count, 1);
+  assert.equal(stage('other').groups[0].items[0].asset.id, 'notes');
+});
+
+test('organizeAssets falls back to the newest attempt per shot without project context', () => {
+  const assets = [
+    { id: 'shot-s01-1', kind: 'shot', localPath: 'assets/shots/history/shot-s01-1.mp4' },
+    { id: 'shot-s01-2', kind: 'shot', localPath: 'assets/shots/history/shot-s01-2.mp4' },
+    { id: 'shot-s02-1', kind: 'shot', localPath: 'assets/shots/history/shot-s02-1.mp4' },
+    { id: 'shot-s01-2-frame-1', kind: 'keyframe', localPath: 'assets/review/shot-s01-2/frame-1.png' },
+  ];
+  const view = organizeAssets(assets, {});
+  const shots = view.stages.find(stage => stage.id === 'shots');
+  assert.equal(shots.count, 2);
+  assert.deepEqual(shots.groups[0].items.map(item => item.asset.id), ['shot-s01-2', 'shot-s02-1']);
+  assert.equal(shots.groups[0].items[0].frames, undefined);
+  assert.equal(shots.history.count, 1);
+  assert.equal(JSON.stringify(view).includes('frame-1.png'), false);
+  assert.equal(shots.history.items[0].renderId, 'shot-s01-1');
+});
+
+test('assets endpoint adds project context and live state audio candidates', async () => {
+  const { base, dataDir, close } = await boot(mockEngine().module);
+  const projectDir = join(dataDir, 'live-audio-demo');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'live-audio-demo' } } });
+  const workspace = '&workspace=' + encodeURIComponent(WS_A);
+  await mkdir(join(projectDir, 'assets', 'audio', 'r7'), { recursive: true });
+  await mkdir(join(projectDir, 'ledger'), { recursive: true });
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'tts-s01-1.wav'), 'wav-live');
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'tts-s01-1.subtitles.json'), '{}');
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'dialogue.wav'), 'dialogue');
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'bgm.wav'), 'bgm');
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'mix.wav'), 'mix');
+  await writeFile(join(projectDir, 'assets', 'audio', 'r7', 'subtitles.json'), '{}');
+  await writeFile(join(projectDir, 'assets', 'manifest.json'), JSON.stringify({ assets: {
+    'tts-s01-1-r5': { id: 'tts-s01-1-r5', kind: 'voiceover', localPath: 'assets/audio/r5/tts-s01-1.wav' },
+  } }));
+  await writeFile(join(projectDir, 'ledger', 'state.json'), JSON.stringify({
+    revision: 7, stage: 'released', index: 24,
+    shots: { s01: { file: 'assets/shots/history/shot-s01-4.mp4' } },
+    anchors: { char: 'assets/anchors/char.jpg' },
+    master: 'exports/master.mp4', masterAssetId: 'master-r7',
+    audio: {
+      dialogue: 'assets/audio/r7/dialogue.wav', bgm: 'assets/audio/r7/bgm.wav', mix: 'assets/audio/r7/mix.wav',
+      subtitles: 'assets/audio/r7/subtitles.json',
+      ttsSubtitles: ['assets/audio/r7/tts-s01-1.subtitles.json', '../escape.subtitles.json'],
+    },
+  }));
+  const listed = await call(base, '/api/assets');
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.context.revision, 7);
+  assert.equal(listed.body.context.stage, 'released');
+  assert.equal(listed.body.context.shots.s01, 'assets/shots/history/shot-s01-4.mp4');
+  assert.equal(listed.body.context.audio.dialogue, 'assets/audio/r7/dialogue.wav');
+  assert.deepEqual(listed.body.context.audio.ttsSubtitles, ['assets/audio/r7/tts-s01-1.subtitles.json']);
+  const ids = listed.body.assets.map(asset => asset.id);
+  for (const id of ['tts-s01-1-r5', 'live-tts-s01-1', 'live-tts-s01-1-subtitles', 'live-dialogue', 'live-bgm', 'live-mix', 'live-subtitles']) {
+    assert.ok(ids.includes(id), 'missing asset ' + id);
+  }
+  assert.ok(!ids.some(id => id.includes('escape')));
+  const liveVoice = listed.body.assets.find(asset => asset.id === 'live-tts-s01-1');
+  assert.equal(liveVoice.metadata.current, true);
+  assert.equal(liveVoice.bytes, 8);
+  const media = await fetch(base + '/api/media?assetId=live-tts-s01-1' + workspace);
+  assert.equal(media.status, 200);
+  assert.equal(media.headers.get('content-type'), 'audio/wav');
+  assert.equal(Buffer.from(await media.arrayBuffer()).toString(), 'wav-live');
+  assert.equal((await fetch(base + '/api/media?assetId=live-missing' + workspace)).status, 404);
+  await close();
+});
+
 test('path guard and range parser reject escapes and bad ranges', async () => {
   const root = await mkdtemp(join(tmpdir(), 'mvw-guard-'));
   await writeFile(join(root, 'ok.txt'), 'ok');
@@ -433,6 +672,9 @@ test('an unidentified workspace is never written to disk', async () => {
   const engine = mockEngine();
   const { base, dataDir, close } = await boot(engine.module);
   const projectDir = join(dataDir, 'ephemeral-project');
+  const unknown = await call(base, '/api/settings', undefined, wsHeaders('default'));
+  assert.equal(unknown.body.workspace.persistent, false);
+  assert.equal(unknown.body.projectDir, null);
   const created = await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'ephemeral-demo' } } }, wsHeaders('ephemeral:test-1'));
   assert.equal(created.status, 200);
   const settings = await call(base, '/api/settings', undefined, wsHeaders('ephemeral:test-1'));
@@ -452,12 +694,12 @@ test('approvals and background jobs are kept per project', async () => {
   await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'project-a' } } });
   await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectB, project: { project_id: 'project-b' } } }, wsHeaders(WS_B));
   await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectA, script: { shots: [] } } });
-  await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectB, script: { shots: [] } } });
+  await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectB, script: { shots: [] } } }, wsHeaders(WS_B));
 
   const a = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: projectA });
   const b = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: projectB });
-  assert.equal(a.status, 'pending');
-  assert.equal(b.status, 'pending');
+  assert.equal(a.status, 'pending', JSON.stringify(a));
+  assert.equal(b.status, 'pending', JSON.stringify(b));
   assert.notEqual(a.requestId, b.requestId);
   assert.equal((await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script' })).error.code, 'NO_PROJECT');
 
@@ -487,6 +729,285 @@ test('approvals and background jobs are kept per project', async () => {
   await close();
 });
 
+async function writeValidProject(dir, projectId, title = projectId) {
+  await mkdir(join(dir, 'ledger'), { recursive: true });
+  await writeFile(join(dir, 'project.yaml'), 'project_id: ' + projectId + '\ntitle: ' + title + '\n', 'utf8');
+  await writeFile(join(dir, 'ledger', 'state.json'), JSON.stringify({ stage: 'script_author', index: 0, shots: {}, explicitRequests: {} }), 'utf8');
+  return dir;
+}
+
+test('W01: workspace A -> empty workspace B -> back to A keeps A bound without cross-workspace fallback', async t => {
+  const engine = mockEngine();
+  const { base, dataDir, close } = await boot(engine.module);
+  const wsA = await mkdtemp(join(tmpdir(), 'mvw-ws-a-'));
+  const wsB = await mkdtemp(join(tmpdir(), 'mvw-ws-b-'));
+  t.after(async () => { await close(); await rm(wsA, { recursive: true, force: true }); await rm(wsB, { recursive: true, force: true }); });
+
+  const projectA = join(wsA, 'project-a');
+  const created = await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'w01-a' } } }, wsHeaders(wsA));
+  assert.equal(created.status, 200);
+
+  const first = await call(base, '/api/settings', undefined, wsHeaders(wsA));
+  assert.equal(first.body.projectDir, projectA);
+  assert.equal(first.body.resolution.state, 'binding');
+  assert.equal(first.body.project.projectId, 'w01-a');
+  const epochA = first.body.resolution.epoch;
+
+  const emptyB = await call(base, '/api/settings', undefined, wsHeaders(wsB));
+  assert.equal(emptyB.body.projectDir, null);
+  assert.equal(emptyB.body.resolution.state, 'none');
+  assert.deepEqual(emptyB.body.resolution.candidates, []);
+  assert.equal((await call(base, '/api/operation', { command: 'status' }, wsHeaders(wsB))).body.error.code, 'NO_PROJECT');
+  assert.equal((await call(base, '/api/assets', undefined, wsHeaders(wsB))).status, 400);
+  assert.deepEqual(await readdir(wsB), []);
+
+  const back = await call(base, '/api/settings', undefined, wsHeaders(wsA));
+  assert.equal(back.body.projectDir, projectA);
+  assert.equal(back.body.resolution.state, 'binding');
+  assert.equal(back.body.resolution.epoch, epochA);
+  assert.equal((await call(base, '/api/operation', { command: 'status' }, wsHeaders(wsA))).body.result.stage, 'script_author');
+
+  const stored = JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8'));
+  assert.equal(stored.projects[wsA.toLowerCase()], projectA);
+  assert.ok(!Object.keys(stored.projects).some(key => key.includes(wsB.toLowerCase())));
+});
+
+test('W02a: multiple projects in one workspace become candidates instead of being picked silently', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-multi-'));
+  const outside = await mkdtemp(join(tmpdir(), 'mvw-outside-'));
+  t.after(async () => { await close(); for (const dir of [ws, outside]) await rm(dir, { recursive: true, force: true }); });
+  const p1 = await writeValidProject(join(ws, 'projects', 'one'), 'w02-one');
+  const p2 = await writeValidProject(join(ws, 'projects', 'two'), 'w02-two');
+  const other = await writeValidProject(join(outside, 'outside'), 'w02-outside');
+
+  const ambiguous = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(ambiguous.body.projectDir, null);
+  assert.equal(ambiguous.body.resolution.state, 'ambiguous');
+  assert.deepEqual(ambiguous.body.resolution.candidates.map(item => item.dir).sort(), [p1, p2].sort());
+  assert.equal((await call(base, '/api/operation', { command: 'status' }, wsHeaders(ws))).body.error.code, 'NO_PROJECT');
+  assert.equal((await fetch(base + '/api/script', { headers: wsHeaders(ws) })).status, 400);
+
+  const listed = await call(base, '/api/projects', undefined, wsHeaders(ws));
+  assert.equal(listed.body.state, 'ambiguous');
+  assert.equal(listed.body.candidates.length, 2);
+
+  const outsideAttempt = await call(base, '/api/settings', { projectDir: other }, wsHeaders(ws));
+  assert.equal(outsideAttempt.status, 403);
+  assert.equal(outsideAttempt.body.error.code, 'PROJECT_OUTSIDE_WORKSPACE');
+  const missing = await call(base, '/api/settings', { projectDir: join(ws, 'not-a-project') }, wsHeaders(ws));
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.error.code, 'INVALID_PROJECT');
+
+  const chosen = await call(base, '/api/settings', { projectDir: p1 }, wsHeaders(ws));
+  assert.equal(chosen.status, 200);
+  assert.equal(chosen.body.selection.projectDir, p1);
+  const after = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(after.body.projectDir, p1);
+  assert.equal(after.body.resolution.state, 'binding');
+  assert.equal(after.body.project.projectId, 'w02-one');
+});
+
+test('W02b: deleting a bound project drops the binding, invalidates its approvals and rediscovers the rest', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-delete-'));
+  t.after(async () => { await close(); await rm(ws, { recursive: true, force: true }); });
+  const p1 = join(ws, 'first');
+  const p2 = join(ws, 'second');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: p1, project: { project_id: 'w02-first' } } }, wsHeaders(ws));
+  await call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } }, wsHeaders(ws));
+  await writeFile(join(p1, 'script.md'), '# first');
+  const proposed = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: p1 });
+  assert.equal(proposed.status, 'pending', JSON.stringify(proposed));
+
+  await writeValidProject(p2, 'w02-second');
+  const beforeEpoch = (await call(base, '/api/settings', undefined, wsHeaders(ws))).body.resolution.epoch;
+  await rm(p1, { recursive: true, force: true });
+  const after = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(after.body.projectDir, p2);
+  assert.equal(after.body.resolution.state, 'discovered');
+  assert.ok(after.body.resolution.epoch > beforeEpoch);
+  const stale = await callMcpTool(base, 'mvw_apply_approval', { requestId: proposed.requestId, response: 'approve' });
+  assert.equal(stale.error.code, 'APPROVAL_STALE');
+  assert.deepEqual(engine.projects.get(p1).decisions, []);
+});
+
+test('W02c: a corrupt root project is reported as diagnostics and never replaced by a child project', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-corrupt-'));
+  const boundWs = await mkdtemp(join(tmpdir(), 'mvw-ws-corrupt-bound-'));
+  t.after(async () => { await close(); for (const dir of [ws, boundWs]) await rm(dir, { recursive: true, force: true }); });
+  await writeValidProject(join(ws, 'child'), 'w02-child');
+  await writeFile(join(ws, 'project.yaml'), 'title: missing id\n');
+  await mkdir(join(ws, 'ledger'), { recursive: true });
+  await writeFile(join(ws, 'ledger', 'state.json'), '{}');
+  const settings = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(settings.body.projectDir, null);
+  assert.equal(settings.body.resolution.state, 'diagnostics');
+  assert.equal(settings.body.resolution.diagnostics[0].code, 'PROJECT_FILE_CORRUPT');
+  assert.deepEqual(settings.body.resolution.candidates, []);
+  const select = await call(base, '/api/settings', { projectDir: ws }, wsHeaders(ws));
+  assert.equal(select.status, 409);
+  assert.equal(select.body.error.code, 'PROJECT_CORRUPT');
+
+  const bound = join(boundWs, 'bound');
+  await writeValidProject(bound, 'w02-bound');
+  assert.equal((await call(base, '/api/settings', { projectDir: bound }, wsHeaders(boundWs))).status, 200);
+  await writeFile(join(bound, 'ledger', 'state.json'), '{not json');
+  const broken = await call(base, '/api/settings', undefined, wsHeaders(boundWs));
+  assert.equal(broken.body.projectDir, null);
+  assert.equal(broken.body.resolution.state, 'diagnostics');
+  assert.equal(broken.body.resolution.diagnostics[0].code, 'STATE_CORRUPT');
+});
+
+test('W02d: legacy global project path is only a hint and unknown/default workspaces never fall back', async t => {
+  const engine = mockEngine();
+  const legacyDir = await mkdtemp(join(tmpdir(), 'mvw-legacy-'));
+  await writeValidProject(legacyDir, 'legacy');
+  const { base, close } = await boot(engine.module, { settings: { engineDir: 'D:/engine', projectDir: legacyDir, projects: { default: legacyDir } } });
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-empty-'));
+  t.after(async () => { await close(); for (const dir of [ws, legacyDir]) await rm(dir, { recursive: true, force: true }); });
+
+  const inWorkspace = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(inWorkspace.body.projectDir, null);
+  assert.equal(inWorkspace.body.resolution.state, 'none');
+  assert.equal(inWorkspace.body.legacyHint.path, legacyDir);
+  assert.match(inWorkspace.body.legacyHint.message, /停用/);
+  assert.equal((await call(base, '/api/operation', { command: 'status' }, wsHeaders(ws))).body.error.code, 'NO_PROJECT');
+
+  const fallback = await call(base, '/api/settings', undefined, wsHeaders('default'));
+  assert.equal(fallback.body.projectDir, null);
+  assert.equal(fallback.body.resolution.state, 'unknown');
+  assert.equal(fallback.body.workspace.persistent, false);
+  assert.equal(fallback.body.workspace.label, '未识别工作区');
+  assert.equal((await call(base, '/api/operation', { command: 'status' }, wsHeaders('ephemeral:unknown-1'))).body.error.code, 'NO_PROJECT');
+});
+
+test('W03a: after switching projects, stale epoch/project writes are refused and previews follow the new binding', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-switch-'));
+  t.after(async () => { await close(); await rm(ws, { recursive: true, force: true }); });
+  const projectB = join(ws, 'beta');
+  const projectA = join(ws, 'alpha');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectB, project: { project_id: 'w03-beta' } } }, wsHeaders(ws));
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'w03-alpha' } } }, wsHeaders(ws));
+  await writeFile(join(projectA, 'script.md'), '# alpha script');
+  await mkdir(join(projectA, 'assets'), { recursive: true });
+  await writeFile(join(projectA, 'assets', 'manifest.json'), JSON.stringify({ assets: { a: { id: 'asset-alpha', kind: 'video', localPath: 'shots/a.mp4' } } }));
+  await writeFile(join(projectB, 'script.md'), '# beta script');
+  await mkdir(join(projectB, 'assets'), { recursive: true });
+  await writeFile(join(projectB, 'assets', 'manifest.json'), JSON.stringify({ assets: { b: { id: 'asset-beta', kind: 'video', localPath: 'shots/b.mp4' } } }));
+
+  const before = await call(base, '/api/settings', undefined, wsHeaders(ws));
+  assert.equal(before.body.projectDir, projectA);
+  const epoch = before.body.resolution.epoch;
+  assert.equal(await (await fetch(base + '/api/script', { headers: wsHeaders(ws) })).text(), '# alpha script');
+  assert.equal((await call(base, '/api/assets', undefined, wsHeaders(ws))).body.assets[0].id, 'asset-alpha');
+
+  const selected = await call(base, '/api/settings', { projectDir: projectB }, wsHeaders(ws));
+  assert.equal(selected.status, 200);
+  assert.ok(selected.body.workspaceEpoch > epoch);
+  assert.equal(await (await fetch(base + '/api/script', { headers: wsHeaders(ws) })).text(), '# beta script');
+  assert.equal((await call(base, '/api/assets', undefined, wsHeaders(ws))).body.assets[0].id, 'asset-beta');
+
+  const staleOperation = await call(base, '/api/operation', { command: 'status', expectedEpoch: epoch }, wsHeaders(ws));
+  assert.equal(staleOperation.status, 409);
+  assert.equal(staleOperation.body.error.code, 'WORKSPACE_CHANGED');
+  const oldProjectWrite = await call(base, '/api/operation', { command: 'import-script', args: { projectDir: projectA, script: { shots: [] } } }, wsHeaders(ws));
+  assert.equal(oldProjectWrite.status, 409);
+  assert.equal(oldProjectWrite.body.error.code, 'PROJECT_CONFLICT');
+  const oldWorkers = await call(base, '/api/run-workers', { expectedEpoch: epoch, projectDir: projectA }, wsHeaders(ws));
+  assert.equal(oldWorkers.status, 409);
+  const oldExplicit = await call(base, '/api/explicit-request', { decision: { type: 'request_interpolate', master: true, multiplier: 2 }, projectDir: projectA, expectedEpoch: epoch }, wsHeaders(ws));
+  assert.equal(oldExplicit.status, 409);
+  assert.deepEqual(engine.projects.get(projectA).decisions, []);
+  const ok = await call(base, '/api/operation', { command: 'status', expectedEpoch: selected.body.workspaceEpoch }, wsHeaders(ws));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.result.stage, 'script_author');
+});
+
+test('W03b: switching a workspace invalidates only the previous project approvals and leaves other workspaces untouched', async t => {
+  const engine = mockEngine();
+  const { base, close } = await boot(engine.module);
+  const wsA = await mkdtemp(join(tmpdir(), 'mvw-ws-a2-'));
+  const wsB = await mkdtemp(join(tmpdir(), 'mvw-ws-b2-'));
+  t.after(async () => { await close(); for (const dir of [wsA, wsB]) await rm(dir, { recursive: true, force: true }); });
+  const a1 = join(wsA, 'one');
+  const a2 = join(wsA, 'two');
+  const b1 = join(wsB, 'one');
+  for (const [dir, id, headers] of [[a1, 'w03b-a1', wsA], [a2, 'w03b-a2', wsA], [b1, 'w03b-b1', wsB]]) {
+    await call(base, '/api/operation', { command: 'project-init', args: { projectDir: dir, project: { project_id: id } } }, wsHeaders(headers));
+    assert.equal((await call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } }, wsHeaders(headers))).status, 200);
+    await writeFile(join(dir, 'script.md'), '# ' + id);
+  }
+  assert.equal((await call(base, '/api/settings', { projectDir: a1 }, wsHeaders(wsA))).status, 200);
+  assert.equal((await call(base, '/api/settings', { projectDir: b1 }, wsHeaders(wsB))).status, 200);
+  const pendingA = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: a1 });
+  const pendingB = await callMcpTool(base, 'mvw_request_approval', { type: 'approve_script', projectDir: b1 });
+  assert.equal(pendingA.status, 'pending', JSON.stringify(pendingA));
+  assert.equal(pendingB.status, 'pending', JSON.stringify(pendingB));
+
+  const switched = await call(base, '/api/settings', { projectDir: a2 }, wsHeaders(wsA));
+  assert.equal(switched.status, 200);
+  assert.equal(switched.body.selection.projectDir, a2);
+
+  const staleA = await callMcpTool(base, 'mvw_apply_approval', { requestId: pendingA.requestId, response: 'approve' });
+  assert.equal(staleA.error.code, 'APPROVAL_STALE');
+  assert.deepEqual(engine.projects.get(a1).decisions, []);
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders(wsB))).body.projectDir, b1);
+  const approvedB = await callMcpTool(base, 'mvw_apply_approval', { requestId: pendingB.requestId, response: 'approve' });
+  assert.equal(approvedB.status, 'approved');
+  assert.deepEqual(engine.projects.get(b1).decisions, [{ type: 'approve_script' }]);
+  assert.deepEqual(engine.projects.get(a2).decisions, []);
+  assert.equal((await call(base, '/api/settings', undefined, wsHeaders(wsA))).body.projectDir, a2);
+});
+
+test('W03c: a background job stays with its original project when the workspace switches away', async t => {
+  const engine = mockEngine({ runWorkersDelayMs: 100 });
+  const { base, close } = await boot(engine.module);
+  const ws = await mkdtemp(join(tmpdir(), 'mvw-ws-job-'));
+  t.after(async () => { await close(); await rm(ws, { recursive: true, force: true }); });
+  const projectB = join(ws, 'beta');
+  const projectA = join(ws, 'alpha');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectB, project: { project_id: 'w03c-beta' } } }, wsHeaders(ws));
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir: projectA, project: { project_id: 'w03c-alpha' } } }, wsHeaders(ws));
+  const started = await call(base, '/api/run-workers', {}, wsHeaders(ws));
+  assert.equal(started.status, 202);
+  assert.equal(started.body.job.projectDir, projectA);
+
+  const switched = await call(base, '/api/settings', { projectDir: projectB }, wsHeaders(ws));
+  assert.equal(switched.status, 200);
+  const current = await call(base, '/api/job', undefined, wsHeaders(ws));
+  assert.equal(current.body, null);
+  const betaStarted = await call(base, '/api/run-workers', {}, wsHeaders(ws));
+  assert.equal(betaStarted.status, 202);
+  assert.equal(betaStarted.body.job.projectDir, projectB);
+
+  let alphaStage = null;
+  let betaStage = null;
+  let betaJob = null;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    betaJob = (await call(base, '/api/job', undefined, wsHeaders(ws))).body;
+    alphaStage = engine.projects.get(projectA).stage;
+    betaStage = engine.projects.get(projectB).stage;
+    if (betaJob.status === 'finished' && alphaStage === 'tts' && betaStage === 'tts') break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(alphaStage, 'tts');
+  assert.equal(betaStage, 'tts');
+  assert.equal(betaJob.status, 'finished');
+  assert.equal(betaJob.projectDir, projectB);
+  await call(base, '/api/settings', { projectDir: projectA }, wsHeaders(ws));
+  const back = await call(base, '/api/job', undefined, wsHeaders(ws));
+  assert.equal(back.body.status, 'finished');
+  assert.equal(back.body.projectDir, projectA);
+  assert.equal(back.body.result.stage, 'tts');
+});
+
 test('package directory and zip contain every declared artifact', async () => {
   const dist = join(repo, 'miniapps', 'dist', 'minimax-video-workbench');
   const sourceManifest = JSON.parse(await readFile(join(here, '.minimax-plugin/plugin.json'), 'utf8'));
@@ -494,7 +1015,7 @@ test('package directory and zip contain every declared artifact', async () => {
   if (!existsSync(zip)) return; // run `node scripts/build-miniapp.mjs` first
   for (const file of ['.minimax-plugin/plugin.json', 'package.json', 'servers.mcp.json', 'miniapp/miniapp.json',
     'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs', 'miniapp/client/media-groups.mjs',
-    'miniapp/node/server.mjs', 'miniapp/node/mcp.mjs', 'miniapp/node/approvals.mjs',
+    'miniapp/node/server.mjs', 'miniapp/node/mcp.mjs', 'miniapp/node/approvals.mjs', 'miniapp/node/env-doctor.mjs', 'miniapp/node/env-install.mjs', 'miniapp/node/env-catalog.mjs', 'miniapp/node/agent-findings.mjs',
     'skills/minimax-video-workbench/SKILL.md', 'skills/minimax-video-workbench/references/minimax-capabilities.md',
     'skills/minimax-video-workbench/references/production.md', 'skills/minimax-video-workbench/references/review.md', 'icon.png']) {
     assert.ok(existsSync(join(dist, file)), 'missing in directory: ' + file);
@@ -512,7 +1033,7 @@ test('package directory and zip contain every declared artifact', async () => {
   const listing = await promisify(execFile)('powershell', ['-NoProfile', '-Command',
     `Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::OpenRead('${zip}').Entries | ForEach-Object { $_.FullName } | Out-String`]);
   for (const entry of ['.minimax-plugin/plugin.json', 'miniapp/miniapp.json', 'miniapp/client/index.html',
-    'miniapp/node/server.mjs', 'servers.mcp.json', 'skills/minimax-video-workbench/SKILL.md']) {
+    'miniapp/node/server.mjs', 'miniapp/node/env-doctor.mjs', 'miniapp/node/env-install.mjs', 'miniapp/node/env-catalog.mjs', 'miniapp/node/agent-findings.mjs', 'servers.mcp.json', 'skills/minimax-video-workbench/SKILL.md']) {
     assert.match(listing.stdout.replace(/\\/g, '/'), new RegExp(entry.replace(/[./]/g, '\\$&')));
   }
 });
@@ -522,8 +1043,9 @@ test('workbench auto-discovers the latest project inside the workspace and binds
   const { base, close } = await boot(engine.module);
   const workspace = await mkdtemp(join(tmpdir(), 'mvw-workspace-'));
   t.after(async () => { await rm(workspace, { recursive: true, force: true }); await close(); });
-  await mkdir(join(workspace, 'projects', 'demo'), { recursive: true });
+  await mkdir(join(workspace, 'projects', 'demo', 'ledger'), { recursive: true });
   await writeFile(join(workspace, 'projects', 'demo', 'project.yaml'), 'project_id: demo\n');
+  await writeFile(join(workspace, 'projects', 'demo', 'ledger', 'state.json'), JSON.stringify({ stage: 'script_author', index: 0, shots: {}, explicitRequests: {} }));
   const headers = wsHeaders(workspace);
   const settings = await call(base, '/api/settings', undefined, headers);
   assert.equal(settings.body.projectDir, join(workspace, 'projects', 'demo'));
@@ -570,4 +1092,99 @@ test('settings tell the page when providers.yaml platform mode is overridden by 
   const defaults = await call(plain.base, '/api/settings');
   assert.equal(defaults.body.generationModeOverridden, false);
   await plain.close();
+});
+
+test('read-only script history endpoints serve versions, details and diffs without changing the project', async () => {
+  const engine = mockEngine({ dirty: true, dirtyDiff: '--- a/script.md\n+++ b/script.md\n-旧\n+新' });
+  const { base, dataDir, close } = await boot(engine.module);
+  const headers = wsHeaders('ephemeral:versions');
+  const projectDir = join(dataDir, 'versions-demo');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'versions-demo' } } }, headers);
+  await call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } }, headers);
+  const versions = await call(base, '/api/script/versions', undefined, headers);
+  assert.equal(versions.status, 200);
+  assert.equal(versions.body.ok, true);
+  assert.equal(versions.body.result.available, true);
+  assert.equal(versions.body.result.entries.length, 1);
+  assert.equal(versions.body.result.current.dirty, true);
+  assert.match(versions.body.result.current.dirtyDiff, /\+新/);
+  const filtered = await call(base, '/api/script/versions?query=nothing-matches', undefined, headers);
+  assert.equal(filtered.status, 200);
+  assert.equal(filtered.body.result.entries.length, 0);
+  const badLimit = await call(base, '/api/script/versions?limit=abc', undefined, headers);
+  assert.equal(badLimit.status, 400);
+  assert.equal(badLimit.body.error.code, 'INVALID_INPUT');
+
+  const commit = versions.body.result.entries[0].commit;
+  const detail = await call(base, '/api/script/version?commit=' + commit, undefined, headers);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.result.commit, commit);
+  assert.equal(detail.body.result.markdown, '# V1 历史导演稿');
+  assert.equal((await call(base, '/api/script/version?commit=bad%20hash', undefined, headers)).status, 400);
+
+  const diff = await call(base, '/api/script/diff?from=' + 'a'.repeat(40) + '&to=' + 'b'.repeat(40), undefined, headers);
+  assert.equal(diff.status, 200);
+  assert.equal(diff.body.result.comparable, true);
+  assert.match(diff.body.result.textDiff, /\+新/);
+  assert.equal((await call(base, '/api/script/diff?from=' + 'a'.repeat(40), undefined, headers)).status, 400);
+
+  const noProject = await call(base, '/api/script/versions', undefined, wsHeaders('ephemeral:versions-empty'));
+  assert.equal(noProject.status, 400);
+  assert.equal(noProject.body.error.code, 'NO_PROJECT');
+  assert.equal(engine.projects.get(projectDir).decisions.length, 0);
+  assert.equal(engine.projects.get(projectDir).restores.length, 0);
+  await close();
+});
+
+test('script restore is prepared in chat, requires explicit approval and refuses stale plans', async () => {
+  const engine = mockEngine();
+  const { base, dataDir, close } = await boot(engine.module);
+  const headers = wsHeaders('ephemeral:restore');
+  const projectDir = join(dataDir, 'restore-demo');
+  await call(base, '/api/operation', { command: 'project-init', args: { projectDir, project: { project_id: 'restore-demo' } } }, headers);
+  await call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } }, headers);
+
+  assert.equal((await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', targetCommit: '1234567' })).error.code, 'NO_PROJECT');
+  assert.equal((await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', projectDir })).error.code, 'INVALID_INPUT');
+  const blocked = await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', projectDir, targetCommit: 'deadbee' });
+  assert.equal(blocked.error.code, 'RESTORE_TARGET_NOT_FOUND');
+  assert.equal(engine.projects.get(projectDir).restores.length, 0);
+
+  const proposed = await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', projectDir, targetCommit: '1234567', note: '回退风格' });
+  assert.equal(proposed.status, 'pending');
+  assert.equal(proposed.decision.type, 'restore_script');
+  assert.equal(proposed.decision.planId, 'plan-restore-1');
+  assert.match(proposed.reviewMarkdown, /恢复预览/);
+  assert.match(proposed.message, /ask_user/);
+  assert.equal(proposed.restorePreview.target.revision, 1);
+  assert.equal(proposed.restorePreview.current.head, 'c'.repeat(40));
+  assert.equal(engine.projects.get(projectDir).revision, 1);
+
+  const rejected = await callMcpTool(base, 'mvw_apply_approval', { requestId: proposed.requestId, response: 'reject' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(engine.projects.get(projectDir).restores.length, 0);
+  assert.equal(engine.projects.get(projectDir).revision, 1);
+
+  const confirmed = await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', projectDir, targetCommit: '1234567', note: '回退风格' });
+  const applied = await callMcpTool(base, 'mvw_apply_approval', { requestId: confirmed.requestId, response: 'approve' });
+  assert.equal(applied.status, 'approved');
+  assert.equal(applied.result.ok, true);
+  assert.equal(applied.result.planId, 'plan-restore-1');
+  assert.equal(applied.result.revision, 2);
+  const project = engine.projects.get(projectDir);
+  assert.equal(project.revision, 2);
+  assert.equal(project.restores.length, 1);
+  assert.equal(project.restores[0].note, '回退风格');
+  assert.equal(project.restores[0].expectedSerial, 1);
+  assert.equal(project.restores[0].expectedRevision, 1);
+  assert.equal(project.restores[0].expectedHead, 'c'.repeat(40));
+  assert.equal((await callMcpTool(base, 'mvw_apply_approval', { requestId: confirmed.requestId, response: 'approve' })).error.code, 'APPROVAL_STALE');
+
+  const staleRequest = await callMcpTool(base, 'mvw_request_approval', { type: 'restore_script', projectDir, targetCommit: '1234567' });
+  assert.equal(staleRequest.status, 'pending');
+  await call(base, '/api/operation', { command: 'import-script', args: { script: { shots: [] } } }, headers);
+  const stale = await callMcpTool(base, 'mvw_apply_approval', { requestId: staleRequest.requestId, response: 'approve' });
+  assert.equal(stale.error.code, 'RESTORE_PLAN_STALE');
+  assert.equal(engine.projects.get(projectDir).restores.length, 1);
+  await close();
 });

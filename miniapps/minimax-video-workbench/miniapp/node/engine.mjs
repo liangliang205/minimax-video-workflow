@@ -42,7 +42,8 @@ export async function loadEngine(engineDir, injected) {
 export function clearEngineCache() { cache.clear(); }
 
 export const PAGE_COMMANDS = ['project-init', 'import-script', 'status', 'next'];
-export const MCP_COMMANDS = ['project-init', 'import-script', 'status', 'next', 'submit', 'run-workers'];
+export const MCP_COMMANDS = ['project-init', 'import-script', 'status', 'next', 'submit', 'run-workers',
+  'script-versions', 'script-version', 'script-diff', 'script-restore-preview'];
 
 /** Run one workflow operation through the engine's own operation table. */
 export async function runOperation(engine, command, args, allowed) {
