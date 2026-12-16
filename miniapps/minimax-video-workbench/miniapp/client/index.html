@@ -138,7 +138,7 @@ body::before{
     radial-gradient(38% 32% at 98% 4%, rgba(106,99,255,.16), transparent 72%),
     radial-gradient(36% 30% at 80% 98%, rgba(255,149,86,.13), transparent 74%);
 }
-header,main{max-width:1160px;margin:auto;padding:22px clamp(14px,3.4vw,36px)}
+header,main{max-width:1160px;margin:auto;padding:16px clamp(14px,3.4vw,36px)}
 header{padding-bottom:0}
 .project-header,.toolbar,.row,.tabs,.section-head,.history-toolbar,.history-diffbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
 .project-header,.section-head,.history-toolbar{justify-content:space-between}
@@ -155,7 +155,7 @@ h2{font-size:17px;font-weight:670;letter-spacing:-.01em}
 .pill.blocked,.pill.missing,.pill.incompatible,.pill.path_error,.pill.service_offline{background:var(--warn-bg);color:var(--warn)}
 .pill.unknown,.pill.unchecked{color:var(--muted)}
 #notice{margin-top:10px;color:var(--muted);overflow-wrap:anywhere} #notice:empty{display:none}
-main{padding-top:16px}
+main{padding-top:10px}
 .tabs{gap:18px;border-bottom:1px solid var(--line);margin-bottom:18px}
 button,input,textarea,select{font:inherit;color:inherit}
 button{
@@ -427,15 +427,100 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
   .toolbar{margin-top:7px}
   .card{padding:14px}
 }
+
+/* ================= home layout: one clear path from script to delivered film ================= */
+.app-head{gap:12px 22px;align-items:flex-start}
+.app-head #projectState{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:clamp(20px,2.4vw,26px)}
+.app-head #projectState:full{display:block}
+.head-main{min-width:0;flex:1 1 320px}
+.head-kicker{font-size:11.5px;font-weight:700;letter-spacing:.08em;color:var(--accent-strong);margin-bottom:2px}
+.head-sub{margin-top:3px;font-size:12.5px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+.head-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-top:6px}
+.head-meta .workspace-line{font-size:12.5px}
+.head-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:0 1 auto}
+.head-controls button{white-space:nowrap}
+.tabs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;border-bottom:0;margin-bottom:16px;padding:5px;border-radius:16px;border:1px solid var(--glass-edge);background:var(--panel);box-shadow:var(--shadow-soft);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%)}
+.tabs button{display:inline-flex;align-items:center;justify-content:center;gap:7px;flex:0 0 auto;border:1px solid transparent;border-radius:11px;padding:8px 14px;color:var(--muted);font-weight:600;font-size:13.5px;line-height:1.3;background:transparent;box-shadow:none;white-space:nowrap}
+.tabs button:hover{color:var(--text);background:var(--chip-bg);border-color:var(--line)}
+.tabs button[aria-selected=true]{color:#fff;font-weight:650;border-color:transparent;background:linear-gradient(120deg,var(--accent),var(--accent-2));box-shadow:0 10px 22px -14px rgba(0,148,252,.75),inset 0 1px 0 rgba(255,255,255,.25)}
+.tabs .tab-tail{margin-left:auto}
+.overview-stack{gap:14px}
+#currentStage{font-size:12px;font-weight:650;padding:3px 10px}
+.next-box{margin-top:8px;font-size:16px;line-height:1.55;font-weight:600;color:var(--text);overflow-wrap:anywhere;max-width:70ch}
+.next-hint{margin-top:8px;font-size:13px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere}
+.next-hint:empty{display:none}
+.next-detail{margin-top:12px}
+.next-detail>summary{font-size:12.5px;color:var(--accent-strong);font-weight:650}
+.phase-now{font-size:12.5px;color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.phase-now strong{color:var(--text);font-weight:650}
+.journey{display:grid;gap:10px;margin-top:14px}
+.journey h3{font-size:13px;margin:0}
+.journey-phases{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;list-style:none;margin:0;padding:0}
+.journey-phase{min-width:0;border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);padding:10px 10px 9px;display:grid;gap:3px;align-content:start;position:relative;overflow:hidden}
+.journey-phase::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--line-strong)}
+.journey-phase.is-done::before{background:var(--ok)}
+.journey-phase.is-in_progress::before{background:linear-gradient(90deg,var(--accent),var(--accent-2))}
+.journey-phase.is-blocked::before{background:var(--accent-3)}
+.journey-phase.is-blocked{border-color:rgba(255,149,86,.5);background:var(--warn-bg)}
+.journey-phase.is-now{border-color:var(--accent);background:var(--soft)}
+.journey-phase-top{display:flex;align-items:center;gap:6px;min-width:0}
+.journey-phase-index{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:999px;background:var(--soft);color:var(--accent-strong);font-size:11px;font-weight:700;flex:none}
+.journey-phase.is-done .journey-phase-index{background:var(--ok-bg);color:var(--ok)}
+.journey-phase.is-in_progress .journey-phase-index{background:linear-gradient(120deg,var(--accent),var(--accent-2));color:#fff}
+.journey-phase.is-blocked .journey-phase-index{background:var(--warn-bg);color:var(--warn)}
+.journey-phase-name{font-size:13px;font-weight:650;overflow-wrap:anywhere;min-width:0;line-height:1.35}
+.journey-phase-count{margin-top:2px;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.journey-shot{border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);padding:8px 10px 10px;min-width:0}
+.journey-shot .mini-timeline{border:0;background:transparent;padding:0;box-shadow:none}
+.journey-shot .mini-timeline-caption{font-size:12.5px;color:var(--text);font-weight:650}
+.journey-shot .mini-timeline-track{height:64px;padding:16px 2px 3px;gap:2px}
+.journey .step-list{margin-top:8px}
+.step-group{margin:0}
+.step-group>summary{display:flex;align-items:center;gap:7px;padding:5px 2px;list-style:none;cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:650}
+.step-group>summary::-webkit-details-marker{display:none}
+.step-group>summary::before{content:"▸";font-size:10px;color:var(--muted);transition:transform .15s ease;display:inline-block}
+.step-group[open]>summary::before{transform:rotate(90deg)}
+.step-group-count{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
+.step-group-list{list-style:none;margin:2px 0 0;padding:0;display:grid;gap:5px}
+.step-item>summary{padding:7px 9px;font-size:13px}
+.step-item.is-done .step-num{background:var(--ok-bg);color:var(--ok)}
+.step-item.is-blocked{border-color:rgba(255,149,86,.45)}
+.step-item.is-blocked .step-num{background:var(--warn-bg);color:var(--warn)}
+.step-item.is-in_progress .step-num{background:linear-gradient(120deg,var(--accent),var(--accent-2));color:#fff}
+.step-body{padding:0 10px 9px 38px}
+.env-issues{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:4px}
+.env-issues:empty{display:none}
+.env-issues li{display:flex;gap:7px;align-items:flex-start;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.env-issues li::before{content:"•";color:var(--accent-strong);flex:none}
+.env-card .env-more{margin-top:10px;font-size:12.5px}
+@media(max-width:900px){.journey-phases{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){.journey-phases{grid-template-columns:repeat(2,minmax(0,1fr))}.tabs button{padding:8px 11px}.tabs .tab-tail{margin-left:0}}
+.help-steps{list-style:none;margin:0 0 16px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:14px}
+.help-step{border:1px solid var(--glass-edge);border-radius:16px;background:var(--panel);box-shadow:var(--shadow-soft);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);padding:16px 18px;min-width:0;display:grid;gap:8px;align-content:start}
+.help-step-num{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:999px;background:linear-gradient(120deg,var(--accent),var(--accent-2));color:#fff;font-size:13px;font-weight:700}
+.help-step h3{font-size:15px;margin:0}
+.help-step p{font-size:13px;line-height:1.65;color:var(--muted)}
+.help-step p strong{color:var(--text)}
+.help-step-example{margin-top:0;padding:8px 10px;border-radius:10px;background:var(--pre-bg);border:1px solid var(--line);font-size:12.5px;color:var(--text);overflow-wrap:anywhere}
+.help-step-example::before{content:"在对话里说：";display:block;font-size:11px;font-weight:650;color:var(--muted);margin-bottom:2px}
+.help-more{border-top:1px solid var(--line);padding-top:14px;margin-top:4px}
+.help-more>summary{font-size:13px;color:var(--accent-strong)}
+.help-more .help-grid{margin-top:12px}
+
 </style>
 </head>
+
 <body>
 <header>
-  <div class="project-header">
-    <div><p class="eyebrow">视频制作工作台</p><h1 id="projectState">尚未选择项目</h1><p id="projectPath" class="workspace-line">未绑定项目</p></div>
-    <div class="toolbar"><span id="engineState" class="pill">正在检查引擎</span><button id="switchProject" title="切换当前工作区的项目">切换项目</button><button id="refresh">刷新</button></div>
+  <div class="project-header app-head">
+    <div class="head-main">
+      <p class="head-kicker">视频制作工作台</p>
+      <h1 id="projectState">尚未选择项目</h1>
+      <p class="head-sub">在这里看进度、读稿子，操作交给对话里的 Agent。</p>
+      <div class="head-meta"><span id="workspaceState" class="workspace-line">正在识别工作区…</span><span id="projectPath" class="workspace-line">未绑定项目</span></div>
+    </div>
+    <div class="head-controls"><span id="engineState" class="pill">正在检查引擎</span><button id="switchProject" type="button">切换项目</button><button id="refresh" type="button">刷新</button></div>
   </div>
-  <p class="workspace-line"><span id="workspaceState">正在识别工作区…</span></p>
   <p id="notice" role="status" aria-live="polite"></p>
 </header>
 <main>
@@ -445,40 +530,45 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     <ul id="pickerCandidates" class="picker-list"></ul>
     <div id="pickerDiagnostics" class="picker-diagnostics" hidden></div>
     <p id="pickerLegacy" class="muted" hidden></p>
-    <div class="row actions">
-      <button id="pickerClear" hidden>清除当前绑定</button><button id="pickerCancel" hidden>取消</button>
-    </div>
+    <div class="row actions"><button id="pickerClear" type="button" hidden>清除当前绑定</button><button id="pickerCancel" type="button" hidden>取消</button></div>
   </section>
   <nav class="tabs" role="tablist" aria-label="工作台视图">
-    <button id="overviewTab" role="tab" aria-controls="overview" aria-selected="true">概览</button>
-    <button id="scriptTab" role="tab" aria-controls="script" aria-selected="false" tabindex="-1">导演稿</button>
-    <button id="assetsTab" role="tab" aria-controls="assets" aria-selected="false" tabindex="-1">素材</button>
-    <button id="envTab" role="tab" aria-controls="env" aria-selected="false" tabindex="-1">环境管理</button>
-    <button id="helpTab" role="tab" aria-controls="help" aria-selected="false" tabindex="-1">帮助</button>
+    <button id="overviewTab" type="button" role="tab" aria-controls="overview" aria-selected="true">进度总览</button>
+    <button id="scriptTab" type="button" role="tab" aria-controls="script" aria-selected="false" tabindex="-1">导演稿</button>
+    <button id="assetsTab" type="button" role="tab" aria-controls="assets" aria-selected="false" tabindex="-1">素材</button>
+    <button id="envTab" type="button" role="tab" aria-controls="env" aria-selected="false" tabindex="-1">环境管理</button>
+    <button id="helpTab" type="button" role="tab" aria-controls="help" aria-selected="false" tabindex="-1" class="tab-tail">帮助</button>
   </nav>
-  <div id="overview" class="overview" role="tabpanel" aria-labelledby="overviewTab">
+  <div id="overview" class="overview overview-stack" role="tabpanel" aria-labelledby="overviewTab">
     <div class="stack">
-      <section class="card">
-        <div class="section-head"><h2>下一步</h2><span id="currentStage" class="pill">等待项目</span></div>
-        <p id="nextBox" class="muted">在 MiniMax Code 对话中新建或打开视频项目后，这里会显示当前任务。</p>
-        <details id="nextDetail" hidden><summary>工单详情</summary><pre id="nextRaw"></pre></details>
+      <section class="card hero-card" aria-label="现在到哪一步">
+        <div class="section-head"><h2>现在到哪一步</h2><span id="currentStage" class="pill">等待项目</span></div>
+        <p id="nextBox" class="next-box">在 MiniMax Code 对话中新建或打开视频项目后，这里会显示当前任务。</p>
+        <p id="nextHint" class="next-hint"></p>
+        <details id="nextDetail" class="next-detail" hidden><summary>查看工单详情</summary><pre id="nextRaw"></pre></details>
       </section>
-      <section class="card" id="envSummaryCard">
-        <div class="section-head"><h2>环境状态</h2><span id="envSummaryPill" class="pill">未检测</span></div>
-        <p id="envSummaryText" class="muted">等待 Agent 回填环境核查结果。</p>
-        <ul id="envBlocking" class="env-mini-list"></ul>
-      </section>
-      <section class="card">
+      <section class="card progress-card" aria-label="制作进度">
         <div class="section-head"><h2>制作进度</h2><span id="progressCount" class="muted"></span></div>
         <p id="budget">尚无项目数据</p>
         <div id="progressWrap" class="progress-wrap" hidden>
           <div class="progress-track" id="progressBar" role="progressbar" aria-label="已完成制作步骤" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progressFill"></div></div>
           <span id="progressPercent" class="progress-percent">0%</span>
         </div>
+        <div id="journey" class="journey" hidden>
+          <div class="section-head"><h3>六个阶段</h3><span id="journeyNow" class="phase-now"></span></div>
+          <ol id="journeyPhases" class="journey-phases" aria-label="制作阶段"></ol>
+          <div id="journeyShot" class="journey-shot" hidden></div>
+        </div>
         <details id="allSteps" class="progress-details" hidden>
-          <summary>展开进度详情</summary>
+          <summary>查看每一步的明细</summary>
           <ol id="steps" class="step-list"></ol>
         </details>
+      </section>
+      <section class="card env-card" id="envSummaryCard" aria-label="环境状态">
+        <div class="section-head"><h2>环境状态</h2><span id="envSummaryPill" class="pill">未检测</span></div>
+        <p id="envSummaryText" class="muted">还没检查过运行环境。需要时在对话里让 Agent 检查。</p>
+        <ul id="envBlocking" class="env-issues"></ul>
+        <button type="button" class="ghost env-more" data-open-tab="env">查看环境管理</button>
       </section>
     </div>
   </div>
@@ -486,13 +576,13 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
     <div class="section-head">
       <div class="script-head-title"><h2>导演稿</h2><button id="versionChip" class="ghost" type="button" hidden aria-pressed="false"></button></div>
       <div class="row review-toolbar" id="reviewToolbar" hidden>
-        <label for="reviewSection">审阅范围</label>
+        <label for="reviewSection">看哪部分</label>
         <select id="reviewSection"></select>
       </div>
     </div>
     <div class="row shot-navigation" id="shotNavigation" hidden>
       <label for="reviewShot">待审镜头</label><select id="reviewShot"></select>
-      <button id="previousShot">上一镜</button><button id="nextShot">下一镜</button>
+      <button id="previousShot" type="button">上一镜</button><button id="nextShot" type="button">下一镜</button>
     </div>
     <article id="scriptDoc" class="script-preview" aria-label="导演稿预览">选择项目后查看导演稿。</article>
     <details id="scriptDetails" hidden><summary>制作参数与参考</summary><div id="scriptDetailDoc" class="script-preview"></div></details>
@@ -535,59 +625,73 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
   </section>
   <section id="env" class="card" role="tabpanel" aria-labelledby="envTab" hidden>
     <div class="section-head"><h2>环境管理</h2><span id="envOverall" class="pill">未检测</span></div>
-    <p id="envHeadline" class="muted">工作台只读展示 Agent 回填的核查结果。</p>
-    <p class="env-readonly-note">需要核查、复验或安装缺项时，请在 MiniMax Code 对话里让 Agent 准备清单并再次向你确认；页面不会下载软件或修改配置。</p>
+    <p id="envHeadline" class="muted">这里只显示 Agent 最近一次检查的结果。</p>
+    <p class="env-readonly-note">需要检查、复验或安装缺项时，在 MiniMax Code 对话里让 Agent 准备清单并再次向你确认；页面不会下载软件或修改配置。</p>
     <div id="envFeatures" class="env-list"></div>
   </section>
   <section id="help" class="card" role="tabpanel" aria-labelledby="helpTab" hidden>
-    <div class="section-head"><h2>帮助</h2><span class="pill">使用说明</span></div>
-    <p class="help-intro muted">这个页面主要展示项目信息，操作通过自然语言在 MiniMax Code 对话中指挥 Agent 完成：创建或导入项目、提交工单、审批、恢复剧本、安装环境缺项和配置引擎都不需要页面按钮。</p>
-    <div class="help-grid">
-      <article class="help-card">
-        <h3>页面能力</h3>
-        <ul>
-          <li><strong>概览</strong>：查看下一步提示、环境状态和制作进度条；展开「进度详情」后，可逐项展开每个制作步骤，查看对应镜头、阶段中文名和状态。</li>
-          <li><strong>导演稿</strong>：按当前阶段推荐审阅范围（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。标题旁的版本标记可进入版本历史，只读查看任意历史版本与结构化对比。</li>
-          <li><strong>版本历史</strong>：左侧搜索与加载更早版本，右侧预览历史导演稿、逐行文本与原始 YAML 对比，并列出剧本改动关联的代码或合成文件。恢复剧本需在对话中由 Agent 准备影响预览并请你确认。</li>
-          <li><strong>素材</strong>：按制作阶段汇总当前项目在用的素材——参考图按路径去重，镜头以成片时间轴呈现（顺序与起止时间取自合成文件里每个镜头的实际位置，片段宽度按镜头时长比例），点选片段即可在下方查看并播放该镜头；字幕合并到对应配音，成片只显示当前版本并折叠历史版本；展开历史仍可查看和播放。审阅帧是 Agent 审片用的中间产物，不在素材页展示，也会在审片完成后自动清理。</li>
-          <li><strong>环境管理</strong>：只读查看 Agent 回填的工具、服务、节点、权重与缺项建议；安装缺项由 Agent 在对话中列出清单并经你确认后执行。</li>
-        </ul>
-      </article>
-      <article class="help-card">
-        <h3>推荐使用流程</h3>
-        <ol>
-          <li>在对话里说明创意或提供剧本，让 Agent 新建项目、导入剧本或打开已有项目；位于当前工作区内的项目会自动显示在这里。</li>
-          <li>页首常显当前工作区、项目名和完整路径；点击「切换项目」可切换或重新选择当前工作区内的项目。</li>
-          <li>按「下一步」提示，在对话中让 Agent 推进审阅、确认、生成或发布；页面只展示待审内容与项目状态。</li>
-          <li>代码视频默认每种风格确认一次，AI 视频镜头仍逐镜暂停；最终发布始终手动确认。</li>
-          <li>AI 视频镜头进入「镜头提示词」阶段时，再按镜头选择生成分辨率（480P / 768P / 2K，以所用模型支持范围为准）。创建项目时无需预先填写分辨率和预算上限；未设置预算上限时不做预算拦截。</li>
-          <li>硬字幕擦除、镜头或母版插帧、AI 镜头超分等后期步骤仅在明确要求后由 Agent 通过技能发起。</li>
-          <li>需要恢复历史剧本时，在对话里说“把剧本恢复到 V12”，Agent 会先贴出影响预览，再由你在问卷中确认。</li>
-        </ol>
-      </article>
-      <article class="help-card">
-        <h3>状态说明</h3>
-        <ul>
-          <li><span class="pill in_progress">进行中</span> 当前正在处理的步骤。</li>
-          <li><span class="pill blocked">待处理</span> 需要你在对话中审批、确认或处理阻塞。</li>
-          <li><span class="pill done">已完成</span> 已通过的步骤。</li>
-          <li><span class="pill">待开始</span> 尚未开始的步骤。</li>
-          <li><span class="pill ok">就绪</span> / <span class="pill reusable">可复用</span> / <span class="pill missing">缺失</span> 环境检测状态。</li>
-        </ul>
-        <p class="muted">页面不会直接生成付费内容、修改项目或执行安装；创建项目、提交工单、付费生成、恢复剧本和审批都在 MiniMax Code 对话中由 Agent 协助完成。</p>
-      </article>
-      <article class="help-card">
-        <h3>注意事项</h3>
-        <ul>
-          <li>工作台固定使用宿主模式；若引擎配置里设为平台直连，页面顶部会给出提示。</li>
-          <li>页面按对话所在工作区保存项目绑定，切换项目会停止旧轮询、清空预览并作废旧审批；原项目已启动的任务仍记在原项目下。</li>
-          <li>进度和工单不是实时推送，Agent 处理完成后点击右上角「刷新」。</li>
-          <li>版本历史只读取项目自身的 Git 提交，不会写入或修改项目；恢复必须由你确认后由 Agent 创建新版本，不会自动重新生成、超分或覆盖已发布成片。</li>
-          <li>环境安装许可只覆盖本次明确确认的计划项，不会自动启用其他增强或触发付费调用。</li>
-          <li>引擎目录由 Agent 在对话中配置；页面不提供建项、导入剧本或插帧表单。</li>
-        </ul>
-      </article>
-    </div>
+    <div class="section-head"><h2>帮助</h2><span class="pill">三步上手</span></div>
+    <p class="help-intro muted">这个页面只用来查看：进度、导演稿和素材。新建、生成、审批、恢复剧本都在 MiniMax Code 对话里说一句话，由 Agent 完成。</p>
+    <ol class="help-steps">
+      <li class="help-step">
+        <span class="help-step-num">1</span>
+        <h3>在对话里开始一个项目</h3>
+        <p>告诉 Agent 你想做什么视频，或者直接把剧本给它。它能帮你<strong>新建项目</strong>、<strong>导入剧本</strong>或<strong>打开已有项目</strong>，项目会自动出现在这里。</p>
+        <p class="help-step-example">帮我新建一个项目，主题是……</p>
+      </li>
+      <li class="help-step">
+        <span class="help-step-num">2</span>
+        <h3>照着「现在到哪一步」往下走</h3>
+        <p>进度总览最上面会一直告诉你现在停在哪、下一步做什么。需要你确认时，Agent 会在对话里停下来问你。</p>
+        <p class="help-step-example">继续下一步 / 提交当前审批</p>
+      </li>
+      <li class="help-step">
+        <span class="help-step-num">3</span>
+        <h3>随时回来看看进度和稿子</h3>
+        <p>「制作进度」里六个阶段一眼看到全局，镜头部分按成片顺序排成时间轴，点任意一格就能跳到导演稿里看这个镜头。</p>
+        <p class="help-step-example">看一下镜头 s05 的导演稿</p>
+      </li>
+    </ol>
+    <details class="help-more">
+      <summary>更多说明：每个页面能做什么、状态和注意事项</summary>
+      <div class="help-grid">
+        <article class="help-card">
+          <h3>页面能做什么</h3>
+          <ul>
+            <li><strong>进度总览</strong>：最上面是「现在到哪一步」，下面用六个阶段和镜头时间轴展示制作进度，再往下是环境状态。</li>
+            <li><strong>导演稿</strong>：按当前阶段推荐你先看的部分（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。标题旁的版本号可以进入版本历史，只读查看任意历史版本和对比。</li>
+            <li><strong>版本历史</strong>：左侧搜索和加载更早版本，右侧预览历史导演稿、逐行文本和原始 YAML 对比，并列出这版改动关联的代码或合成文件。恢复剧本要在对话里让 Agent 先给出影响预览，再由你确认。</li>
+            <li><strong>素材</strong>：按制作阶段汇总当前项目在用的素材。镜头按成片时间轴排列（顺序和起止时间来自合成文件里每个镜头的实际位置，片段宽度按镜头时长），点选片段即可在下方查看和播放；字幕合并到对应配音，成片只显示当前版本，历史版本折叠在阶段底部。审阅帧是 Agent 审片用的中间产物，不在素材页展示。</li>
+            <li><strong>环境管理</strong>：只读查看 Agent 回填的工具、服务、节点、权重与缺项建议；安装缺项由 Agent 在对话里列出清单并经你确认后执行。</li>
+          </ul>
+        </article>
+        <article class="help-card">
+          <h3>状态说明</h3>
+          <ul>
+            <li><span class="pill in_progress">进行中</span> 正在处理的步骤。</li>
+            <li><span class="pill blocked">待处理</span> 需要你在对话里审批、确认或处理阻塞。</li>
+            <li><span class="pill done">已完成</span> 已经通过的步骤。</li>
+            <li><span class="pill">待开始</span> 还没开始的步骤。</li>
+            <li><span class="pill ok">就绪</span> / <span class="pill reusable">可复用</span> / <span class="pill missing">缺失</span> 环境检查状态。</li>
+          </ul>
+          <p class="muted">页面不会直接生成付费内容、修改项目或执行安装；创建项目、提交工单、付费生成、恢复剧本和审批都在 MiniMax Code 对话里由 Agent 协助完成。</p>
+        </article>
+        <article class="help-card">
+          <h3>几点须知</h3>
+          <ul>
+            <li>工作台固定使用宿主模式；如果引擎配置里设为平台直连，页面顶部会给出提示。</li>
+            <li>页面按对话所在工作区保存项目绑定。切换项目会停止旧轮询、清空预览并作废旧审批；原项目已启动的任务仍记在原项目下。</li>
+            <li>进度和工单不是实时推送，Agent 处理完后点右上角「刷新」。</li>
+            <li>版本历史只读取项目自身的 Git 提交，不会写入或修改项目；恢复必须由你确认后由 Agent 创建新版本，不会自动重新生成、超分或覆盖已发布成片。</li>
+            <li>环境安装许可只覆盖本次明确确认的计划项，不会自动启用其他增强或触发付费调用。</li>
+            <li>引擎目录由 Agent 在对话中配置；页面不提供建项、导入剧本或插帧表单。</li>
+            <li>代码视频默认每种风格确认一次，AI 视频镜头仍逐镜暂停；最终发布始终手动确认。</li>
+            <li>AI 视频镜头进入「镜头提示词」阶段时，再按镜头选择<strong>分辨率</strong>（480P / 768P / 2K，以所用模型支持范围为准）。创建项目时无需预先填写分辨率和预算上限；未设置<strong>预算上限</strong>时不做预算拦截。</li>
+            <li>硬字幕擦除、镜头或母版插帧、AI 镜头超分等后期步骤仅在明确要求后由 Agent 通过技能发起。</li>
+          </ul>
+        </article>
+      </div>
+    </details>
   </section>
 </main>
 <script type="module" src="/app.js"></script>

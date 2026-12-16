@@ -130,14 +130,36 @@ const stageNames = {
   release_checkpoint: '发布交付', released: '已交付', video_regeneration: '镜头再生',
 };
 const nextLabels = {
-  BLOCKED_BY_HUMAN_CHECKPOINT: '请在 MiniMax Code 对话里处理当前审批。',
-  WORKER_REQUIRED: '请在 MiniMax Code 对话里让 Agent 运行当前后台步骤。',
-  TICKET_READY: '请在 MiniMax Code 对话里处理当前工单。',
-  HUMAN_DOC_EDIT_DETECTED: '导演稿有更改，请在对话中同步剧本。',
-  UNKNOWN_JOB_LOCKED: '有结果未确认的生成任务，请先在对话中核实。',
-  EXTERNAL_SCRIPT_REQUIRED: '请在 MiniMax Code 对话中导入剧本。',
-  RELEASED: '成片已交付，可在「素材」中查看。',
+  BLOCKED_BY_HUMAN_CHECKPOINT: '有几项需要你确认，去对话里告诉 Agent 你的决定。',
+  WORKER_REQUIRED: '有一步后台任务可以跑了，去对话里让 Agent 继续。',
+  TICKET_READY: '有一张工单等你处理，去对话里让 Agent 接着做。',
+  HUMAN_DOC_EDIT_DETECTED: '导演稿改过了，去对话里让 Agent 同步进剧本。',
+  UNKNOWN_JOB_LOCKED: '有生成结果还没确认，先去对话里让 Agent 核实。',
+  EXTERNAL_SCRIPT_REQUIRED: '还没有剧本，去对话里让 Agent 导入剧本。',
+  RELEASED: '成片已经交付，可以点下面的镜头格或在「素材」里看片。',
 };
+/** One-line hint under the headline: what the user can say next, and where the film currently stands. */
+const nextHints = {
+  BLOCKED_BY_HUMAN_CHECKPOINT: '在对话里回复你的决定即可，页面不需要操作。',
+  WORKER_REQUIRED: '在对话里说「继续下一步」。',
+  TICKET_READY: '在对话里说「继续处理当前工单」。',
+  HUMAN_DOC_EDIT_DETECTED: '在对话里说「同步导演稿」。',
+  UNKNOWN_JOB_LOCKED: '在对话里说「核实未确认的任务」。',
+  EXTERNAL_SCRIPT_REQUIRED: '在对话里说「导入剧本」，或者直接说说想做什么。',
+  RELEASED: '如果想修改，在对话里告诉 Agent 要改哪一镜。',
+};
+/** Six fixed phases of a film, in delivery order. Shot steps are shown as one proportional timeline. */
+const journeyPhases = [
+  { id: 'script', name: '剧本', match: step => ['script', 'script_checkpoint', 'script_sync', 'script_sync_from_md'].includes(step.stage) },
+  { id: 'references', name: '定妆与音色', match: step => ['references', 'references_author', 'references_checkpoint', 'images', 'style_checkpoint'].includes(step.stage) },
+  { id: 'shots', name: '镜头制作', match: step => step.stage === 'shot' || step.stage === 'video_prompt' || step.stage === 'video_submit' || step.stage === 'video_poll' || step.stage === 'media_qa' || step.stage === 'shot_review' || step.stage === 'code_video_author' || step.stage === 'code_render' || step.stage === 'human_checkpoint' || step.stage === 'tail' || step.stage === 'video_regeneration' },
+  { id: 'audio', name: '音频与字幕', match: step => ['audio', 'tts', 'bgm', 'asr'].includes(step.stage) },
+  { id: 'master', name: '总剪辑', match: step => ['master', 'master_composition', 'master_render', 'upscale', 'interpolate_master'].includes(step.stage) },
+  { id: 'release', name: '交付', match: step => ['release', 'release_checkpoint', 'released'].includes(step.stage) },
+];
+const phaseStatusLabel = status => ({ done: '已完成', in_progress: '进行中', blocked: '待你处理', pending: '未开始' }[status] ?? '未开始');
+/** Steps that belong to one shot (a shotId) — the timeline items; everything else is process-level. */
+const isShotStep = step => Boolean(step.shotId);
 const envStatusLabels = {
   ok: '就绪', reusable: '可复用', missing: '缺失', incompatible: '版本不兼容', path_error: '路径错误',
   service_offline: '服务未启动', unknown: '无法判断', unchecked: '未检查',
@@ -172,10 +194,10 @@ function resetProjectView(dir) {
   if (historySearchTimer) { clearTimeout(historySearchTimer); historySearchTimer = null; }
   $('envFeatures').replaceChildren();
   $('envBlocking').replaceChildren();
-  $('envSummaryText').textContent = '等待 Agent 回填环境核查结果。';
+  $('envSummaryText').textContent = '还没检查过运行环境。需要时在对话里让 Agent 检查。';
   $('envSummaryPill').textContent = '未检测'; $('envSummaryPill').className = 'pill';
   $('envOverall').textContent = '未检测'; $('envOverall').className = 'pill';
-  $('envHeadline').textContent = '工作台只读展示 Agent 回填的核查结果。';
+  $('envHeadline').textContent = '这里只显示 Agent 最近一次检查的结果。';
   lastStatus = null;
   nextAction = null;
   scriptLoad++;
@@ -196,6 +218,11 @@ function resetProjectView(dir) {
   if (prefs) { reviewSection = prefs.reviewSection ?? 'auto'; selectedShot = prefs.selectedShot ?? null; }
   $('media').textContent = dir ? '正在加载素材…' : '选择项目后查看素材。';
   showScriptMessage(dir ? '正在加载导演稿…' : '选择项目后查看导演稿。');
+  $('journey').hidden = true;
+  $('journeyPhases').replaceChildren();
+  $('journeyShot').replaceChildren();
+  $('journeyShot').hidden = true;
+  $('journeyNow').replaceChildren();
   $('steps').replaceChildren();
   $('progressWrap').hidden = true;
   $('progressFill').style.width = '0%';
@@ -302,32 +329,139 @@ async function loadSettings(epoch) {
   return settings;
 }
 
-// Only the shot-steps timeline is rebuilt once the media timeline arrives, so the progress list does not re-render
-// (and collapse open steps) when the assets response lands after the status response.
-function renderProgressTimeline() {
-  const host = document.querySelector('.step-timeline');
-  if (!host || !lastStatus) return;
-  const shotSteps = (lastStatus.stepsSnapshot ?? []).filter(step => step.stage === 'shot' && step.shotId);
-  if (!shotSteps.length) return;
-  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
-  const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
+// The shot strip lives in the overview journey and is rebuilt whenever the media timeline arrives, so the
+// six-phase cards and the per-step list keep their open/closed state.
+function shotTimelineCaption(shotSteps) {
   const doneShots = shotSteps.filter(step => step.status === 'done').length;
-  const timeline = renderCompactTimeline(segments, totalSec, {
-    caption: '镜头 ' + shotSteps.length + ' 步 · 按成片时间轴排列' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · ' + doneShots + ' / ' + shotSteps.length + ' 完成'),
-  });
-  host.replaceChildren(timeline);
-  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
+  return '镜头 ' + shotSteps.length + ' 步 · 按成片顺序' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · 已完成 ' + doneShots + ' / ' + shotSteps.length);
 }
 
+function buildShotStrip(shotSteps) {
+  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
+  const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
+  const timeline = renderCompactTimeline(segments, totalSec, { caption: shotTimelineCaption(shotSteps) });
+  // Same data hook as the director's shot index: the global click handler switches to the script tab and opens that shot.
+  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
+  return timeline;
+}
+
+function renderProgressTimeline() {
+  if (!lastStatus) return;
+  const host = $('journeyShot');
+  const shotSteps = (lastStatus.stepsSnapshot ?? []).filter(isShotStep);
+  if (!host || !shotSteps.length) return;
+  host.replaceChildren(buildShotStrip(shotSteps));
+  host.hidden = false;
+}
+
+function phaseStatusOf(steps) {
+  if (!steps.length) return 'pending';
+  if (steps.some(step => step.status === 'in_progress')) return 'in_progress';
+  if (steps.some(step => step.status === 'blocked')) return 'blocked';
+  if (steps.every(step => step.status === 'done')) return 'done';
+  return 'in_progress';
+}
+
+function phaseCountText(phase, steps) {
+  if (!steps.length) return '还没有步骤';
+  if (phase.id === 'shots') {
+    const shots = steps.filter(isShotStep);
+    const doneShots = shots.filter(step => step.status === 'done').length;
+    if (shots.length) return '镜头 ' + doneShots + ' / ' + shots.length;
+  }
+  const done = steps.filter(step => step.status === 'done').length;
+  return done + ' / ' + steps.length + ' 步';
+}
+
+/** Group the flat step list into the six fixed phases; shot steps stay together as one film strip. */
+function groupPhases(items) {
+  const shotSteps = items.filter(isShotStep);
+  const rest = items.filter(step => !isShotStep(step));
+  return journeyPhases.map(phase => ({
+    phase,
+    steps: phase.id === 'shots' ? shotSteps : rest.filter(step => phase.match(step)),
+  }));
+}
+
+function renderJourney(items) {
+  const host = $('journey');
+  const list = $('journeyPhases');
+  const shotBox = $('journeyShot');
+  const now = $('journeyNow');
+  list.replaceChildren();
+  shotBox.replaceChildren();
+  shotBox.hidden = true;
+  if (!items.length) { host.hidden = true; now.replaceChildren(); return; }
+  const phases = groupPhases(items).map(entry => ({ ...entry, status: phaseStatusOf(entry.steps) }));
+  const current = phases.find(entry => entry.status === 'in_progress')
+    ?? phases.find(entry => entry.status === 'blocked')
+    ?? [...phases].reverse().find(entry => entry.status === 'done')
+    ?? phases[0];
+  now.replaceChildren(document.createTextNode('当前阶段：'), Object.assign(document.createElement('strong'), { textContent: current.phase.name }));
+  phases.forEach((entry, index) => {
+    const li = document.createElement('li');
+    li.className = 'journey-phase is-' + entry.status + (entry === current && entry.status !== 'done' ? ' is-now' : '');
+    const top = document.createElement('div');
+    top.className = 'journey-phase-top';
+    const num = document.createElement('span');
+    num.className = 'journey-phase-index';
+    num.textContent = String(index + 1);
+    const name = document.createElement('span');
+    name.className = 'journey-phase-name';
+    name.textContent = entry.phase.name;
+    top.append(num, name);
+    const count = document.createElement('span');
+    count.className = 'journey-phase-count';
+    count.textContent = phaseCountText(entry.phase, entry.steps) + ' · ' + phaseStatusLabel(entry.status);
+    li.append(top, count);
+    list.append(li);
+  });
+  host.hidden = false;
+}
+
+function stepDetail(step) {
+  const item = document.createElement('li');
+  const detail = document.createElement('details');
+  detail.className = 'step-item is-' + step.status;
+  if (['in_progress', 'blocked'].includes(step.status)) detail.open = true;
+  const summary = document.createElement('summary');
+  const title = document.createElement('span');
+  title.className = 'step-title';
+  const titleText = String(step.title ?? '').trim();
+  const stageLabel = stageNames[step.stage] ?? '';
+  title.textContent = stageLabel && titleText === stageLabel ? '「' + stageLabel + '」' + (statusLabels[step.status] ?? '') : titleText;
+  const badge = document.createElement('span');
+  badge.className = 'pill ' + step.status;
+  badge.textContent = statusLabels[step.status] ?? step.status;
+  summary.append(title, badge);
+  const body = document.createElement('div');
+  body.className = 'step-body';
+  const parts = [];
+  if (step.shotId) parts.push('镜头：' + step.shotId);
+  const stageName = stageNames[step.stage] ?? journeyPhases.find(phase => phase.id !== 'shots' && phase.match(step))?.name;
+  parts.push('阶段：' + (stageName ?? (step.shotId ? '镜头制作' : step.stage ?? '—')));
+  parts.push('状态：' + (statusLabels[step.status] ?? step.status));
+  body.textContent = parts.join(' · ');
+  detail.append(summary, body);
+  item.append(detail);
+  return item;
+}
+
+/**
+ * Overview: the stage now, the six phases of the film, the shot strip in delivery order, and a quiet
+ * per-step list grouped by phase. Everything here is read-only; actions live in the chat.
+ */
 function renderStatus(status) {
   lastStatus = status;
   const cap = status.budgetCap;
-  $('budget').textContent = '图像与视频生成预估费用 ' + status.estimatedCost + (cap === null || cap === undefined ? '（未设置预算上限）' : ' / ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
+  $('budget').textContent = (cap === null || cap === undefined
+    ? '预估费用 ' + status.estimatedCost + '（未设预算上限）'
+    : '预估费用 ' + status.estimatedCost + ' / 预算上限 ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
   const items = status.stepsSnapshot ?? [];
   const done = items.filter(step => step.status === 'done').length;
   const total = items.length;
   const percent = total ? Math.round(done / total * 100) : 0;
-  const active = items.find(step => ['in_progress', 'blocked'].includes(step.status));
+  const active = items.find(step => step.stage === status.stage || ['in_progress', 'blocked'].includes(step.status));
   $('currentStage').textContent = stageLabels[status.stage] ?? active?.title ?? '制作进行中';
   $('progressCount').textContent = total ? done + ' / ' + total + ' 已完成' : '';
   const wrap = $('progressWrap');
@@ -338,66 +472,44 @@ function renderStatus(status) {
   bar.setAttribute('aria-valuenow', String(percent));
   fill.style.width = percent + '%';
   $('progressPercent').textContent = percent + '%';
+  renderJourney(items);
+  renderProgressTimeline();
   const allSteps = $('allSteps');
   allSteps.hidden = !total;
   const steps = $('steps');
   steps.replaceChildren();
-  // The 24 per-shot steps are shown as one film timeline (proportional, in delivery order) inside the progress
-  // details; the remaining process steps (script, references, audio, master, release) stay as a short list.
-  const shotSteps = items.filter(step => step.stage === 'shot' && step.shotId);
-  const processSteps = items.filter(step => !(step.stage === 'shot' && step.shotId));
-  let timelineInserted = false;
-  const appendProcessStep = (step, index) => {
+  for (const { phase, steps: phaseSteps, status: phaseStatus } of groupPhases(items).map(entry => ({ ...entry, status: phaseStatusOf(entry.steps) }))) {
+    if (!phaseSteps.length) continue;
+    const group = document.createElement('details');
+    group.className = 'step-group';
+    group.open = phaseStatus === 'in_progress' || phaseStatus === 'blocked';
+    const groupSummary = document.createElement('summary');
+    const groupName = document.createElement('span');
+    groupName.textContent = phase.name;
+    const groupCount = document.createElement('span');
+    groupCount.className = 'step-group-count';
+    groupCount.textContent = phaseCountText(phase, phaseSteps) + ' · ' + phaseStatusLabel(phaseStatus);
+    groupSummary.append(groupName, groupCount);
+    const list = document.createElement('ol');
+    list.className = 'step-group-list';
+    for (const step of phaseSteps) list.append(stepDetail(step));
+    group.append(groupSummary, list);
     const item = document.createElement('li');
-    const detail = document.createElement('details');
-    detail.className = 'step-item';
-    if (['in_progress', 'blocked'].includes(step.status)) detail.open = true;
-    const summary = document.createElement('summary');
-    const num = document.createElement('span');
-    num.className = 'step-num';
-    num.textContent = String(index + 1);
-    const title = document.createElement('span');
-    title.className = 'step-title';
-    title.textContent = step.title;
-    const badge = document.createElement('span');
-    badge.className = 'pill ' + step.status;
-    badge.textContent = statusLabels[step.status] ?? step.status;
-    summary.append(num, title, badge);
-    const body = document.createElement('div');
-    body.className = 'step-body';
-    const parts = [];
-    if (step.shotId) parts.push('镜头：' + step.shotId);
-    parts.push('阶段：' + (stageNames[step.stage] ?? step.stage ?? '—'));
-    parts.push('状态：' + (statusLabels[step.status] ?? step.status));
-    body.textContent = parts.join(' · ');
-    detail.append(summary, body);
-    item.append(detail);
+    item.append(group);
     steps.append(item);
-  };
-  const insertTimeline = () => {
-    if (timelineInserted || !shotSteps.length) return;
-    timelineInserted = true;
-    const li = document.createElement('li');
-    li.className = 'step-timeline';
-    const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
-    const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
-    const doneShots = shotSteps.filter(step => step.status === 'done').length;
-    const timeline = renderCompactTimeline(segments, totalSec, {
-      caption: '镜头 ' + shotSteps.length + ' 步 · 按成片时间轴排列' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · ' + doneShots + ' / ' + shotSteps.length + ' 完成'),
-    });
-    // Same data hook as the director's shot index: the global click handler switches to the script tab and opens that shot.
-    for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
-    li.append(timeline);
-    steps.append(li);
-  };
-  items.forEach((step, index) => {
-    if (step.stage === 'shot' && step.shotId) {
-      insertTimeline();
-      return;
-    }
-    appendProcessStep(step, index);
-  });
-  if (!timelineInserted) insertTimeline();
+  }
+}
+
+/** Fetch only the delivery timeline (via /api/assets) so the overview shot strip has real durations without opening the assets tab. */
+async function loadTimeline(epoch) {
+  try {
+    const body = await api('/api/assets');
+    if (epoch !== undefined && epoch !== pageEpoch) return;
+    const view = organizeAssets(body.assets ?? [], body.context || {});
+    const shotStage = view.stages.find(stage => stage.id === 'shots');
+    mediaTimeline = shotStage?.groups?.[0]?.timeline ?? null;
+    renderProgressTimeline();
+  } catch { /* keep whatever timeline the status already drew */ }
 }
 
 function renderNext(next) {
@@ -405,6 +517,9 @@ function renderNext(next) {
   $('nextBox').textContent = next?.ticket?.role === 'host_media'
     ? '在 MiniMax Code 对话中处理媒体工单，或提交已有素材。'
     : nextLabels[next?.code] ?? '在 MiniMax Code 对话中新建或打开项目后查看当前任务。';
+  $('nextHint').textContent = next?.ticket
+    ? '在对话里把这张工单交给 Agent 继续处理。'
+    : (nextHints[next?.code] ?? '需要做什么，都可以在对话里说。');
   $('nextDetail').hidden = !next?.ticket;
   $('nextRaw').textContent = next?.ticket ? JSON.stringify(next.ticket, null, 2) : '';
 }
@@ -420,6 +535,11 @@ async function loadView() {
 function renderEmptyProject(settings) {
   lastStatus = null;
   $('budget').textContent = '在 MiniMax Code 对话中创建或打开项目后显示进度';
+  $('journey').hidden = true;
+  $('journeyPhases').replaceChildren();
+  $('journeyShot').replaceChildren();
+  $('journeyShot').hidden = true;
+  $('journeyNow').replaceChildren();
   $('steps').replaceChildren();
   $('progressWrap').hidden = true;
   $('progressFill').style.width = '0%';
@@ -446,7 +566,8 @@ async function refresh(epoch = pageEpoch) {
     if (mine !== pageEpoch) return;
     renderStatus(status.result);
     renderNext(next.result);
-    await loadView();
+    await Promise.all([loadTimeline(mine), loadView()]);
+    if (mine !== pageEpoch) return;
   } catch (error) { if (mine === pageEpoch) notice(error.message); }
 }
 
@@ -846,6 +967,7 @@ async function loadMedia() {
   const view = organizeAssets(assets, body.context || {});
   const shotStage = view.stages.find(stage => stage.id === 'shots');
   mediaTimeline = shotStage?.groups?.[0]?.timeline ?? null;
+  // The shot strip may have been built before the assets arrived (status usually lands first); rebuild it now.
   renderProgressTimeline();
   const summary = document.createElement('p');
   summary.className = 'muted media-summary';
@@ -1901,6 +2023,10 @@ document.addEventListener('click', async event => {
   if (!target) return;
   try {
     if (tabs.includes(target)) await selectTab(target);
+    else if (target.dataset.openTab) {
+      const tab = tabs.find(item => item.getAttribute('aria-controls') === target.dataset.openTab);
+      if (tab) await selectTab(tab);
+    }
     else if (target.dataset.selectProject) await switchProject(target.dataset.selectProject);
     else if (target.id === 'switchProject') await openSwitchPicker();
     else if (target.id === 'pickerCancel') {
