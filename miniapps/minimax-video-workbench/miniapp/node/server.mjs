@@ -814,6 +814,11 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;
     }
+    if (request.method === 'GET' && ['/favicon.ico', '/icon.png', '/minireel-icon.png'].includes(path)) {
+      response.writeHead(200, { 'Content-Type': 'image/png' });
+      response.end(await readFile(join(context.pluginRoot, 'icon.png')));
+      return;
+    }
 
     if (!path.startsWith('/api/')) { json(response, 404, { error: 'not_found' }); return; }
     const workspace = pageWorkspace(request, url);

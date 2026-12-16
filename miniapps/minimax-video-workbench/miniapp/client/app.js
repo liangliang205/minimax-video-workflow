@@ -1,15 +1,13 @@
 import { renderMarkdown } from './markdown.mjs';
-import { reviewSectionForStage, splitDirectorScript } from './director-review.mjs';
+import { splitDirectorScript } from './director-review.mjs';
 import { classifyAsset, organizeAssets } from './media-groups.mjs';
-import { buildProgressTimeline, buildShotOrderTimeline, shotIndexRowText } from './progress-timeline.mjs';
 
 const $ = id => document.getElementById(id);
-const notice = text => { $('notice').textContent = text ?? ''; };
+const notice = text => { const el = $('notice'); if (el) el.textContent = text ?? ''; };
 
 const WORKSPACE_HEADER = 'x-mvw-workspace';
 let workspaceKey = null;
 let workspaceLabel = '';
-/** Header values must be ISO-8859-1; workspace directories may hold other characters, so the page percent-encodes the key. */
 const workspaceHeader = () => 'v1:' + encodeURIComponent(String(workspaceKey));
 
 async function api(path, options = {}) {
@@ -33,59 +31,57 @@ async function api(path, options = {}) {
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-/** Identify the workspace of the chat this page is open in. Without it nothing is remembered. */
 const pageKey = 'ephemeral:' + Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 async function currentWorkspace() {
   const chat = await window.miniapp?.session?.get?.();
   const dir = typeof chat?.workspaceDir === 'string' ? chat.workspaceDir.trim() : '';
   if (dir && /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(dir)) return { key: dir, label: dir };
   const id = chat?.sessionId ?? chat?.chatId ?? chat?.id;
-  return { key: id ? 'ephemeral:session-' + encodeURIComponent(String(id)) : pageKey,
-    label: '未识别工作区：仅本次会话有效' };
+  return {
+    key: id ? 'ephemeral:session-' + encodeURIComponent(String(id)) : pageKey,
+    label: '未识别工作区：仅本次会话有效',
+  };
 }
 
-let checkingWorkspace = false;
-async function syncWorkspace() {
-  if (checkingWorkspace) return;
-  checkingWorkspace = true;
-  try {
-    const next = await currentWorkspace().catch(() => ({ key: pageKey, label: '未识别工作区' }));
-    if (workspaceKey === next.key) return;
-    if (projectDir) saveReviewPref(projectDir);
-    settingsCache = null;
-    pickerForced = false;
-    $('projectState').textContent = '切换中…';
-    $('projectPath').textContent = '未绑定项目';
-    $('projectPath').title = '';
-    $('projectPicker').hidden = true;
-    notice('');
-    workspaceKey = next.key;
-    workspaceLabel = next.label;
-    const epoch = ++pageEpoch;
-    projectDir = '';
-    resetProjectView('');
-    await refresh(epoch);
-    if (epoch === pageEpoch) void loadEnvironment(epoch);
-  } finally { checkingWorkspace = false; }
-}
+// ======================== App State ========================
 
 let lastStatus = null;
+let lastStatusSig = '';
 let projectDir = '';
 let settingsCache = null;
-let resolutionState = 'unknown';
-let projectCandidates = [];
 let selectedView = 'overview';
 let nextAction = null;
 let directorScript = null;
+let assetsView = null;
 let mediaTimeline = null;
-let reviewSection = 'auto';
-let selectedShot = null;
-let scriptLoad = 0;
-/** Incremented on every switch; late responses from older epochs are discarded. */
 let pageEpoch = 0;
 let pickerForced = false;
 let envReport = null;
 
+// Unified Viewer State
+let unifiedShots = [];
+let timelineModel = { segments: [], totalSec: 0 };
+let currentMasterItem = null;
+let selectedFilmId = '__master__'; // '__master__' or shotId
+let masterActiveShotId = null;     // live shot currently playing inside Master
+let currentTimelineSec = 0;        // exact timestamp currently on timeline scrubber
+let pendingShotSeekSec = null;     // seek offset when scrubbing across shots
+let timelineScrubbing = false;
+let stageOverrideAsset = null;     // { kind, asset, title, meta } when previewing anchor/audio/history from Dock
+let renderedStageMediaKey = '';
+let dockTab = 'filmstrip';         // 'filmstrip' | 'references' | 'audio' | 'history'
+let filmFilter = 'all';            // 'all' | 'ai' | 'code'
+let audioFilter = 'all';           // 'all' | 'voices' | 'music' | 'subtitles'
+let historyFilter = 'all';         // 'all' | 'master' | 'shot' | 'audio'
+let scriptChapter = 'full_script'; // 'full_script' | 'shot' | 'summary' | 'visual' | 'audio' | 'post' | 'notes' | 'full'
+let chapterPage = 0;               // sub-page inside multi-section chapters (zero scroll!)
+let corkboardOpen = false;
+let corkFilter = 'all';
+let corkPage = 0;
+const CORK_PAGE_SIZE = 6;
+let thumbObserver = null;
+
+// Version History State (Secondary View)
 let versionsData = null;
 let versionsProject = '';
 let versionsLoaded = false;
@@ -107,12 +103,10 @@ let historyChangesOnly = true;
 let historySearchTimer = null;
 let historyPageToken = 0;
 
-const reviewPrefs = new Map();
+let copyToastTimer = null;
 
-const reviewLabels = {
-  summary: '项目概览', visual: '视觉与定妆', shots: '逐镜审阅',
-  post: '后期音画', notes: '修改意见', full: '完整稿',
-};
+// ======================== Labels & Maps ========================
+
 const stageLabels = {
   script_checkpoint: '审阅剧本', references_checkpoint: '确认定妆', style_checkpoint: '确认风格',
   human_checkpoint: '审核镜头', code_qa_failed: '代码镜头待处理', release_checkpoint: '发布交付', released: '已交付',
@@ -130,79 +124,189 @@ const stageNames = {
   release_checkpoint: '发布交付', released: '已交付', video_regeneration: '镜头再生',
 };
 const nextLabels = {
-  BLOCKED_BY_HUMAN_CHECKPOINT: '有几项需要你确认，去对话里告诉 Agent 你的决定。',
-  WORKER_REQUIRED: '有一步后台任务可以跑了，去对话里让 Agent 继续。',
-  TICKET_READY: '有一张工单等你处理，去对话里让 Agent 接着做。',
-  HUMAN_DOC_EDIT_DETECTED: '导演稿改过了，去对话里让 Agent 同步进剧本。',
-  UNKNOWN_JOB_LOCKED: '有生成结果还没确认，先去对话里让 Agent 核实。',
-  EXTERNAL_SCRIPT_REQUIRED: '还没有剧本，去对话里让 Agent 导入剧本。',
-  RELEASED: '成片已经交付，可以点下面的镜头格或在「素材」里看片。',
+  BLOCKED_BY_HUMAN_CHECKPOINT: '有确认项等你决定，可点击右上快捷话术复制到对话发给 Agent。',
+  WORKER_REQUIRED: '有后台制作任务可以继续执行，去对话里告诉 Agent「继续下一步」。',
+  TICKET_READY: '当前工单已就绪，去对话里让 Agent 接着推进。',
+  HUMAN_DOC_EDIT_DETECTED: '导演稿有改动，去对话里让 Agent 同步剧本。',
+  UNKNOWN_JOB_LOCKED: '有生成任务尚未核实，先在对话里让 Agent 核查。',
+  EXTERNAL_SCRIPT_REQUIRED: '还没有剧本，去对话里让 Agent 导入或创作剧本。',
+  RELEASED: '完整成片已交付！可直接点击底部胶片带第一位「★ 完整成片」或时间轴任意镜段查看。',
 };
-/** One-line hint under the headline: what the user can say next, and where the film currently stands. */
 const nextHints = {
-  BLOCKED_BY_HUMAN_CHECKPOINT: '在对话里回复你的决定即可，页面不需要操作。',
+  BLOCKED_BY_HUMAN_CHECKPOINT: '页面只读不扣费，确认或修改意见发给对话 Agent 即可。',
   WORKER_REQUIRED: '在对话里说「继续下一步」。',
   TICKET_READY: '在对话里说「继续处理当前工单」。',
   HUMAN_DOC_EDIT_DETECTED: '在对话里说「同步导演稿」。',
   UNKNOWN_JOB_LOCKED: '在对话里说「核实未确认的任务」。',
-  EXTERNAL_SCRIPT_REQUIRED: '在对话里说「导入剧本」，或者直接说说想做什么。',
-  RELEASED: '如果想修改，在对话里告诉 Agent 要改哪一镜。',
+  EXTERNAL_SCRIPT_REQUIRED: '在对话里说「导入剧本」，或直接描述你想拍什么。',
+  RELEASED: '如需精修某一镜，点击右侧「复制：改这镜」即可。',
 };
-/** Six fixed phases of a film, in delivery order. Shot steps are shown as one proportional timeline. */
 const journeyPhases = [
   { id: 'script', name: '剧本', match: step => ['script', 'script_checkpoint', 'script_sync', 'script_sync_from_md'].includes(step.stage) },
-  { id: 'references', name: '定妆与音色', match: step => ['references', 'references_author', 'references_checkpoint', 'images', 'style_checkpoint'].includes(step.stage) },
-  { id: 'shots', name: '镜头制作', match: step => step.stage === 'shot' || step.stage === 'video_prompt' || step.stage === 'video_submit' || step.stage === 'video_poll' || step.stage === 'media_qa' || step.stage === 'shot_review' || step.stage === 'code_video_author' || step.stage === 'code_render' || step.stage === 'human_checkpoint' || step.stage === 'tail' || step.stage === 'video_regeneration' },
-  { id: 'audio', name: '音频与字幕', match: step => ['audio', 'tts', 'bgm', 'asr'].includes(step.stage) },
-  { id: 'master', name: '总剪辑', match: step => ['master', 'master_composition', 'master_render', 'upscale', 'interpolate_master'].includes(step.stage) },
+  { id: 'references', name: '定妆', match: step => ['references', 'references_author', 'references_checkpoint', 'images', 'style_checkpoint'].includes(step.stage) },
+  { id: 'shots', name: '镜头', match: step => step.stage === 'shot' || ['video_prompt', 'video_submit', 'video_poll', 'media_qa', 'shot_review', 'code_video_author', 'code_render', 'human_checkpoint', 'tail', 'video_regeneration'].includes(step.stage) },
+  { id: 'audio', name: '配音配乐', match: step => ['audio', 'tts', 'bgm', 'asr'].includes(step.stage) },
+  { id: 'master', name: '后期与总剪辑', match: step => ['master', 'master_composition', 'master_render', 'vsr', 'upscale_shot', 'upscale', 'interpolate', 'interpolate_master'].includes(step.stage) },
   { id: 'release', name: '交付', match: step => ['release', 'release_checkpoint', 'released'].includes(step.stage) },
 ];
-const phaseStatusLabel = status => ({ done: '已完成', in_progress: '进行中', blocked: '待你处理', pending: '未开始' }[status] ?? '未开始');
-/** Steps that belong to one shot (a shotId) — the timeline items; everything else is process-level. */
-const isShotStep = step => Boolean(step.shotId);
 const envStatusLabels = {
   ok: '就绪', reusable: '可复用', missing: '缺失', incompatible: '版本不兼容', path_error: '路径错误',
   service_offline: '服务未启动', unknown: '无法判断', unchecked: '未检查',
 };
-const envOverallLabels = { ready: '已核查项就绪', partial: '有待处理项', blocked: '有缺项', unknown: '等待 Agent' };
+const envOverallLabels = { ready: '全部就绪', partial: '有待处理项', blocked: '有缺项', unknown: '待核查' };
 const changeLabels = {
   added: '新增', removed: '删除', modified: '修改', moved: '移位', 'moved-modified': '移位并修改', unchanged: '未变化',
 };
+const isShotStep = step => Boolean(step?.shotId);
 
-const reviewKey = dir => 'mwv.review:' + dir;
-function loadReviewPref(dir) {
-  if (!dir) return null;
-  try { const raw = localStorage.getItem(reviewKey(dir)); if (raw) return JSON.parse(raw); } catch { /* storage may be unavailable */ }
-  return reviewPrefs.get(dir) ?? null;
+// ======================== Theme & Utilities ========================
+
+function applyTheme(theme) {
+  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
 }
-function saveReviewPref(dir) {
-  if (!dir) return;
-  const value = { reviewSection, selectedShot };
-  reviewPrefs.set(dir, value);
-  try { localStorage.setItem(reviewKey(dir), JSON.stringify(value)); } catch { /* storage may be unavailable */ }
+try {
+  const saved = localStorage.getItem('mvw.theme');
+  if (saved === 'dark' || saved === 'light') applyTheme(saved);
+} catch { /* ignore */ }
+
+function toggleTheme() {
+  const isDark = document.documentElement.dataset.theme === 'dark'
+    || (!document.documentElement.dataset.theme && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+  const next = isDark ? 'light' : 'dark';
+  applyTheme(next);
+  try { localStorage.setItem('mvw.theme', next); } catch { /* ignore */ }
+}
+
+function showToast(message) {
+  const toast = $('copyToast');
+  if (!toast) return;
+  toast.textContent = message;
+  toast.classList.add('is-visible');
+  if (copyToastTimer) clearTimeout(copyToastTimer);
+  copyToastTimer = setTimeout(() => { toast.classList.remove('is-visible'); copyToastTimer = null; }, 2400);
+}
+
+async function copyPrompt(text) {
+  const content = String(text ?? '').trim();
+  if (!content) return;
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(content);
+    else throw new Error('fallback');
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = content;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    try { document.execCommand('copy'); } catch { /* ignore */ }
+    area.remove();
+  }
+  showToast('已复制话术，去对话里粘贴发给 Agent');
+}
+
+function isMediaPlaying() {
+  for (const el of document.querySelectorAll('video, audio')) {
+    if (!el.paused && !el.ended && el.readyState > 0) return true;
+  }
+  return false;
+}
+
+function assetMediaSrc(asset) {
+  return '/api/media?assetId=' + encodeURIComponent(asset.id) + '&workspace=' + encodeURIComponent(workspaceKey);
+}
+
+function formatDuration(seconds) {
+  const v = Number(seconds);
+  if (!Number.isFinite(v) || v <= 0) return '';
+  const total = Math.round(v);
+  if (total < 60) return total + 's';
+  return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+}
+
+function formatClock(seconds) {
+  const v = Math.max(0, Number(seconds) || 0);
+  const m = Math.floor(v / 60);
+  const s = Math.floor(v % 60);
+  return m + ':' + String(s).padStart(2, '0');
+}
+
+function assetBaseName(localPath) {
+  const value = String(localPath ?? '').replace(/\\/g, '/');
+  const idx = value.lastIndexOf('/');
+  return idx < 0 ? value : value.slice(idx + 1);
+}
+
+function stripMdInline(text) {
+  return String(text ?? '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// ======================== Workspace Sync & Reset ========================
+
+let checkingWorkspace = false;
+async function syncWorkspace() {
+  if (checkingWorkspace) return;
+  checkingWorkspace = true;
+  try {
+    const next = await currentWorkspace().catch(() => ({ key: pageKey, label: '未识别工作区' }));
+    if (workspaceKey === next.key) return;
+    settingsCache = null;
+    pickerForced = false;
+    $('projectState').textContent = '切换中…';
+    $('projectPath').textContent = '未绑定项目';
+    $('projectPicker').hidden = true;
+    notice('');
+    workspaceKey = next.key;
+    workspaceLabel = next.label;
+    const epoch = ++pageEpoch;
+    projectDir = '';
+    resetProjectView('');
+    await refresh(epoch);
+    if (epoch === pageEpoch) void loadEnvironment(epoch);
+  } finally { checkingWorkspace = false; }
 }
 
 function resetProjectView(dir) {
+  lastStatus = null;
+  lastStatusSig = '';
+  nextAction = null;
   directorScript = null;
+  assetsView = null;
   mediaTimeline = null;
-  envReport = null;
+  unifiedShots = [];
+  timelineModel = { segments: [], totalSec: 0 };
+  currentMasterItem = null;
+  selectedFilmId = '__master__';
+  masterActiveShotId = null;
+  currentTimelineSec = 0;
+  pendingShotSeekSec = null;
+  timelineScrubbing = false;
+  stageOverrideAsset = null;
+  renderedStageMediaKey = '';
+  dockTab = 'filmstrip';
+  filmFilter = 'all';
+  audioFilter = 'all';
+  historyFilter = 'all';
+  scriptChapter = 'full_script';
+  chapterPage = 0;
+  corkboardOpen = false;
+  corkFilter = 'all';
+  corkPage = 0;
+
   versionsData = null; versionsProject = ''; versionsLoaded = false;
   historyMode = false; historyEntries = []; historyNextCursor = null; historyQuery = '';
   historySelected = null; historyDetail = null; historyDiff = null; historyCompare = false;
   historyDiffFrom = ''; historyDiffTo = ''; historyRaw = false; historyDiffMode = 'structured';
   historyChangesOnly = true; historyDetailToken++; historyDiffToken++; historyPageToken++;
   if (historySearchTimer) { clearTimeout(historySearchTimer); historySearchTimer = null; }
-  $('envFeatures').replaceChildren();
-  $('envBlocking').replaceChildren();
-  $('envSummaryText').textContent = '还没检查过运行环境。需要时在对话里让 Agent 检查。';
-  $('envSummaryPill').textContent = '未检测'; $('envSummaryPill').className = 'pill';
-  $('envOverall').textContent = '未检测'; $('envOverall').className = 'pill';
-  $('envHeadline').textContent = '这里只显示 Agent 最近一次检查的结果。';
-  lastStatus = null;
-  nextAction = null;
-  scriptLoad++;
-  reviewSection = 'auto';
-  selectedShot = null;
+
+  $('corkboardOverlay').hidden = true;
   $('historyLayout').hidden = true;
   $('historyList').replaceChildren();
   $('historyMeta').textContent = '';
@@ -212,26 +316,55 @@ function resetProjectView(dir) {
   $('historyBody').replaceChildren();
   $('historyDiffBar').hidden = true;
   $('historySearch').value = '';
-  $('versionChip').hidden = true; $('versionChip').textContent = ''; $('versionChip').setAttribute('aria-pressed', 'false');
-  $('scriptDoc').hidden = false;
-  const prefs = dir ? loadReviewPref(dir) : null;
-  if (prefs) { reviewSection = prefs.reviewSection ?? 'auto'; selectedShot = prefs.selectedShot ?? null; }
-  $('media').textContent = dir ? '正在加载素材…' : '选择项目后查看素材。';
-  showScriptMessage(dir ? '正在加载导演稿…' : '选择项目后查看导演稿。');
+  $('versionChip').hidden = true;
+  $('versionChip').textContent = '';
+  $('versionChip').setAttribute('aria-pressed', 'false');
+
   $('journey').hidden = true;
   $('journeyPhases').replaceChildren();
-  $('journeyShot').replaceChildren();
-  $('journeyShot').hidden = true;
-  $('journeyNow').replaceChildren();
+  $('journeyNow').textContent = '';
   $('steps').replaceChildren();
+  $('allSteps').hidden = true;
   $('progressWrap').hidden = true;
   $('progressFill').style.width = '0%';
   $('progressPercent').textContent = '';
   $('progressCount').textContent = '';
+  $('quickPrompts').replaceChildren();
   $('currentStage').textContent = dir ? '加载中' : '等待项目';
   $('budget').textContent = dir ? '加载中…' : '在 MiniMax Code 对话中创建或打开项目后显示进度';
+  $('filmTimelineWrap').hidden = true;
+  $('filmstrip').replaceChildren();
+  $('media').replaceChildren();
+  $('filmstripStats').textContent = '';
+  $('scriptDoc').textContent = dir ? '正在加载剧本…' : '选择项目后即可在这里零滚动阅读剧本。';
+  $('scriptDetails').hidden = true;
+  $('scriptShotHeader').hidden = true;
   renderNext(null);
+  syncOverlayVisibility();
 }
+
+function syncToggleButtonStates() {
+  const switchBtn = $('switchProject');
+  if (switchBtn) switchBtn.setAttribute('aria-pressed', String(Boolean(pickerForced && !$('projectPicker').hidden)));
+  const corkBtn = $('filmstripCorkboardBtn');
+  if (corkBtn) corkBtn.setAttribute('aria-pressed', String(Boolean(corkboardOpen)));
+  const stepsBtn = $('toggleStepsBtn');
+  if (stepsBtn) stepsBtn.setAttribute('aria-pressed', String(Boolean(!$('allSteps').hidden && $('allSteps').open)));
+}
+
+function syncOverlayVisibility() {
+  const hasProject = Boolean(projectDir && settingsCache?.engineReady);
+  $('starterCard').hidden = hasProject;
+  $('progressRibbon').hidden = !hasProject;
+  const showMain = hasProject && !corkboardOpen && !historyMode;
+  $('viewerMain').hidden = !showMain;
+  $('filmstripCard').hidden = !hasProject || historyMode;
+  $('corkboardOverlay').hidden = !hasProject || !corkboardOpen || historyMode;
+  $('historyLayout').hidden = !hasProject || !historyMode;
+  syncToggleButtonStates();
+}
+
+// ======================== Project Picker & Settings ========================
 
 const pickerMessages = {
   diagnostics: '项目文件存在损坏或归属不一致，为避免误建新项目已停止自动加载。请修复文件或选择其他项目。',
@@ -246,7 +379,7 @@ function renderPicker(info) {
   const forced = Boolean(info.forced);
   $('pickerState').textContent = forced ? '切换项目' : (info.state ?? 'unknown');
   $('pickerMessage').textContent = forced
-    ? '选择要切换的项目；切换后会停止旧轮询、清空预览并作废旧审批。已启动的任务仍记在原项目下。'
+    ? '选择要切换的视频项目；切换后工作台自动刷新为该项目的成片、剧本与素材。'
     : (pickerMessages[info.state] ?? '请选择当前工作区的项目。');
   const list = $('pickerCandidates');
   list.replaceChildren();
@@ -260,6 +393,7 @@ function renderPicker(info) {
   for (const item of candidates) {
     const entry = document.createElement('li');
     const button = document.createElement('button');
+    button.type = 'button';
     button.dataset.selectProject = item.dir;
     const current = info.current && item.dir === info.current;
     button.textContent = (item.name || item.projectId || '项目') + (current ? '（当前）' : '') + ' · ' + item.dir;
@@ -284,15 +418,18 @@ function renderPicker(info) {
   const legacy = $('pickerLegacy');
   if (info.legacyHint?.path) {
     legacy.hidden = false;
-    legacy.textContent = '迁移提示：旧版全局项目路径 ' + info.legacyHint.path + ' 已停用，不会自动激活。' + (info.legacyHint.message ?? '');
+    legacy.textContent = '迁移提示：旧版全局项目路径 ' + info.legacyHint.path + ' 已停用。' + (info.legacyHint.message ?? '');
   } else legacy.hidden = true;
   $('pickerCancel').hidden = !forced;
   $('pickerClear').hidden = !(forced || info.current);
-  projectCandidates = candidates;
 }
 
 function renderPickerFromSettings(settings) {
   if (projectDir && !pickerForced) { $('projectPicker').hidden = true; return; }
+  if (!pickerForced && settings.resolution?.state === 'none' && !(settings.resolution?.diagnostics?.length)) {
+    $('projectPicker').hidden = true;
+    return;
+  }
   renderPicker({
     state: settings.resolution?.state ?? 'unknown',
     current: projectDir || null,
@@ -307,52 +444,28 @@ async function loadSettings(epoch) {
   const settings = await api('/api/settings');
   if (epoch !== undefined && epoch !== pageEpoch) return null;
   settingsCache = settings;
-  resolutionState = settings.resolution?.state ?? 'unknown';
   $('engineState').textContent = settings.engineReady ? '引擎就绪' : '引擎未就绪';
   $('engineState').className = 'pill ' + (settings.engineReady ? 'done' : 'blocked');
+  $('engineState').hidden = Boolean(settings.engineReady);
   $('workspaceState').textContent = '工作区：' + (settings.workspace?.label ?? workspaceLabel ?? '未识别工作区');
   const nextDir = settings.projectDir ?? '';
   if (nextDir !== projectDir) {
-    if (projectDir) saveReviewPref(projectDir);
     projectDir = nextDir;
     resetProjectView(projectDir);
   }
   $('projectState').textContent = settings.project?.title || settings.project?.name
-    || (projectDir ? projectDir.split(/[\\/]/).filter(Boolean).at(-1) : '尚未选择项目');
+    || (projectDir ? projectDir.split(/[\\/]/).filter(Boolean).at(-1) : 'MiniReel');
   $('projectPath').textContent = projectDir || '未绑定项目';
   $('projectPath').title = projectDir || '';
   renderPickerFromSettings(settings);
-  if (settings.engineError) notice('引擎错误：' + settings.engineError.message + '（仍可在「环境管理」查看诊断记录）');
-  else if (settings.generationModeOverridden) {
-    notice('providers.yaml 设置了 generationMode: platform；工作台固定使用宿主模式，直连平台请改用 mvw CLI 或独立 MCP。');
-  }
+  if (settings.engineError) notice('引擎错误：' + settings.engineError.message + '（可在「环境」查看详情）');
+  else if (settings.generationModeOverridden) notice('工作台固定使用宿主模式运行。');
+  else notice('');
+  syncOverlayVisibility();
   return settings;
 }
 
-// The shot strip lives in the overview journey and is rebuilt whenever the media timeline arrives, so the
-// six-phase cards and the per-step list keep their open/closed state.
-function shotTimelineCaption(shotSteps) {
-  const doneShots = shotSteps.filter(step => step.status === 'done').length;
-  return '镜头 ' + shotSteps.length + ' 步 · 按成片顺序' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · 已完成 ' + doneShots + ' / ' + shotSteps.length);
-}
-
-function buildShotStrip(shotSteps) {
-  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
-  const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
-  const timeline = renderCompactTimeline(segments, totalSec, { caption: shotTimelineCaption(shotSteps) });
-  // Same data hook as the director's shot index: the global click handler switches to the script tab and opens that shot.
-  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
-  return timeline;
-}
-
-function renderProgressTimeline() {
-  if (!lastStatus) return;
-  const host = $('journeyShot');
-  const shotSteps = (lastStatus.stepsSnapshot ?? []).filter(isShotStep);
-  if (!host || !shotSteps.length) return;
-  host.replaceChildren(buildShotStrip(shotSteps));
-  host.hidden = false;
-}
+// ======================== Progress Ribbon & Quick Prompts ========================
 
 function phaseStatusOf(steps) {
   if (!steps.length) return 'pending';
@@ -363,17 +476,16 @@ function phaseStatusOf(steps) {
 }
 
 function phaseCountText(phase, steps) {
-  if (!steps.length) return '还没有步骤';
+  if (!steps.length) return '待开始';
   if (phase.id === 'shots') {
     const shots = steps.filter(isShotStep);
     const doneShots = shots.filter(step => step.status === 'done').length;
-    if (shots.length) return '镜头 ' + doneShots + ' / ' + shots.length;
+    if (shots.length) return doneShots + '/' + shots.length;
   }
   const done = steps.filter(step => step.status === 'done').length;
-  return done + ' / ' + steps.length + ' 步';
+  return done + '/' + steps.length;
 }
 
-/** Group the flat step list into the six fixed phases; shot steps stay together as one film strip. */
 function groupPhases(items) {
   const shotSteps = items.filter(isShotStep);
   const rest = items.filter(step => !isShotStep(step));
@@ -383,40 +495,49 @@ function groupPhases(items) {
   }));
 }
 
-function renderJourney(items) {
-  const host = $('journey');
-  const list = $('journeyPhases');
-  const shotBox = $('journeyShot');
-  const now = $('journeyNow');
-  list.replaceChildren();
-  shotBox.replaceChildren();
-  shotBox.hidden = true;
-  if (!items.length) { host.hidden = true; now.replaceChildren(); return; }
-  const phases = groupPhases(items).map(entry => ({ ...entry, status: phaseStatusOf(entry.steps) }));
-  const current = phases.find(entry => entry.status === 'in_progress')
-    ?? phases.find(entry => entry.status === 'blocked')
-    ?? [...phases].reverse().find(entry => entry.status === 'done')
-    ?? phases[0];
-  now.replaceChildren(document.createTextNode('当前阶段：'), Object.assign(document.createElement('strong'), { textContent: current.phase.name }));
-  phases.forEach((entry, index) => {
-    const li = document.createElement('li');
-    li.className = 'journey-phase is-' + entry.status + (entry === current && entry.status !== 'done' ? ' is-now' : '');
-    const top = document.createElement('div');
-    top.className = 'journey-phase-top';
-    const num = document.createElement('span');
-    num.className = 'journey-phase-index';
-    num.textContent = String(index + 1);
-    const name = document.createElement('span');
-    name.className = 'journey-phase-name';
-    name.textContent = entry.phase.name;
-    top.append(num, name);
-    const count = document.createElement('span');
-    count.className = 'journey-phase-count';
-    count.textContent = phaseCountText(entry.phase, entry.steps) + ' · ' + phaseStatusLabel(entry.status);
-    li.append(top, count);
-    list.append(li);
-  });
-  host.hidden = false;
+function buildQuickPrompts(status, next) {
+  const stage = status?.stage ?? '';
+  const code = next?.code ?? '';
+  if (stage === 'script_checkpoint') {
+    return [
+      { label: '复制：通过剧本', prompt: '我看完剧本了，确认通过，请继续下一步生成定妆与参考图。', primary: true },
+      { label: '复制：改剧本', prompt: '剧本我先提一点修改意见：', primary: false },
+    ];
+  }
+  if (stage === 'references_checkpoint' || stage === 'style_checkpoint') {
+    return [{ label: '复制：确认定妆', prompt: '定妆图和视觉风格确认通过，请继续生成镜头。', primary: true }];
+  }
+  if (stage === 'human_checkpoint' || stage === 'code_qa_failed') {
+    const activeId = activeScriptShotId();
+    const shotHint = activeId ? '镜头 ' + activeId : '当前镜头';
+    return [
+      { label: '复制：审核通过', prompt: '镜头我看完了，全部审核通过，继续下一步。', primary: true },
+      { label: '复制：改这镜', prompt: '帮我重新调整 ' + shotHint + '：', primary: false },
+    ];
+  }
+  if (stage === 'release_checkpoint') {
+    return [{ label: '复制：确认交付', prompt: '完整成片我检查过了，确认发布交付！', primary: true }];
+  }
+  if (code === 'HUMAN_DOC_EDIT_DETECTED') return [{ label: '复制：同步导演稿', prompt: '请同步我刚修改过的导演稿。', primary: true }];
+  if (code === 'EXTERNAL_SCRIPT_REQUIRED') return [{ label: '复制：导入剧本', prompt: '帮我导入剧本。', primary: true }];
+  if (stage === 'released' || code === 'RELEASED') {
+    return [];
+  }
+  return [{ label: '复制：继续下一步', prompt: '继续下一步制作。', primary: true }];
+}
+
+function renderQuickPrompts() {
+  const host = $('quickPrompts');
+  if (!host) return;
+  host.replaceChildren();
+  for (const item of buildQuickPrompts(lastStatus, nextAction)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-xs ' + (item.primary ? 'btn-primary' : 'btn-soft');
+    btn.dataset.copyPrompt = item.prompt;
+    btn.textContent = item.label;
+    host.append(btn);
+  }
 }
 
 function stepDetail(step) {
@@ -426,10 +547,9 @@ function stepDetail(step) {
   if (['in_progress', 'blocked'].includes(step.status)) detail.open = true;
   const summary = document.createElement('summary');
   const title = document.createElement('span');
-  title.className = 'step-title';
   const titleText = String(step.title ?? '').trim();
   const stageLabel = stageNames[step.stage] ?? '';
-  title.textContent = stageLabel && titleText === stageLabel ? '「' + stageLabel + '」' + (statusLabels[step.status] ?? '') : titleText;
+  title.textContent = stageLabel && titleText === stageLabel ? '「' + stageLabel + '」' : titleText;
   const badge = document.createElement('span');
   badge.className = 'pill ' + step.status;
   badge.textContent = statusLabels[step.status] ?? step.status;
@@ -438,78 +558,85 @@ function stepDetail(step) {
   body.className = 'step-body';
   const parts = [];
   if (step.shotId) parts.push('镜头：' + step.shotId);
-  const stageName = stageNames[step.stage] ?? journeyPhases.find(phase => phase.id !== 'shots' && phase.match(step))?.name;
-  parts.push('阶段：' + (stageName ?? (step.shotId ? '镜头制作' : step.stage ?? '—')));
-  parts.push('状态：' + (statusLabels[step.status] ?? step.status));
+  parts.push('阶段：' + (stageNames[step.stage] ?? step.stage ?? '—'));
   body.textContent = parts.join(' · ');
   detail.append(summary, body);
   item.append(detail);
   return item;
 }
 
-/**
- * Overview: the stage now, the six phases of the film, the shot strip in delivery order, and a quiet
- * per-step list grouped by phase. Everything here is read-only; actions live in the chat.
- */
 function renderStatus(status) {
   lastStatus = status;
   const cap = status.budgetCap;
-  $('budget').textContent = (cap === null || cap === undefined
-    ? '预估费用 ' + status.estimatedCost + '（未设预算上限）'
-    : '预估费用 ' + status.estimatedCost + ' / 预算上限 ' + cap) + ' · 剧本修订 ' + status.revision + ' · ' + status.assetCount + ' 件素材';
+  const costText = cap === null || cap === undefined ? '预估 ¥' + status.estimatedCost : '预估 ¥' + status.estimatedCost + ' / ¥' + cap;
+  $('budget').textContent = costText;
+
   const items = status.stepsSnapshot ?? [];
   const done = items.filter(step => step.status === 'done').length;
   const total = items.length;
   const percent = total ? Math.round(done / total * 100) : 0;
   const active = items.find(step => step.stage === status.stage || ['in_progress', 'blocked'].includes(step.status));
-  $('currentStage').textContent = stageLabels[status.stage] ?? active?.title ?? '制作进行中';
-  $('progressCount').textContent = total ? done + ' / ' + total + ' 已完成' : '';
-  const wrap = $('progressWrap');
-  const bar = $('progressBar');
-  const fill = $('progressFill');
-  wrap.hidden = !total;
-  bar.setAttribute('aria-valuemax', '100');
-  bar.setAttribute('aria-valuenow', String(percent));
-  fill.style.width = percent + '%';
+  $('currentStage').textContent = stageLabels[status.stage] ?? active?.title ?? '制作中';
+  $('currentStage').className = 'pill ' + (status.stage === 'released' ? 'done' : status.blocker ? 'blocked' : 'in_progress');
+
+  $('progressWrap').hidden = !total;
+  $('progressBar').setAttribute('aria-valuenow', String(percent));
+  $('progressFill').style.width = percent + '%';
   $('progressPercent').textContent = percent + '%';
-  renderJourney(items);
-  renderProgressTimeline();
-  const allSteps = $('allSteps');
-  allSteps.hidden = !total;
-  const steps = $('steps');
-  steps.replaceChildren();
-  for (const { phase, steps: phaseSteps, status: phaseStatus } of groupPhases(items).map(entry => ({ ...entry, status: phaseStatusOf(entry.steps) }))) {
+  $('progressCount').textContent = total ? '(' + done + '/' + total + ')' : '';
+
+  const phasesHost = $('journeyPhases');
+  phasesHost.replaceChildren();
+  if (items.length) {
+    const grouped = groupPhases(items).map(entry => ({ ...entry, status: phaseStatusOf(entry.steps) }));
+    const current = grouped.find(e => e.status === 'in_progress')
+      ?? grouped.find(e => e.status === 'blocked')
+      ?? [...grouped].reverse().find(e => e.status === 'done')
+      ?? grouped[0];
+    $('journeyNow').textContent = status.stage === 'released' ? '全部完成' : ('进行中：' + current.phase.name);
+    grouped.forEach((entry, idx) => {
+      const li = document.createElement('li');
+      li.className = 'phase-chip is-' + entry.status;
+      const mark = entry.status === 'done' ? '✓' : entry.status === 'blocked' ? '!' : String(idx + 1);
+      const countSuffix = entry.phase.id === 'shots' && entry.steps.length ? ' ' + phaseCountText(entry.phase, entry.steps) : '';
+      li.textContent = mark + ' ' + entry.phase.name + countSuffix;
+      phasesHost.append(li);
+      if (idx < grouped.length - 1) {
+        const sep = document.createElement('li');
+        sep.className = 'phase-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '›';
+        phasesHost.append(sep);
+      }
+    });
+    $('journey').hidden = false;
+  } else $('journey').hidden = true;
+
+  const toggleBtn = $('toggleStepsBtn');
+  if (toggleBtn) toggleBtn.hidden = !total;
+  const stepsEl = $('steps');
+  stepsEl.replaceChildren();
+  for (const { phase, steps: phaseSteps, status: phaseStatus } of groupPhases(items).map(e => ({ ...e, status: phaseStatusOf(e.steps) }))) {
     if (!phaseSteps.length) continue;
     const group = document.createElement('details');
     group.className = 'step-group';
     group.open = phaseStatus === 'in_progress' || phaseStatus === 'blocked';
-    const groupSummary = document.createElement('summary');
-    const groupName = document.createElement('span');
-    groupName.textContent = phase.name;
-    const groupCount = document.createElement('span');
-    groupCount.className = 'step-group-count';
-    groupCount.textContent = phaseCountText(phase, phaseSteps) + ' · ' + phaseStatusLabel(phaseStatus);
-    groupSummary.append(groupName, groupCount);
+    const gs = document.createElement('summary');
+    const gn = document.createElement('span');
+    gn.textContent = phase.name;
+    const gc = document.createElement('span');
+    gc.className = 'step-group-count';
+    gc.textContent = phaseCountText(phase, phaseSteps);
+    gs.append(gn, gc);
     const list = document.createElement('ol');
     list.className = 'step-group-list';
-    for (const step of phaseSteps) list.append(stepDetail(step));
-    group.append(groupSummary, list);
-    const item = document.createElement('li');
-    item.append(group);
-    steps.append(item);
+    for (const s of phaseSteps) list.append(stepDetail(s));
+    group.append(gs, list);
+    const li = document.createElement('li');
+    li.append(group);
+    stepsEl.append(li);
   }
-}
-
-/** Fetch only the delivery timeline (via /api/assets) so the overview shot strip has real durations without opening the assets tab. */
-async function loadTimeline(epoch) {
-  try {
-    const body = await api('/api/assets');
-    if (epoch !== undefined && epoch !== pageEpoch) return;
-    const view = organizeAssets(body.assets ?? [], body.context || {});
-    const shotStage = view.stages.find(stage => stage.id === 'shots');
-    mediaTimeline = shotStage?.groups?.[0]?.timeline ?? null;
-    renderProgressTimeline();
-  } catch { /* keep whatever timeline the status already drew */ }
+  renderQuickPrompts();
 }
 
 function renderNext(next) {
@@ -519,677 +646,1622 @@ function renderNext(next) {
     : nextLabels[next?.code] ?? '在 MiniMax Code 对话中新建或打开项目后查看当前任务。';
   $('nextHint').textContent = next?.ticket
     ? '在对话里把这张工单交给 Agent 继续处理。'
-    : (nextHints[next?.code] ?? '需要做什么，都可以在对话里说。');
+    : (nextHints[next?.code] ?? '需要做什么，都可以直接发给对话里的 Agent。');
   $('nextDetail').hidden = !next?.ticket;
   $('nextRaw').textContent = next?.ticket ? JSON.stringify(next.ticket, null, 2) : '';
+  renderQuickPrompts();
 }
 
-async function loadView() {
-  if (!projectDir) {
-    showScriptMessage('在 MiniMax Code 对话中创建或打开项目后查看导演稿。');
-    $('media').textContent = '在 MiniMax Code 对话中创建或打开项目后查看素材。';
-  } else if (selectedView === 'script') await loadScript();
-  else if (selectedView === 'assets') await loadMedia();
+// ======================== Structured Shot Script Parser (Zero-Squish, Zero-Scroll!) ========================
+
+function parseShotReview(reviewText) {
+  const text = String(reviewText ?? '');
+  const lines = text.split(/\r?\n/);
+  const beats = [];
+  const checks = [];
+
+  // Parse Markdown tables inside review (typically: 时间段 | 景别/运镜 | 画面动作 | 台词/旁白)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith('|') || !line.includes('|')) continue;
+    const sep = (lines[i + 1] ?? '').trim();
+    if (!/^\|?[\s:|-]+\|[\s:|-]*$/.test(sep)) continue;
+    const headers = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map(h => stripMdInline(h));
+    i += 2;
+    while (i < lines.length && lines[i].trim().startsWith('|')) {
+      const cells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => stripMdInline(c));
+      if (cells.some(Boolean)) {
+        const beat = { time: '', camera: '', action: '', dialogue: '', extras: [] };
+        headers.forEach((h, idx) => {
+          const val = cells[idx] ?? '';
+          if (!val || val === '—' || val === '-' || val === '无') return;
+          if (/时间|时长|节拍/.test(h)) beat.time = val;
+          else if (/景别|运镜|镜头|构图|视角/.test(h)) beat.camera = val;
+          else if (/画面|动作|内容|视觉|演什么/.test(h)) beat.action = val;
+          else if (/台词|旁白|对白|口播|解说|语音/.test(h)) beat.dialogue = val;
+          else beat.extras.push({ label: h, value: val });
+        });
+        beats.push(beat);
+      }
+      i++;
+    }
+    i--;
+  }
+
+  // Parse checklist items, filtering out empty placeholder items like "（未提供验收项）"
+  for (const line of lines) {
+    const m = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/.exec(line);
+    if (m) {
+      const itemText = stripMdInline(m[2]);
+      if (itemText && !/^[（(]?未提供验收项[）)]?$|^暂无$|^无$/.test(itemText)) {
+        checks.push({ done: m[1].toLowerCase() === 'x', text: itemText });
+      }
+    }
+  }
+
+  const dialogueList = beats.map(b => b.dialogue).filter(Boolean);
+  let dialogue = dialogueList.join(' ');
+  // Fallback ONLY inside review text (never inside technical details like voice_octopus!)
+  if (!dialogue && !beats.length) {
+    const m = /(?:台词|旁白|对白|口播|解说词)[^：\n]*[：:]\s*[「“"']?([^\n」”"']{4,220})[」”"']?/.exec(text);
+    if (m && m[1] && !/^[a-z0-9_-]+$/i.test(m[1].trim())) dialogue = stripMdInline(m[1]);
+  }
+  return { beats, checks, dialogue };
 }
 
-function renderEmptyProject(settings) {
-  lastStatus = null;
-  $('budget').textContent = '在 MiniMax Code 对话中创建或打开项目后显示进度';
-  $('journey').hidden = true;
-  $('journeyPhases').replaceChildren();
-  $('journeyShot').replaceChildren();
-  $('journeyShot').hidden = true;
-  $('journeyNow').replaceChildren();
-  $('steps').replaceChildren();
-  $('progressWrap').hidden = true;
-  $('progressFill').style.width = '0%';
-  $('progressPercent').textContent = '';
-  $('progressCount').textContent = '';
-  $('allSteps').hidden = true;
-  $('currentStage').textContent = '等待项目';
-  renderNext(null);
+function detectShotEngine(scriptShot, asset) {
+  const hay = [
+    scriptShot?.review, scriptShot?.details, scriptShot?.label,
+    asset?.localPath, asset?.id, asset?.metadata?.engine, asset?.metadata?.provider,
+  ].filter(Boolean).join(' ').toLowerCase();
+  if (/(hyperframes|代码|code_video|code_render|motion|remotion|manim|h4|html|svg|chart|data-card|引擎：\s*code)/.test(hay)) {
+    return 'code';
+  }
+  return 'ai';
 }
 
-async function refresh(epoch = pageEpoch) {
+function cleanShotTitle(scriptShot, step, shotId) {
+  if (scriptShot?.label) {
+    const parts = scriptShot.label.split('·').map(s => s.trim()).filter(Boolean);
+    if (parts.length >= 2 && parts[1] && parts[1] !== shotId) return parts[1];
+  }
+  if (step?.title) {
+    const cleaned = String(step.title).replace(/^镜头\s*/i, '').replace(shotId, '').replace(/^[\s·:-]+/, '').trim();
+    if (cleaned) return cleaned;
+  }
+  return '镜头 ' + shotId;
+}
+
+function buildExcerpt(parsed, scriptShot) {
+  if (parsed.beats.length) {
+    const parts = [parsed.beats[0].action, parsed.beats[0].camera].filter(Boolean);
+    if (parts.length) {
+      const joined = parts.join(' · ');
+      return joined.length > 96 ? joined.slice(0, 96) + '…' : joined;
+    }
+  }
+  const raw = stripMdInline(String(scriptShot?.review || '').replace(/^#{1,6}\s+.*$/gm, ''));
+  return raw ? (raw.length > 96 ? raw.slice(0, 96) + '…' : raw) : '点击查看这一镜详细剧本';
+}
+
+// ======================== Unified Shot, Timeline & Master Model ========================
+
+function rebuildUnifiedModel() {
+  const shotStage = assetsView?.stages?.find(s => s.id === 'shots');
+  const currentShotItems = shotStage?.groups?.find(g => g.id === 'current')?.items ?? [];
+  mediaTimeline = shotStage?.groups?.find(g => g.id === 'current')?.timeline ?? null;
+
+  const masterStage = assetsView?.stages?.find(s => s.id === 'masters');
+  currentMasterItem = masterStage?.groups?.[0]?.items?.[0] ?? null;
+
+  const assetByShot = new Map(currentShotItems.map(item => [item.shotId, item]));
+  const timelineByShot = new Map((mediaTimeline?.segments ?? []).map(seg => [seg.shotId, seg]));
+  const scriptByShot = new Map((directorScript?.shots ?? []).map(s => [s.id, s]));
+  const stepByShot = new Map((lastStatus?.stepsSnapshot ?? []).filter(isShotStep).map(s => [s.shotId, s]));
+
+  const orderedIds = [];
+  const pushId = id => { if (id && !orderedIds.includes(id)) orderedIds.push(id); };
+  for (const seg of mediaTimeline?.segments ?? []) pushId(seg.shotId);
+  for (const s of directorScript?.shots ?? []) pushId(s.id);
+  for (const item of currentShotItems) pushId(item.shotId);
+  for (const s of (lastStatus?.stepsSnapshot ?? []).filter(isShotStep)) pushId(s.shotId);
+
+  unifiedShots = orderedIds.map((id, idx) => {
+    const assetItem = assetByShot.get(id) ?? null;
+    const seg = timelineByShot.get(id) ?? null;
+    const scriptShot = scriptByShot.get(id) ?? null;
+    const step = stepByShot.get(id) ?? null;
+    const labelDurMatch = /(\d+(?:\.\d+)?)\s*秒/.exec(scriptShot?.label ?? '');
+    const durationSec = Number(seg?.durationSec ?? assetItem?.asset?.metadata?.duration ?? labelDurMatch?.[1] ?? 0) || 0;
+    const status = step?.status ?? (assetItem ? 'done' : 'pending');
+    const parsed = parseShotReview(scriptShot?.review);
+    const sceneMatch = /^\*\*场次\*\*[：:]\s*(.+)$/m.exec(scriptShot?.details ?? '');
+    const scene = sceneMatch ? stripMdInline(sceneMatch[1]) : '';
+    return {
+      id,
+      index: idx + 1,
+      title: cleanShotTitle(scriptShot, step, id),
+      scene,
+      durationSec,
+      status,
+      assetItem,
+      asset: assetItem?.asset ?? null,
+      scriptShot,
+      parsed,
+      engine: detectShotEngine(scriptShot, assetItem?.asset),
+      dialogue: parsed.dialogue,
+      excerpt: buildExcerpt(parsed, scriptShot),
+    };
+  });
+
+  // Build proportional film timeline model
+  let cursor = 0;
+  const segments = unifiedShots.map(shot => {
+    const seg = timelineByShot.get(shot.id);
+    const dur = shot.durationSec > 0 ? shot.durationSec : 5;
+    const startSec = Number.isFinite(seg?.startSec) ? Number(seg.startSec) : cursor;
+    const endSec = startSec + dur;
+    cursor = Math.max(cursor, endSec);
+    return {
+      shotId: shot.id,
+      title: shot.title,
+      engine: shot.engine,
+      status: shot.status,
+      startSec,
+      endSec,
+      durationSec: dur,
+    };
+  });
+  const totalSec = Math.max(
+    Number(mediaTimeline?.totalSec) || 0,
+    Number(currentMasterItem?.asset?.metadata?.duration) || 0,
+    cursor
+  );
+  timelineModel = { segments, totalSec };
+
+  // Validate selectedFilmId
+  const hasMaster = Boolean(currentMasterItem);
+  if (selectedFilmId === '__master__' && !hasMaster && unifiedShots.length) {
+    selectedFilmId = lastStatus?.active_shot_id && unifiedShots.some(s => s.id === lastStatus.active_shot_id)
+      ? lastStatus.active_shot_id
+      : unifiedShots[0].id;
+  } else if (selectedFilmId !== '__master__' && !unifiedShots.some(s => s.id === selectedFilmId)) {
+    selectedFilmId = hasMaster ? '__master__' : (unifiedShots[0]?.id ?? '__master__');
+  }
+}
+
+function getVisibleFilmShots(filter = filmFilter) {
+  if (filter === 'all') return unifiedShots;
+  return unifiedShots.filter(shot => shot.engine === filter);
+}
+
+function activeScriptShotId() {
+  if (selectedFilmId && selectedFilmId !== '__master__') return selectedFilmId;
+  if (masterActiveShotId && unifiedShots.some(s => s.id === masterActiveShotId)) return masterActiveShotId;
+  return unifiedShots[0]?.id ?? null;
+}
+
+// ======================== Pure Continuous Cinema Time Scrubber ========================
+
+function timelineTickStep(totalSec) {
+  if (totalSec <= 30) return 5;
+  if (totalSec <= 90) return 15;
+  if (totalSec <= 260) return 30;
+  return 60;
+}
+
+function findShotSegmentAt(timeSec) {
+  const { segments } = timelineModel;
+  if (!segments.length) return null;
+  return segments.find(s => timeSec >= s.startSec && timeSec < s.endSec)
+    ?? (timeSec <= 0 ? segments[0] : segments.at(-1));
+}
+
+function syncFilmstripPlayingHighlight(shotId, { scroll = false } = {}) {
+  const strip = $('filmstrip');
+  if (!strip) return;
+  for (const card of strip.querySelectorAll('.film-card[data-select-film]')) {
+    const id = card.dataset.selectFilm;
+    const isPlaying = selectedFilmId === '__master__' && id !== '__master__' && id === shotId;
+    card.classList.toggle('is-playing-shot', isPlaying);
+    if (isPlaying && scroll && dockTab === 'filmstrip') {
+      card.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
+  }
+}
+
+function renderFilmTimeline() {
+  const wrap = $('filmTimelineWrap');
+  const ruler = $('timelineRuler');
+  const notches = $('timelineNotches');
+  const track = $('timelineTrack');
+  if (!wrap || !ruler || !notches || !track) return;
+
+  const { segments, totalSec } = timelineModel;
+  if (totalSec <= 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  track.setAttribute('aria-valuemax', String(Math.round(totalSec)));
+
+  $('timelineCaption').textContent = '时间轴 · 总长 ' + formatClock(totalSec) + '（可点击或拖拽到任意时间点）';
+
+  // Clean time ruler ticks (pure time, zero shot-id crowding!)
+  ruler.replaceChildren();
+  const step = timelineTickStep(totalSec);
+  for (let t = 0; t <= totalSec; t += step) {
+    const tick = document.createElement('span');
+    tick.className = 'timeline-tick';
+    tick.style.left = (Math.min(t, totalSec) / totalSec * 100) + '%';
+    tick.textContent = formatClock(t);
+    ruler.append(tick);
+  }
+  if (totalSec % step > step * 0.25) {
+    const endTick = document.createElement('span');
+    endTick.className = 'timeline-tick';
+    endTick.style.left = '100%';
+    endTick.textContent = formatClock(totalSec);
+    ruler.append(endTick);
+  }
+
+  // Subtle 1px hairline cut notches between shots (scales cleanly even to 100+ shots!)
+  notches.replaceChildren();
+  for (let i = 1; i < segments.length; i++) {
+    const pct = Math.min(100, Math.max(0, segments[i].startSec / totalSec * 100));
+    const n = document.createElement('span');
+    n.className = 'timeline-notch';
+    n.style.left = pct + '%';
+    notches.append(n);
+  }
+
+  updateTimelinePlayheadUI();
+}
+
+function updateTimelinePlayheadUI(currentTimeSec = null, { scrollFilmstrip = false } = {}) {
+  const playhead = $('timelinePlayhead');
+  const fill = $('timelineFill');
+  const band = $('timelineShotBand');
+  const readout = $('timelineReadout');
+  const copyBtn = $('copyTimecodeBtn');
+  const track = $('timelineTrack');
+  const { segments, totalSec } = timelineModel;
+  if (!playhead || !fill || !readout || !totalSec) return;
+
+  let t = currentTimeSec;
+  if (t === null) {
+    if (selectedFilmId !== '__master__') {
+      const seg = segments.find(s => s.shotId === selectedFilmId);
+      t = seg ? seg.startSec : 0;
+    } else {
+      t = currentTimelineSec || 0;
+    }
+  }
+  const clamped = Math.min(Math.max(0, t), totalSec);
+  currentTimelineSec = clamped;
+  const pct = (clamped / totalSec * 100);
+
+  playhead.hidden = false;
+  playhead.style.left = pct + '%';
+  fill.style.width = pct + '%';
+  if (track) track.setAttribute('aria-valuenow', String(Math.round(clamped)));
+
+  const hit = selectedFilmId === '__master__'
+    ? findShotSegmentAt(clamped)
+    : (segments.find(s => s.shotId === selectedFilmId) ?? findShotSegmentAt(clamped));
+
+  // Highlight active shot span quietly on the rail
+  if (band && hit) {
+    band.hidden = false;
+    band.style.left = (Math.min(100, Math.max(0, hit.startSec / totalSec * 100))) + '%';
+    band.style.width = (Math.max(0.5, hit.durationSec / totalSec * 100)) + '%';
+  } else if (band) {
+    band.hidden = true;
+  }
+
+  const activeId = hit?.shotId ?? null;
+  if (selectedFilmId === '__master__' && activeId && activeId !== masterActiveShotId) {
+    masterActiveShotId = activeId;
+    syncFilmstripPlayingHighlight(activeId, { scroll: scrollFilmstrip });
+    if (scriptChapter === 'full_script') syncFullScriptActiveHighlight(activeId, { scroll: true });
+    else if (scriptChapter === 'shot') renderScriptPanel();
+  } else if (selectedFilmId === '__master__') {
+    syncFilmstripPlayingHighlight(activeId, { scroll: scrollFilmstrip });
+    if (scriptChapter === 'full_script') syncFullScriptActiveHighlight(activeId, { scroll: false });
+  }
+
+  const timeStr = formatClock(clamped);
+  readout.textContent = timeStr + ' / ' + formatClock(totalSec) + (activeId ? ' · ' + activeId : '');
+  if (copyBtn) {
+    copyBtn.dataset.copyPrompt = activeId
+      ? '视频在 ' + timeStr + '（镜头 ' + activeId + '）处，帮我修改一下：'
+      : '视频在 ' + timeStr + ' 处，帮我修改一下：';
+  }
+}
+
+function scrubTimelineTo(targetSec, { commit = true } = {}) {
+  const { totalSec } = timelineModel;
+  if (!totalSec) return;
+  const clamped = Math.min(Math.max(0, targetSec), totalSec);
+  const hit = findShotSegmentAt(clamped);
+
+  if (stageOverrideAsset) {
+    stageOverrideAsset = null;
+    renderStage(true);
+    renderMergedDock();
+  }
+
+  // Master playback: seek to ANY exact second directly!
+  if (selectedFilmId === '__master__' && currentMasterItem?.asset) {
+    const video = $('viewerStage')?.querySelector('video');
+    if (video && Number.isFinite(clamped)) {
+      video.currentTime = clamped;
+    }
+    updateTimelinePlayheadUI(clamped, { scrollFilmstrip: commit });
+    return;
+  }
+
+  // Single-shot mode: seek inside current shot OR jump smoothly to the shot covering targetSec
+  if (hit) {
+    const offset = Math.max(0, Math.min(hit.durationSec, clamped - hit.startSec));
+    if (selectedFilmId === hit.shotId) {
+      const video = $('viewerStage')?.querySelector('video');
+      if (video) video.currentTime = offset;
+      updateTimelinePlayheadUI(clamped);
+    } else if (commit) {
+      pendingShotSeekSec = offset;
+      selectFilmItem(hit.shotId, { scrollIntoView: true, switchToFilmstrip: true });
+      updateTimelinePlayheadUI(clamped);
+    } else {
+      updateTimelinePlayheadUI(clamped);
+    }
+  }
+}
+
+function bindStageVideoToTimeline(video, mode, shotId = null) {
+  if (!video) return;
+  const seg = shotId ? timelineModel.segments.find(s => s.shotId === shotId) : null;
+  if (mode === 'shot' && pendingShotSeekSec !== null) {
+    const seekTarget = pendingShotSeekSec;
+    pendingShotSeekSec = null;
+    const applySeek = () => {
+      if (Number.isFinite(seekTarget)) video.currentTime = seekTarget;
+    };
+    if (video.readyState >= 1) applySeek();
+    else video.addEventListener('loadedmetadata', applySeek, { once: true });
+  }
+  const sync = () => {
+    if (timelineScrubbing || !Number.isFinite(video.currentTime)) return;
+    if (mode === 'master') updateTimelinePlayheadUI(video.currentTime);
+    else if (seg) updateTimelinePlayheadUI(seg.startSec + Math.min(video.currentTime, seg.durationSec));
+  };
+  video.addEventListener('timeupdate', sync);
+  video.addEventListener('seeked', sync);
+  video.addEventListener('play', sync);
+  video.addEventListener('pause', sync);
+  sync();
+}
+
+// ======================== Merged Bottom Dock (Filmstrip + Anchors + Audio + History) ========================
+
+function collectDockAssets() {
+  const refStage = assetsView?.stages?.find(s => s.id === 'references');
+  const audioStage = assetsView?.stages?.find(s => s.id === 'audio');
+  const shotStage = assetsView?.stages?.find(s => s.id === 'shots');
+  const masterStage = assetsView?.stages?.find(s => s.id === 'masters');
+
+  const references = refStage?.groups?.flatMap(g => g.items ?? []) ?? [];
+  const audioVoices = (audioStage?.groups?.find(g => g.id === 'voices')?.items ?? []).map(item => ({ ...item, _audioGroup: 'voices' }));
+  const audioMusic = (audioStage?.groups?.find(g => g.id === 'music')?.items ?? []).map(item => ({ ...item, _audioGroup: 'music' }));
+  const audioSubs = (audioStage?.groups?.find(g => g.id === 'subtitles')?.items ?? []).map(item => ({ ...item, _audioGroup: 'subtitles' }));
+  const audioAll = [...audioVoices, ...audioMusic, ...audioSubs];
+
+  const historyItems = [
+    ...(masterStage?.history?.items ?? []).map(item => ({ ...item, _tag: '历史成片', _histGroup: 'master' })),
+    ...(shotStage?.history?.items ?? []).map(item => ({ ...item, _tag: '历史渲染', _histGroup: 'shot' })),
+    ...(audioStage?.history?.items ?? []).map(item => ({ ...item, _tag: '历史音频', _histGroup: 'audio' })),
+  ];
+  return { references, audioAll, audioVoices, audioMusic, audioSubs, historyItems };
+}
+
+function ensureThumbObserver() {
+  if (thumbObserver || typeof IntersectionObserver !== 'function') return thumbObserver;
+  thumbObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const vid = entry.target;
+      if (vid.dataset.lazySrc && !vid.src) {
+        vid.src = vid.dataset.lazySrc;
+        vid.preload = 'metadata';
+        delete vid.dataset.lazySrc;
+      }
+      thumbObserver.unobserve(vid);
+    }
+  }, { root: $('filmstrip'), rootMargin: '140px' });
+  return thumbObserver;
+}
+
+function renderMergedDock() {
+  const { references, audioAll, historyItems } = collectDockAssets();
+  const filmCount = unifiedShots.length + (currentMasterItem ? 1 : 0);
+
+  const setCount = (id, n) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(n);
+    el.hidden = n <= 0;
+  };
+  setCount('dockCountFilm', filmCount);
+  setCount('dockCountRef', references.length);
+  setCount('dockCountAudio', audioAll.length);
+  setCount('dockCountHistory', historyItems.length);
+
+  const histTab = document.querySelector('[data-dock-tab="history"]');
+  if (histTab) histTab.hidden = historyItems.length === 0;
+  if (dockTab === 'history' && historyItems.length === 0) dockTab = 'filmstrip';
+
+  for (const btn of document.querySelectorAll('[data-dock-tab]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.dockTab === dockTab));
+  }
+
+  const isFilm = dockTab === 'filmstrip';
+  $('filmstrip').hidden = !isFilm;
+  $('filmstripControls').hidden = !isFilm;
+  $('audioControls').hidden = dockTab !== 'audio';
+  $('historyControls').hidden = dockTab !== 'history';
+  $('media').hidden = isFilm;
+
+  if (isFilm) {
+    renderFilmstrip();
+  } else {
+    renderDockMediaRail(dockTab, collectDockAssets());
+  }
+}
+
+function renderFilmstrip() {
+  const strip = $('filmstrip');
+  if (!strip) return;
+  if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
+  strip.replaceChildren();
+
+  const totalSec = timelineModel.totalSec;
+  const aiCount = unifiedShots.filter(s => s.engine === 'ai').length;
+  const codeCount = unifiedShots.filter(s => s.engine === 'code').length;
+
+  $('filmstripStats').textContent = '';
+
+  for (const btn of document.querySelectorAll('[data-film-filter]')) {
+    const f = btn.dataset.filmFilter;
+    btn.setAttribute('aria-pressed', String(f === filmFilter));
+    if (f === 'all') btn.textContent = '全部 ' + unifiedShots.length;
+    else if (f === 'ai') btn.textContent = 'AI ' + aiCount;
+    else if (f === 'code') btn.textContent = '代码 ' + codeCount;
+  }
+
+  const observer = ensureThumbObserver();
+
+  // Slot #1: ★ 完整成片
+  if (currentMasterItem || unifiedShots.length) {
+    const masterBtn = document.createElement('button');
+    masterBtn.type = 'button';
+    masterBtn.className = 'film-card is-master' + (selectedFilmId === '__master__' && !stageOverrideAsset ? ' is-selected' : '');
+    masterBtn.dataset.selectFilm = '__master__';
+    masterBtn.setAttribute('role', 'option');
+    masterBtn.setAttribute('aria-selected', String(selectedFilmId === '__master__'));
+
+    const thumb = document.createElement('div');
+    thumb.className = 'film-thumb';
+    if (currentMasterItem?.asset) {
+      const vid = document.createElement('video');
+      vid.src = assetMediaSrc(currentMasterItem.asset) + '#t=1.2';
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      vid.tabIndex = -1;
+      thumb.append(vid);
+    } else {
+      const ph = document.createElement('span');
+      ph.className = 'film-thumb-placeholder';
+      ph.textContent = '★';
+      thumb.append(ph);
+    }
+    const idBadge = document.createElement('span');
+    idBadge.className = 'film-id-badge';
+    idBadge.textContent = '★ 完整成片';
+    thumb.append(idBadge);
+    const dur = formatDuration(currentMasterItem?.asset?.metadata?.duration || totalSec);
+    if (dur) {
+      const durBadge = document.createElement('span');
+      durBadge.className = 'film-dur-badge';
+      durBadge.textContent = dur;
+      thumb.append(durBadge);
+    }
+
+    const title = document.createElement('div');
+    title.className = 'film-card-title';
+    title.textContent = currentMasterItem ? '全片成片预览' : '成片待合成';
+
+    const foot = document.createElement('div');
+    foot.className = 'film-card-foot';
+    const meta = currentMasterItem?.asset?.metadata || {};
+    foot.innerHTML = '<span>' + (meta.width && meta.height ? meta.width + '×' + meta.height : '总成片') + '</span>'
+      + '<span>' + (currentMasterItem ? '可播放' : '制作中') + '</span>';
+
+    const bar = document.createElement('div');
+    bar.className = 'film-status-bar ' + (currentMasterItem ? 'is-done' : 'is-in_progress');
+
+    masterBtn.append(thumb, title, foot, bar);
+    strip.append(masterBtn);
+  }
+
+  // Slots #2..N: Shots with real frame thumbnails!
+  const visibleShots = getVisibleFilmShots(filmFilter);
+  if (!visibleShots.length && !currentMasterItem) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.style.padding = '16px 8px';
+    empty.textContent = '当前还没有分镜，生成剧本后将在这里展示完整故事板胶片带。';
+    strip.append(empty);
+    return;
+  }
+
+  for (const shot of visibleShots) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isPlayingShot = selectedFilmId === '__master__' && !stageOverrideAsset && masterActiveShotId === shot.id;
+    btn.className = 'film-card'
+      + (selectedFilmId === shot.id && !stageOverrideAsset ? ' is-selected' : '')
+      + (isPlayingShot ? ' is-playing-shot' : '');
+    btn.dataset.selectFilm = shot.id;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(selectedFilmId === shot.id));
+
+    const thumb = document.createElement('div');
+    thumb.className = 'film-thumb';
+    if (shot.asset) {
+      const vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.tabIndex = -1;
+      const thumbUrl = assetMediaSrc(shot.asset) + '#t=0.6';
+      if (observer) {
+        vid.dataset.lazySrc = thumbUrl;
+        observer.observe(vid);
+      } else {
+        vid.src = thumbUrl;
+        vid.preload = 'metadata';
+      }
+      thumb.append(vid);
+    } else {
+      const ph = document.createElement('span');
+      ph.className = 'film-thumb-placeholder';
+      ph.textContent = shot.id;
+      thumb.append(ph);
+    }
+    const idBadge = document.createElement('span');
+    idBadge.className = 'film-id-badge';
+    idBadge.textContent = shot.id;
+    thumb.append(idBadge);
+    if (shot.durationSec) {
+      const durBadge = document.createElement('span');
+      durBadge.className = 'film-dur-badge';
+      durBadge.textContent = formatDuration(shot.durationSec);
+      thumb.append(durBadge);
+    }
+
+    const title = document.createElement('div');
+    title.className = 'film-card-title';
+    title.textContent = shot.title;
+    title.title = shot.id + ' · ' + shot.title;
+
+    const foot = document.createElement('div');
+    foot.className = 'film-card-foot';
+    const typeSpan = document.createElement('span');
+    typeSpan.textContent = shot.engine === 'code' ? '代码动效' : 'AI 实拍';
+    const statusSpan = document.createElement('span');
+    statusSpan.textContent = statusLabels[shot.status] ?? shot.status;
+    foot.append(typeSpan, statusSpan);
+
+    const bar = document.createElement('div');
+    bar.className = 'film-status-bar is-' + shot.status;
+
+    btn.append(thumb, title, foot, bar);
+    strip.append(btn);
+  }
+}
+
+function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusic, audioSubs, historyItems }) {
+  const rail = $('media');
+  if (!rail) return;
+  rail.replaceChildren();
+
+  if (tab === 'references') {
+    $('filmstripStats').textContent = references.length ? '点击任意定妆/参考图即可在上方大屏高清查看' : '暂无定妆图';
+    if (!references.length) {
+      rail.innerHTML = '<div class="muted" style="padding:18px 8px;">当前项目还没有定妆或参考图片。</div>';
+      return;
+    }
+    for (const item of references) {
+      const asset = item.asset;
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'dock-asset-card' + (stageOverrideAsset?.asset?.id === asset.id ? ' is-active' : '');
+      card.dataset.previewAssetId = asset.id;
+      card.dataset.previewKind = 'image';
+      card.dataset.previewTitle = asset.id;
+
+      const thumb = document.createElement('div');
+      thumb.className = 'dock-asset-thumb';
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.src = assetMediaSrc(asset);
+      img.alt = asset.id;
+      thumb.append(img);
+
+      const title = document.createElement('div');
+      title.className = 'film-card-title';
+      title.textContent = asset.id;
+      const sub = document.createElement('div');
+      sub.className = 'film-card-foot';
+      sub.textContent = assetBaseName(asset.localPath);
+
+      card.append(thumb, title, sub);
+      rail.append(card);
+    }
+    return;
+  }
+
+  if (tab === 'audio') {
+    $('filmstripStats').textContent = '';
+    const counts = { all: audioAll.length, voices: audioVoices.length, music: audioMusic.length, subtitles: audioSubs.length };
+    if (audioFilter !== 'all' && !counts[audioFilter]) audioFilter = 'all';
+    for (const btn of document.querySelectorAll('[data-audio-filter]')) {
+      const f = btn.dataset.audioFilter;
+      btn.setAttribute('aria-pressed', String(f === audioFilter));
+      btn.hidden = f !== 'all' && !counts[f];
+      if (f === 'all') btn.textContent = '全部 ' + counts.all;
+      else if (f === 'voices') btn.textContent = '配音 ' + counts.voices;
+      else if (f === 'music') btn.textContent = '配乐 ' + counts.music;
+      else if (f === 'subtitles') btn.textContent = '字幕 ' + counts.subtitles;
+    }
+    const visibleAudio = audioFilter === 'all' ? audioAll : audioAll.filter(item => item._audioGroup === audioFilter);
+    if (!visibleAudio.length) {
+      rail.innerHTML = '<div class="muted" style="padding:18px 8px;">当前分类下没有配音、配乐或字幕素材。</div>';
+      return;
+    }
+    for (const item of visibleAudio) {
+      const asset = item.asset;
+      const isSubtitle = String(asset.kind ?? '').toLowerCase() === 'subtitle';
+      const isMusic = item._audioGroup === 'music';
+      const shotMatch = /(?:tts|voice|shot)[-_](s\d+|shot[_-]?\d+)/i.exec(asset.id + ' ' + asset.localPath);
+      const linkedShotId = shotMatch?.[1] ?? '';
+
+      let roleLabel = isSubtitle ? '字幕' : isMusic ? '配乐' : '配音';
+      if (/dialogue/i.test(asset.id)) roleLabel = '全片对白';
+      else if (/mix/i.test(asset.id)) roleLabel = '全片混音';
+
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'dock-asset-card' + (stageOverrideAsset?.asset?.id === asset.id ? ' is-active' : '');
+      card.dataset.previewAssetId = asset.id;
+      card.dataset.previewKind = isSubtitle ? 'file' : 'audio';
+      card.dataset.previewTitle = linkedShotId ? (linkedShotId + ' · ' + roleLabel) : (roleLabel + ' · ' + asset.id);
+      if (linkedShotId) card.dataset.previewShotId = linkedShotId;
+
+      const thumb = document.createElement('div');
+      thumb.className = 'dock-asset-thumb ' + (isMusic ? 'is-music' : 'is-audio');
+      const wave = document.createElement('span');
+      wave.className = 'dock-audio-wave';
+      wave.setAttribute('aria-hidden', 'true');
+      const heights = isSubtitle ? [8, 8, 8, 8] : isMusic ? [10, 20, 14, 22, 12] : [8, 18, 22, 12, 16];
+      for (const h of heights) {
+        const bar = document.createElement('i');
+        bar.style.height = h + 'px';
+        wave.append(bar);
+      }
+      thumb.append(wave);
+
+      const badge = document.createElement('span');
+      badge.className = 'film-id-badge';
+      badge.textContent = linkedShotId || roleLabel;
+      thumb.append(badge);
+      if (item.subtitle) {
+        const subBadge = document.createElement('span');
+        subBadge.className = 'film-dur-badge';
+        subBadge.textContent = '含字幕';
+        thumb.append(subBadge);
+      }
+
+      const title = document.createElement('div');
+      title.className = 'film-card-title';
+      title.textContent = linkedShotId ? (linkedShotId + ' ' + roleLabel) : roleLabel;
+      title.title = asset.id;
+
+      const foot = document.createElement('div');
+      foot.className = 'film-card-foot';
+      foot.textContent = assetBaseName(asset.localPath);
+
+      card.append(thumb, title, foot);
+      rail.append(card);
+    }
+    return;
+  }
+
+  if (tab === 'history') {
+    $('filmstripStats').textContent = '';
+    const counts = {
+      all: historyItems.length,
+      master: historyItems.filter(i => i._histGroup === 'master').length,
+      shot: historyItems.filter(i => i._histGroup === 'shot').length,
+      audio: historyItems.filter(i => i._histGroup === 'audio').length,
+    };
+    if (historyFilter !== 'all' && !counts[historyFilter]) historyFilter = 'all';
+    for (const btn of document.querySelectorAll('[data-history-filter]')) {
+      const f = btn.dataset.historyFilter;
+      btn.setAttribute('aria-pressed', String(f === historyFilter));
+      btn.hidden = f !== 'all' && !counts[f];
+      if (f === 'all') btn.textContent = '全部 ' + counts.all;
+      else if (f === 'master') btn.textContent = '成片 ' + counts.master;
+      else if (f === 'shot') btn.textContent = '镜头 ' + counts.shot;
+      else if (f === 'audio') btn.textContent = '音频 ' + counts.audio;
+    }
+    const visibleHistory = historyFilter === 'all' ? historyItems : historyItems.filter(i => i._histGroup === historyFilter);
+    for (const item of visibleHistory) {
+      const asset = item.asset;
+      const { type } = classifyAsset(asset);
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'dock-asset-card' + (stageOverrideAsset?.asset?.id === asset.id ? ' is-active' : '');
+      card.dataset.previewAssetId = asset.id;
+      card.dataset.previewKind = type;
+      card.dataset.previewTitle = item.shotId ? ('历史 · ' + item.shotId + ' #' + item.attempt) : ('历史 · ' + asset.id);
+
+      const thumb = document.createElement('div');
+      thumb.className = 'dock-asset-thumb';
+      if (type === 'video') {
+        const vid = document.createElement('video');
+        vid.src = assetMediaSrc(asset) + '#t=0.5';
+        vid.muted = true;
+        vid.preload = 'none';
+        card.addEventListener('mouseenter', () => { if (vid.preload === 'none') vid.preload = 'metadata'; }, { once: true });
+        thumb.append(vid);
+      } else if (type === 'image') {
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.src = assetMediaSrc(asset);
+        thumb.append(img);
+      } else {
+        const ph = document.createElement('span');
+        ph.className = 'film-thumb-placeholder';
+        ph.textContent = type === 'audio' ? '♪' : 'FILE';
+        thumb.append(ph);
+      }
+      const badge = document.createElement('span');
+      badge.className = 'film-id-badge';
+      badge.textContent = item._tag || '历史';
+      thumb.append(badge);
+
+      const title = document.createElement('div');
+      title.className = 'film-card-title';
+      title.textContent = item.renderId || asset.id;
+      const sub = document.createElement('div');
+      sub.className = 'film-card-foot';
+      sub.textContent = assetBaseName(asset.localPath);
+
+      card.append(thumb, title, sub);
+      rail.append(card);
+    }
+  }
+}
+
+function findAssetById(assetId) {
+  if (!assetsView) return null;
+  for (const stage of assetsView.stages ?? []) {
+    for (const g of stage.groups ?? []) {
+      for (const item of g.items ?? []) {
+        if (item.asset?.id === assetId) return item.asset;
+      }
+    }
+    for (const item of stage.history?.items ?? []) {
+      if (item.asset?.id === assetId) return item.asset;
+    }
+  }
+  return null;
+}
+
+// ======================== Left Visual Stage ========================
+
+function renderStage(force = false) {
+  const stageEl = $('viewerStage');
+  if (!stageEl) return;
+
+  if (stageOverrideAsset) {
+    const { kind, asset, title } = stageOverrideAsset;
+    $('stageBackToFilm').hidden = false;
+
+    const key = 'override:' + asset.id;
+    if (!force && renderedStageMediaKey === key) return;
+    renderedStageMediaKey = key;
+    stageEl.replaceChildren();
+
+    if (kind === 'image') {
+      const img = document.createElement('img');
+      img.src = assetMediaSrc(asset);
+      img.alt = title || asset.id;
+      stageEl.append(img);
+    } else if (kind === 'audio') {
+      const box = document.createElement('div');
+      box.className = 'stage-audio-box';
+      const icon = document.createElement('div');
+      icon.className = 'stage-empty-icon';
+      icon.textContent = '♪';
+      const h = document.createElement('strong');
+      h.textContent = title || asset.id;
+      const sub = document.createElement('span');
+      sub.style.fontSize = '12px';
+      sub.style.opacity = '0.72';
+      sub.textContent = assetBaseName(asset.localPath);
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.src = assetMediaSrc(asset);
+      box.append(icon, h, sub, audio);
+      stageEl.append(box);
+    } else if (kind === 'file') {
+      stageEl.append(buildStageEmpty('▤', title || asset.id, '字幕/数据文件：' + assetBaseName(asset.localPath)));
+    } else {
+      const vid = document.createElement('video');
+      vid.controls = true;
+      vid.preload = 'metadata';
+      vid.src = assetMediaSrc(asset);
+      stageEl.append(vid);
+    }
+    return;
+  }
+
+  $('stageBackToFilm').hidden = true;
+
+  if (selectedFilmId === '__master__') {
+    if (currentMasterItem?.asset) {
+      const asset = currentMasterItem.asset;
+      const key = 'master:' + asset.id;
+      if (!force && renderedStageMediaKey === key) return;
+      renderedStageMediaKey = key;
+      stageEl.replaceChildren();
+      const vid = document.createElement('video');
+      vid.controls = true;
+      vid.preload = 'metadata';
+      vid.src = assetMediaSrc(asset);
+      stageEl.append(vid);
+      bindStageVideoToTimeline(vid, 'master');
+    } else {
+      const key = 'master:empty';
+      if (!force && renderedStageMediaKey === key) return;
+      renderedStageMediaKey = key;
+      stageEl.replaceChildren(buildStageEmpty('★', '完整成片尚未渲染', '可先点击下方任意分镜预览，或复制话术让 Agent 继续推进。', '继续下一步制作，帮我推进到总剪辑合成成片。', '复制：继续推进'));
+    }
+    return;
+  }
+
+  const shot = unifiedShots.find(s => s.id === selectedFilmId);
+  if (!shot) {
+    const key = 'shot:none';
+    if (!force && renderedStageMediaKey === key) return;
+    renderedStageMediaKey = key;
+    stageEl.replaceChildren(buildStageEmpty('▶', '还没有可播放的画面', '在对话里让 Agent 推进制作后，镜头视频会自动出现在下方胶片带。'));
+    return;
+  }
+
+  if (shot.asset) {
+    const key = 'shot:' + shot.asset.id;
+    if (!force && renderedStageMediaKey === key) return;
+    renderedStageMediaKey = key;
+    stageEl.replaceChildren();
+    const vid = document.createElement('video');
+    vid.controls = true;
+    vid.preload = 'metadata';
+    vid.src = assetMediaSrc(shot.asset);
+    stageEl.append(vid);
+    bindStageVideoToTimeline(vid, 'shot', shot.id);
+  } else {
+    const key = 'shot-empty:' + shot.id;
+    if (!force && renderedStageMediaKey === key) return;
+    renderedStageMediaKey = key;
+    stageEl.replaceChildren(buildStageEmpty('🎬', '镜头 ' + shot.id + ' 暂未渲染画面', '当前状态：' + (statusLabels[shot.status] ?? shot.status) + '。右侧可以先阅读这一镜的剧本与台词。', '帮我继续生成镜头 ' + shot.id + '。', '复制：生成这一镜'));
+  }
+}
+
+function buildStageEmpty(icon, title, desc, copyText = '', btnLabel = '') {
+  const box = document.createElement('div');
+  box.className = 'stage-empty';
+  const ic = document.createElement('div');
+  ic.className = 'stage-empty-icon';
+  ic.textContent = icon;
+  const st = document.createElement('strong');
+  st.textContent = title;
+  const p = document.createElement('p');
+  p.textContent = desc;
+  box.append(ic, st, p);
+  if (copyText) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-primary btn-xs';
+    btn.dataset.copyPrompt = copyText;
+    btn.textContent = btnLabel || '复制话术';
+    box.append(btn);
+  }
+  return box;
+}
+
+// ======================== Dedicated Zero-Scroll Script Reader (Mode A) ========================
+
+// ======================== Decoupled Visual / Audio / Post Chapter Helpers ========================
+
+function splitH3Blocks(markdown) {
+  const raw = String(markdown ?? '').replace(/^##[ \t]+.+\r?\n*/m, '').trim();
+  if (!raw) return [];
+  const lines = raw.split(/\r?\n/);
+  const blocks = [];
+  let current = { title: '', lines: [] };
+  for (const line of lines) {
+    const m = /^###[ \t]+(.+?)\s*$/.exec(line);
+    if (m) {
+      if (current.title || current.lines.some(l => l.trim())) blocks.push({ title: current.title, body: current.lines.join('\n').trim() });
+      current = { title: m[1], lines: [] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  if (current.title || current.lines.some(l => l.trim())) blocks.push({ title: current.title, body: current.lines.join('\n').trim() });
+  return blocks;
+}
+
+/** Convert wide 5-column anchor tables (锚点 ID | 名称 | 描述 | 变体 | 需定妆) into clean zero-overflow bullet entries. */
+function simplifyAnchorTables(markdown) {
+  const lines = String(markdown ?? '').split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const sep = (lines[i + 1] ?? '').trim();
+    if (line.startsWith('|') && /^\|?[\s:|-]+\|[\s:|-]*$/.test(sep)) {
+      const headers = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map(h => stripMdInline(h));
+      const isAnchorTable = headers.some(h => /锚点/.test(h)) && headers.some(h => /描述|外貌|音色/.test(h));
+      if (isAnchorTable) {
+        i += 2;
+        while (i < lines.length && lines[i].trim().startsWith('|')) {
+          const cells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => stripMdInline(c));
+          const id = cells[0] || '';
+          const name = cells[1] || id;
+          const desc = cells[2] || '';
+          if (name || desc) out.push('- **' + name + '**' + (id && id !== name ? '（`' + id + '`）' : '') + '：' + desc);
+          i++;
+        }
+        i--;
+        continue;
+      }
+    }
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
+function buildDecoupledChapters(ch = {}) {
+  const visualParts = [];
+  const audioParts = [];
+  const postParts = [];
+
+  // 1. Split 二、视觉与音频总纲 into visual vs audio bullets
+  if (ch.visual) {
+    for (const block of splitH3Blocks(ch.visual)) {
+      if (/音频|配音|配乐|声音|声线|音色/.test(block.title) && !/画风|视觉/.test(block.title)) {
+        audioParts.push((block.title ? '### ' + block.title + '\n\n' : '') + block.body);
+      } else {
+        const keepVisual = [];
+        const movedAudio = [];
+        for (const line of block.body.split(/\r?\n/)) {
+          if (/^\s*[-*]\s+\*{0,2}(?:音频策略|配音策略|配乐策略|声音策略|音色策略)\*{0,2}[：:]/.test(line)) {
+            movedAudio.push(line);
+          } else {
+            keepVisual.push(line);
+          }
+        }
+        if (keepVisual.some(l => l.trim())) {
+          visualParts.push((block.title ? '### ' + block.title + '\n\n' : '') + keepVisual.join('\n').trim());
+        }
+        if (movedAudio.length) {
+          audioParts.push('### 音频策略\n\n' + movedAudio.join('\n'));
+        }
+      }
+    }
+  }
+
+  // 2. Split 三、实体锚点一览 into visual anchors (角色/场景/道具/排除) vs audio anchors (音色)
+  if (ch.anchors) {
+    for (const block of splitH3Blocks(ch.anchors)) {
+      const cleanBody = simplifyAnchorTables(block.body);
+      if (/音色|声线|配音|声音/.test(block.title)) {
+        audioParts.push('### ' + block.title + '\n\n' + cleanBody);
+      } else {
+        visualParts.push((block.title ? '### ' + block.title + '\n\n' : '') + cleanBody);
+      }
+    }
+  }
+
+  // 3. Split 五、后期音画 into audio (配音轨/配乐/音效) vs visual post (字幕/转场与母版)
+  if (ch.post) {
+    for (const block of splitH3Blocks(ch.post)) {
+      const trimmed = block.body.trim();
+      if (!trimmed || /^[（(]?无[）)]?$/.test(trimmed)) continue;
+      if (/配音|配乐|音效|混音|bgm|音频/i.test(block.title)) {
+        audioParts.push('### ' + block.title + '\n\n' + trimmed);
+      } else {
+        postParts.push((block.title ? '### ' + block.title + '\n\n' : '') + trimmed);
+      }
+    }
+  }
+
+  return {
+    summary: ch.summary ? ch.summary.replace(/^##[ \t]+.+\r?\n*/m, '').trim() : '',
+    visual: visualParts.join('\n\n').trim(),
+    audio: audioParts.join('\n\n').trim(),
+    post: postParts.join('\n\n').trim(),
+    notes: ch.notes ? ch.notes.replace(/^##[ \t]+.+\r?\n*/m, '').trim() : '',
+  };
+}
+
+function getAvailableChapters() {
+  const decoupled = buildDecoupledChapters(directorScript?.chapters ?? {});
+  const list = [];
+  if (unifiedShots.length) list.push({ key: 'full_script', label: '剧本' });
+  if (decoupled.summary) list.push({ key: 'summary', label: '概览' });
+  if (decoupled.visual) list.push({ key: 'visual', label: '视觉' });
+  if (decoupled.audio) list.push({ key: 'audio', label: '音频' });
+  list.push({ key: 'post', label: '后期' });
+  if (decoupled.notes) list.push({ key: 'notes', label: '意见' });
+  if (!list.length && directorScript?.full) list.push({ key: 'full', label: '全文' });
+  return list;
+}
+
+function parseSpeakerLine(text) {
+  const cleaned = String(text ?? '').trim();
+  const m = /^([^\s：:]{1,12})[：:]\s*(.+)$/.exec(cleaned);
+  if (m) return { speaker: m[1], line: m[2].trim() };
+  return { speaker: '', line: cleaned };
+}
+
+function syncFullScriptActiveHighlight(shotId, { scroll = false } = {}) {
+  const root = $('scriptDoc')?.querySelector('.screenplay-doc');
+  if (!root) return;
+  for (const el of root.querySelectorAll('.script-sentence')) {
+    const active = Boolean(shotId && el.dataset.scriptSeekShot === shotId);
+    el.classList.toggle('is-active', active);
+    if (active && scroll) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+}
+
+function renderFullFilmScript(doc) {
+  const root = document.createElement('article');
+  root.className = 'screenplay-doc';
+  const segByShot = new Map(timelineModel.segments.map(s => [s.shotId, s]));
+  const activeId = masterActiveShotId || unifiedShots[0]?.id || null;
+
+  // Group shots cleanly by consecutive Scene (场次), and merge consecutive lines by the same Speaker
+  let currentSceneName = null;
+  let currentSceneEl = null;
+  let currentSpeaker = null;
+  let currentParaEl = null;
+
+  const ensureScene = sceneName => {
+    if (currentSceneEl && sceneName === currentSceneName) return currentSceneEl;
+    currentSceneName = sceneName;
+    currentSpeaker = null;
+    currentParaEl = null;
+    const sec = document.createElement('section');
+    sec.className = 'screenplay-scene';
+    if (sceneName) {
+      const h = document.createElement('h4');
+      h.className = 'screenplay-scene-title';
+      h.textContent = sceneName;
+      sec.append(h);
+    }
+    root.append(sec);
+    currentSceneEl = sec;
+    return sec;
+  };
+
+  for (const shot of unifiedShots) {
+    const seg = segByShot.get(shot.id);
+    const startSec = seg?.startSec ?? 0;
+    const sceneEl = ensureScene(shot.scene || '');
+
+    if (shot.dialogue) {
+      const { speaker, line } = parseSpeakerLine(shot.dialogue);
+      if (!currentParaEl || speaker !== currentSpeaker) {
+        currentSpeaker = speaker;
+        const turn = document.createElement('div');
+        turn.className = 'screenplay-turn';
+        if (speaker) {
+          const sp = document.createElement('span');
+          sp.className = 'screenplay-speaker';
+          sp.textContent = speaker;
+          turn.append(sp);
+        }
+        const p = document.createElement('p');
+        p.className = 'screenplay-para';
+        turn.append(p);
+        sceneEl.append(turn);
+        currentParaEl = p;
+      } else {
+        currentParaEl.append(document.createTextNode(' '));
+      }
+      const span = document.createElement('span');
+      span.className = 'script-sentence' + (shot.id === activeId ? ' is-active' : '');
+      span.dataset.scriptSeekShot = shot.id;
+      span.dataset.scriptSeekSec = String(startSec);
+      span.title = formatClock(startSec) + ' · ' + shot.id + '（点击跳到这里）';
+      span.textContent = line;
+      currentParaEl.append(span);
+    } else if (shot.excerpt) {
+      currentSpeaker = null;
+      currentParaEl = null;
+      const p = document.createElement('p');
+      p.className = 'screenplay-para';
+      const span = document.createElement('span');
+      span.className = 'script-sentence screenplay-silent' + (shot.id === activeId ? ' is-active' : '');
+      span.dataset.scriptSeekShot = shot.id;
+      span.dataset.scriptSeekSec = String(startSec);
+      span.title = formatClock(startSec) + ' · ' + shot.id + '（点击跳到这里）';
+      span.textContent = '（画面：' + shot.excerpt + '）';
+      p.append(span);
+      sceneEl.append(p);
+    }
+  }
+  doc.replaceChildren(root);
+}
+
+function buildPostEnhanceSection() {
+  const allAssets = [];
+  for (const stage of assetsView?.stages ?? []) {
+    for (const g of stage.groups ?? []) for (const item of g.items ?? []) if (item.asset) allAssets.push(item.asset);
+    for (const item of stage.history?.items ?? []) if (item.asset) allAssets.push(item.asset);
+  }
+  const upscaledAssets = allAssets.filter(a => String(a.kind ?? '').toLowerCase() === 'upscaled');
+  const interpAssets = allAssets.filter(a => String(a.kind ?? '').toLowerCase() === 'interpolated');
+  const steps = lastStatus?.stepsSnapshot ?? [];
+  const upscaleSteps = steps.filter(s => ['upscale', 'upscale_shot'].includes(s.stage));
+  const interpSteps = steps.filter(s => ['interpolate', 'interpolate_master'].includes(s.stage));
+
+  const statusText = (assets, stList) => {
+    if (stList.some(s => s.status === 'in_progress')) return '进行中';
+    if (assets.length) return '已生成 ' + assets.length + ' 项';
+    if (stList.some(s => s.status === 'done')) return '已完成';
+    return '未启用（按需发起）';
+  };
+
+  const wrap = document.createElement('div');
+  wrap.className = 'beat-card';
+  wrap.style.marginTop = '8px';
+
+  const heading = document.createElement('h3');
+  heading.textContent = '超分与插帧（画质增强）';
+  heading.style.margin = '0 0 4px';
+  wrap.append(heading);
+
+  const uRow = document.createElement('div');
+  uRow.className = 'beat-block';
+  uRow.innerHTML = '<span class="beat-block-label">2K 超分：</span>' + statusText(upscaledAssets, upscaleSteps);
+  wrap.append(uRow);
+
+  const iRow = document.createElement('div');
+  iRow.className = 'beat-block';
+  iRow.innerHTML = '<span class="beat-block-label">帧率插帧：</span>' + statusText(interpAssets, interpSteps);
+  wrap.append(iRow);
+
+  const actions = document.createElement('div');
+  actions.style.display = 'flex';
+  actions.style.flexWrap = 'wrap';
+  actions.style.gap = '6px';
+  actions.style.marginTop = '6px';
+
+  const btnUpscale = document.createElement('button');
+  btnUpscale.type = 'button';
+  btnUpscale.className = 'btn btn-xs btn-soft';
+  btnUpscale.dataset.copyPrompt = '请帮我对当前项目的 AI 镜头做 2K 超分。';
+  btnUpscale.textContent = '复制：AI 镜头 2K 超分';
+
+  const btnInterp = document.createElement('button');
+  btnInterp.type = 'button';
+  btnInterp.className = 'btn btn-xs btn-soft';
+  btnInterp.dataset.copyPrompt = '请帮我对当前项目的完整成片做 ×2 插帧（提升流畅度）。';
+  btnInterp.textContent = '复制：成片 ×2 插帧';
+
+  const btnShotInterp = document.createElement('button');
+  btnShotInterp.type = 'button';
+  btnShotInterp.className = 'btn btn-xs';
+  const curId = activeScriptShotId();
+  btnShotInterp.dataset.copyPrompt = curId
+    ? ('请帮我对镜头 ' + curId + ' 做 ×2 插帧。')
+    : '请帮我对指定镜头做 ×2 插帧。';
+  btnShotInterp.textContent = curId ? ('复制：' + curId + ' ×2 插帧') : '复制：单镜插帧';
+
+  actions.append(btnUpscale, btnInterp, btnShotInterp);
+  wrap.append(actions);
+  return wrap;
+}
+
+function renderScriptPanel() {
+  const bar = $('scriptChapterBar');
+  const doc = $('scriptDoc');
+  const details = $('scriptDetails');
+  const detailDoc = $('scriptDetailDoc');
+  const shotHeader = $('scriptShotHeader');
+  const pager = $('scriptPager');
+  const reviseBtn = $('copyReviseShot');
+  const indicator = $('scriptPageIndicator');
+
+  bar.replaceChildren();
+  details.hidden = true;
+  details.open = false;
+  shotHeader.hidden = true;
+  reviseBtn.hidden = true;
+
+  if (!directorScript) {
+    doc.innerHTML = '<p class="muted">当前项目还没有导演稿。可在对话中让 Agent 创作或导入剧本。</p>';
+    pager.hidden = true;
+    return;
+  }
+
+  const isSingleShotMode = selectedFilmId !== '__master__' && unifiedShots.length > 0;
+  const available = getAvailableChapters();
+  if (isSingleShotMode) {
+    scriptChapter = 'shot';
+    const tag = document.createElement('span');
+    tag.style.fontSize = '12.5px';
+    tag.style.fontWeight = '700';
+    tag.style.color = 'var(--muted)';
+    tag.textContent = '分镜剧本';
+    bar.append(tag);
+  } else {
+    if (!available.some(c => c.key === scriptChapter)) {
+      scriptChapter = unifiedShots.length ? 'full_script' : (available[0]?.key ?? 'full');
+    }
+    for (const item of available) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip-btn';
+      btn.dataset.scriptChapter = item.key;
+      btn.setAttribute('aria-pressed', String(item.key === scriptChapter));
+      btn.textContent = item.label;
+      bar.append(btn);
+    }
+  }
+
+  // Whole-film synced screenplay view (★ 完整成片 → 剧本)
+  if (!isSingleShotMode && scriptChapter === 'full_script' && unifiedShots.length) {
+    pager.hidden = true;
+    renderFullFilmScript(doc);
+    return;
+  }
+
+  // Mode A: Single-Shot Structured Card (with Prev/Next Shot pager)
+  if (scriptChapter === 'shot' && unifiedShots.length) {
+    pager.hidden = false;
+    const targetId = activeScriptShotId();
+    const shotIndex = Math.max(0, unifiedShots.findIndex(s => s.id === targetId));
+    const shot = unifiedShots[shotIndex] ?? unifiedShots[0];
+
+    shotHeader.hidden = false;
+    $('scriptShotTitle').textContent = '镜 ' + shot.index + ' · ' + shot.id + ' · ' + shot.title;
+    const badges = $('scriptShotBadges');
+    badges.replaceChildren();
+    const engSpan = document.createElement('span');
+    engSpan.className = 'shot-meta-tag' + (shot.engine === 'code' ? ' is-code' : '');
+    engSpan.textContent = shot.engine === 'code' ? '代码动效' : 'AI 实拍';
+    badges.append(engSpan);
+    if (shot.durationSec) {
+      badges.append(document.createTextNode('· ' + formatDuration(shot.durationSec)));
+    }
+    const stSpan = document.createElement('span');
+    stSpan.className = 'shot-meta-tag' + (shot.status === 'done' ? ' is-done' : '');
+    stSpan.textContent = '· ' + (statusLabels[shot.status] ?? shot.status);
+    badges.append(stSpan);
+
+    doc.replaceChildren();
+
+    if (shot.dialogue) {
+      const q = document.createElement('div');
+      q.className = 'dialogue-quote';
+      const lbl = document.createElement('span');
+      lbl.className = 'dialogue-label';
+      lbl.textContent = '台词 / 旁白';
+      q.append(lbl, document.createTextNode(shot.dialogue));
+      doc.append(q);
+    }
+
+    if (shot.parsed.beats.length) {
+      const list = document.createElement('div');
+      list.className = 'beat-list';
+      for (const beat of shot.parsed.beats) {
+        const card = document.createElement('div');
+        card.className = 'beat-card';
+        if (beat.time && shot.parsed.beats.length > 1) {
+          const timeRow = document.createElement('div');
+          timeRow.className = 'beat-time-row';
+          timeRow.textContent = '节拍 · ' + beat.time;
+          card.append(timeRow);
+        }
+        const grid = document.createElement('div');
+        grid.className = 'beat-grid';
+        if (beat.camera) {
+          const col = document.createElement('div');
+          col.className = 'beat-block';
+          const lbl = document.createElement('span');
+          lbl.className = 'beat-block-label';
+          lbl.textContent = '景别/运镜：';
+          col.append(lbl, document.createTextNode(beat.camera));
+          grid.append(col);
+        }
+        if (beat.action) {
+          const col = document.createElement('div');
+          col.className = 'beat-block';
+          const lbl = document.createElement('span');
+          lbl.className = 'beat-block-label';
+          lbl.textContent = '画面动作：';
+          col.append(lbl, document.createTextNode(beat.action));
+          grid.append(col);
+        }
+        if (grid.childNodes.length) card.append(grid);
+        for (const extra of beat.extras) {
+          const ex = document.createElement('div');
+          ex.className = 'beat-block';
+          const lbl = document.createElement('span');
+          lbl.className = 'beat-block-label';
+          lbl.textContent = extra.label + '：';
+          ex.append(lbl, document.createTextNode(extra.value));
+          card.append(ex);
+        }
+        list.append(card);
+      }
+      doc.append(list);
+
+      if (shot.parsed.checks.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'beat-check-list';
+        for (const chk of shot.parsed.checks) {
+          const li = document.createElement('li');
+          li.textContent = (chk.done ? '☑ ' : '☐ ') + chk.text;
+          ul.append(li);
+        }
+        doc.append(ul);
+      }
+    } else if (shot.scriptShot?.review) {
+      const bodyWrap = document.createElement('div');
+      bodyWrap.innerHTML = renderMarkdown(shot.scriptShot.review);
+      doc.append(bodyWrap);
+    } else {
+      doc.innerHTML = '<p class="muted">这一镜暂无分镜正文描述。</p>';
+    }
+
+    if (shot.scriptShot?.details) {
+      details.hidden = false;
+      detailDoc.innerHTML = renderMarkdown(shot.scriptShot.details);
+    }
+
+    indicator.textContent = (shotIndex + 1) + ' / ' + unifiedShots.length;
+    $('previousShot').disabled = shotIndex <= 0;
+    $('nextShot').disabled = shotIndex >= unifiedShots.length - 1;
+    reviseBtn.hidden = false;
+    reviseBtn.dataset.copyPrompt = '帮我修改镜头 ' + shot.id + '（' + shot.title + '）：';
+    return;
+  }
+
+  // Non-shot chapters (概览 / 视觉 / 音频 / 后期 / 意见): cleanly decoupled, zero horizontal scroll!
+  pager.hidden = true;
+  const decoupled = buildDecoupledChapters(directorScript.chapters ?? {});
+  const markdownMap = {
+    summary: decoupled.summary || directorScript.full,
+    visual: decoupled.visual,
+    audio: decoupled.audio,
+    post: decoupled.post,
+    notes: decoupled.notes,
+    full: directorScript.full,
+  };
+  const content = markdownMap[scriptChapter] || (scriptChapter === 'post' ? '' : (directorScript.full || ''));
+  doc.innerHTML = content ? renderMarkdown(content) : '';
+  if (scriptChapter === 'post') {
+    doc.append(buildPostEnhanceSection());
+  }
+  const readerBox = $('scriptReaderBox');
+  if (readerBox) readerBox.scrollTop = 0;
+}
+
+// ======================== Mode B: Director Corkboard (6 Cards / Screen) ========================
+
+function renderCorkboard() {
+  const filtered = getVisibleFilmShots(corkFilter);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / CORK_PAGE_SIZE));
+  if (corkPage >= totalPages) corkPage = totalPages - 1;
+  if (corkPage < 0) corkPage = 0;
+
+  $('corkboardCount').textContent = filtered.length + ' 镜';
+  for (const btn of document.querySelectorAll('[data-cork-filter]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.corkFilter === corkFilter));
+  }
+
+  const grid = $('corkboardGrid');
+  grid.replaceChildren();
+  const slice = filtered.slice(corkPage * CORK_PAGE_SIZE, (corkPage + 1) * CORK_PAGE_SIZE);
+  if (!slice.length) {
+    grid.innerHTML = '<div class="muted" style="grid-column:1/-1;padding:36px;text-align:center;">当前筛选下没有镜头。</div>';
+  } else {
+    for (const shot of slice) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'cork-card' + (shot.id === selectedFilmId ? ' is-selected' : '');
+      card.dataset.corkSelectShot = shot.id;
+
+      const top = document.createElement('div');
+      top.className = 'cork-card-top';
+      const idEl = document.createElement('span');
+      idEl.className = 'cork-id';
+      idEl.textContent = shot.id;
+      const rightBadges = document.createElement('div');
+      rightBadges.style.display = 'flex';
+      rightBadges.style.gap = '4px';
+      const eng = document.createElement('span');
+      eng.className = 'pill ' + (shot.engine === 'code' ? 'code' : 'ai');
+      eng.textContent = shot.engine === 'code' ? '代码' : 'AI';
+      rightBadges.append(eng);
+      if (shot.durationSec) {
+        const d = document.createElement('span');
+        d.className = 'pill';
+        d.textContent = formatDuration(shot.durationSec);
+        rightBadges.append(d);
+      }
+      top.append(idEl, rightBadges);
+
+      const title = document.createElement('div');
+      title.className = 'cork-title';
+      title.textContent = shot.title;
+
+      const excerpt = document.createElement('div');
+      excerpt.className = 'cork-excerpt';
+      excerpt.textContent = shot.dialogue ? '🎙 ' + shot.dialogue + ' — ' + shot.excerpt : shot.excerpt;
+
+      const foot = document.createElement('div');
+      foot.className = 'cork-foot';
+      foot.innerHTML = '<span>' + (statusLabels[shot.status] ?? shot.status) + '</span><span>点此看片精读 →</span>';
+
+      card.append(top, title, excerpt, foot);
+      grid.append(card);
+    }
+  }
+  $('corkboardPageInfo').textContent = '第 ' + (corkPage + 1) + ' / ' + totalPages + ' 屏';
+  $('corkboardPrev').disabled = corkPage <= 0;
+  $('corkboardNext').disabled = corkPage >= totalPages - 1;
+}
+
+// ======================== Selection & Navigation Helpers ========================
+
+function selectFilmItem(filmId, options = {}) {
+  stageOverrideAsset = null;
+  selectedFilmId = filmId;
+  chapterPage = 0;
+  if (filmId === '__master__') {
+    if (!masterActiveShotId && unifiedShots.length) masterActiveShotId = unifiedShots[0].id;
+    scriptChapter = unifiedShots.length ? 'full_script' : (directorScript?.chapters?.summary ? 'summary' : 'full');
+  } else {
+    scriptChapter = 'shot';
+  }
+  if (dockTab !== 'filmstrip' && options.switchToFilmstrip) dockTab = 'filmstrip';
+  renderFilmTimeline();
+  renderMergedDock();
+  renderStage();
+  renderScriptPanel();
+  renderQuickPrompts();
+
+  if (options.scrollIntoView && dockTab === 'filmstrip') {
+    const el = $('filmstrip')?.querySelector('[data-select-film="' + CSS.escape(filmId) + '"]');
+    el?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }
+}
+
+function stepFilmItem(delta) {
+  const items = [];
+  if (currentMasterItem || unifiedShots.length) items.push('__master__');
+  for (const s of getVisibleFilmShots(filmFilter)) items.push(s.id);
+  if (!items.length) return;
+  const idx = items.indexOf(selectedFilmId);
+  const nextIdx = Math.min(items.length - 1, Math.max(0, (idx < 0 ? 0 : idx) + delta));
+  if (nextIdx !== idx || stageOverrideAsset) {
+    selectFilmItem(items[nextIdx], { scrollIntoView: true, switchToFilmstrip: true });
+  }
+}
+
+// ======================== Data Loaders ========================
+
+async function loadAssetsAndScript(epoch) {
+  const dir = projectDir;
+  const [assetsResult, scriptResult] = await Promise.all([
+    api('/api/assets').catch(() => null),
+    fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } })
+      .then(async res => ({ ok: res.ok, text: res.ok ? await res.text() : '' }))
+      .catch(() => ({ ok: false, text: '' })),
+    loadVersions().catch(() => null),
+  ]);
+  if (epoch !== pageEpoch || projectDir !== dir) return;
+
+  if (assetsResult) assetsView = organizeAssets(assetsResult.assets ?? [], assetsResult.context || {});
+  directorScript = scriptResult.text?.trim() ? splitDirectorScript(scriptResult.text) : null;
+
+  rebuildUnifiedModel();
+  renderFilmTimeline();
+  renderMergedDock();
+  renderStage();
+  renderScriptPanel();
+  if (corkboardOpen) renderCorkboard();
+  renderVersionChip();
+}
+
+async function refresh(epoch = pageEpoch, { silent = false } = {}) {
   const mine = epoch;
   try {
     const settings = await loadSettings(mine);
     if (!settings || mine !== pageEpoch) return;
-    if (!projectDir || !settings.engineReady) {
-      renderEmptyProject(settings);
-      await loadView();
-      return;
-    }
+    if (!projectDir || !settings.engineReady) { syncOverlayVisibility(); return; }
     const status = await post('/api/operation', { command: 'status' });
     if (mine !== pageEpoch) return;
     const next = await post('/api/operation', { command: 'next' });
     if (mine !== pageEpoch) return;
+
+    const sig = JSON.stringify({
+      stage: status.result?.stage,
+      rev: status.result?.revision,
+      serial: status.result?.serial,
+      assets: status.result?.assetCount,
+      done: (status.result?.stepsSnapshot ?? []).filter(s => s.status === 'done').length,
+      next: next.result?.code,
+    });
+    if (silent && sig === lastStatusSig) return;
+    lastStatusSig = sig;
+
     renderStatus(status.result);
     renderNext(next.result);
-    await Promise.all([loadTimeline(mine), loadView()]);
-    if (mine !== pageEpoch) return;
-  } catch (error) { if (mine === pageEpoch) notice(error.message); }
-}
-
-function assetMediaSrc(asset) {
-  return '/api/media?assetId=' + encodeURIComponent(asset.id) + '&workspace=' + encodeURIComponent(workspaceKey);
-}
-
-function assetBaseName(localPath) {
-  const value = String(localPath ?? '');
-  const index = value.lastIndexOf('/');
-  return index < 0 ? value : value.slice(index + 1);
-}
-
-function appendAssetCaption(figure, asset, options = {}) {
-  const caption = document.createElement('figcaption');
-  const head = document.createElement('span');
-  head.className = 'asset-caption-head';
-  head.textContent = options.title || (asset.id + ' · ' + (asset.kind || 'file'));
-  caption.append(head);
-  if (options.subtitle) {
-    const sub = document.createElement('span');
-    sub.className = 'asset-caption-sub';
-    sub.textContent = options.subtitle;
-    caption.append(sub);
-  }
-  if (options.publishPath) {
-    const pub = document.createElement('span');
-    pub.className = 'asset-caption-sub';
-    pub.textContent = '发布文件：' + options.publishPath;
-    caption.append(pub);
-  }
-  const pathLine = document.createElement('span');
-  pathLine.className = 'asset-caption-path';
-  pathLine.textContent = options.path || asset.localPath || '';
-  caption.append(pathLine);
-  figure.append(caption);
-  return caption;
-}
-
-function createMediaElement(asset, options = {}) {
-  const kind = String(asset.kind ?? '').toLowerCase();
-  const { type } = classifyAsset(asset);
-  let node = null;
-  if (type === 'video') {
-    node = document.createElement('video');
-    node.controls = true;
-    node.preload = options.preload || 'metadata';
-  } else if (type === 'audio' && kind !== 'subtitle') {
-    node = document.createElement('audio');
-    node.controls = true;
-    node.preload = options.preload || 'metadata';
-  } else if (type === 'image') {
-    node = document.createElement('img');
-    node.loading = 'lazy';
-    node.alt = asset.id || 'asset';
-  }
-  if (node) node.src = assetMediaSrc(asset);
-  return node;
-}
-
-function renderAssetFigure(asset, options = {}) {
-  const figure = document.createElement('figure');
-  const node = createMediaElement(asset, options);
-  if (node) figure.append(node);
-  if (String(asset.kind ?? '').toLowerCase() === 'subtitle') {
-    const badge = document.createElement('div');
-    badge.className = 'asset-file-badge';
-    badge.textContent = 'JSON';
-    figure.append(badge);
-  }
-  appendAssetCaption(figure, asset, options);
-  return figure;
-}
-
-function renderShotFigure(item, options = {}) {
-  const figure = document.createElement('figure');
-  figure.className = 'asset-shot';
-  const asset = item.asset;
-  const meta = asset.metadata || {};
-  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
-  const titleParts = ['镜头 ' + item.shotId];
-  if (meta.duration) titleParts.push(Math.round(Number(meta.duration)) + 's');
-  if (meta.width && meta.height) titleParts.push(meta.width + '×' + meta.height);
-  const history = Boolean(options.history || item.history);
-  appendAssetCaption(figure, asset, {
-    title: titleParts.join(' · '),
-    subtitle: history ? ('第 ' + item.attempt + ' 次渲染 · ' + item.renderId) : ('当前渲染 · ' + item.renderId),
-    path: asset.localPath,
-  });
-  return figure;
-}
-
-function renderAudioFigure(item, options = {}) {
-  const figure = document.createElement('figure');
-  const asset = item.asset;
-  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
-  const role = asset.metadata?.role;
-  const kindLabel = role === 'tts' ? '配音' : role === 'dialogue' ? '对白' : (asset.kind || 'audio');
-  appendAssetCaption(figure, asset, {
-    title: asset.id + ' · ' + kindLabel,
-    subtitle: item.subtitle ? ('含字幕 · ' + assetBaseName(item.subtitle.localPath)) : null,
-  });
-  return figure;
-}
-
-function renderMasterFigure(item, options = {}) {
-  const figure = document.createElement('figure');
-  const asset = item.asset;
-  const meta = asset.metadata || {};
-  if (item.current) {
-    const head = document.createElement('div');
-    head.className = 'asset-master-head';
-    head.append(makeBadge('当前成片', 'current'));
-    figure.append(head);
-  }
-  figure.append(createMediaElement(asset, { preload: options.preload || 'metadata' }));
-  const titleParts = [asset.id];
-  if (meta.width && meta.height) titleParts.push(meta.width + '×' + meta.height);
-  if (meta.fps) titleParts.push(meta.fps + 'fps');
-  if (meta.duration) titleParts.push(Math.round(Number(meta.duration)) + 's');
-  appendAssetCaption(figure, asset, {
-    title: titleParts.join(' · '),
-    publishPath: item.publishPath || null,
-  });
-  return figure;
-}
-
-function renderHistoryItem(item) {
-  if (item.kind === 'shot') {
-    const details = document.createElement('details');
-    details.className = 'asset-history-item';
-    const summary = document.createElement('summary');
-    summary.textContent = '镜头 ' + item.shotId + ' · ' + item.renderId;
-    const body = document.createElement('div');
-    body.className = 'asset-history-slot';
-    body.append(renderShotFigure(item, { preload: 'none', history: true }));
-    details.append(summary, body);
-    return details;
-  }
-  if (item.kind === 'master') return renderMasterFigure(item, { preload: 'none' });
-  if (item.kind === 'audio') return renderAudioFigure(item, { preload: 'none' });
-  return renderAssetFigure(item.asset, { preload: 'none' });
-}
-
-function formatTimelineTime(seconds) {
-  const value = Math.max(0, Number(seconds) || 0);
-  const total = Math.round(value);
-  const minutes = Math.floor(total / 60);
-  const rest = total % 60;
-  return minutes ? (minutes + ':' + String(rest).padStart(2, '0')) : (rest + 's');
-}
-
-function formatTimelineClock(seconds) {
-  const value = Math.max(0, Number(seconds) || 0);
-  const minutes = Math.floor(value / 60);
-  const rest = Math.floor(value % 60);
-  return minutes + ':' + String(rest).padStart(2, '0');
-}
-
-function timelineTickStep(totalSec) {
-  if (totalSec <= 30) return 5;
-  if (totalSec <= 90) return 10;
-  if (totalSec <= 240) return 30;
-  return 60;
-}
-
-/**
- * Render the current shots as a proportional film timeline: one segment per shot, width proportional to its screen
- * time, in delivery order, with a time ruler above and a detail stage below that shows the selected shot's video.
- */
-function renderShotTimeline(group) {
-  const itemsById = new Map(group.items.map(item => [item.shotId, item]));
-  const segments = (group.timeline?.segments ?? []).filter(segment => itemsById.has(segment.shotId));
-  const totalSec = Math.max(1, Number(group.timeline?.totalSec) || segments.reduce((max, s) => Math.max(max, s.endSec), 0));
-  const wrap = document.createElement('div');
-  wrap.className = 'shot-timeline';
-  const head = document.createElement('div');
-  head.className = 'timeline-head';
-  const caption = document.createElement('div');
-  caption.className = 'timeline-caption';
-  caption.textContent = '成片时间轴 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(totalSec);
-  head.append(caption);
-  const scroller = document.createElement('div');
-  scroller.className = 'timeline-scroll';
-  const canvas = document.createElement('div');
-  canvas.className = 'timeline-canvas';
-  const track = document.createElement('div');
-  track.className = 'timeline-track';
-  const playhead = document.createElement('div');
-  playhead.className = 'timeline-playhead';
-  playhead.hidden = true;
-  const detailSlot = document.createElement('div');
-  detailSlot.className = 'timeline-detail';
-  let selectedId = segments[0]?.shotId ?? group.items[0]?.shotId ?? null;
-  const buttons = [];
-
-  const clearPlayhead = () => { playhead.hidden = true; };
-  const placePlayhead = timeSec => {
-    playhead.style.left = (Math.min(Math.max(timeSec, 0), totalSec) / totalSec * 100) + '%';
-    playhead.hidden = false;
-  };
-  const syncPlayhead = segment => {
-    clearPlayhead();
-    const video = detailSlot.querySelector('video');
-    if (!video || !segment) return;
-    const base = segment.startSec;
-    const place = () => {
-      if (!Number.isFinite(video.currentTime)) return;
-      placePlayhead(base + video.currentTime);
-    };
-    video.addEventListener('timeupdate', place);
-    video.addEventListener('ended', () => { clearPlayhead(); placePlayhead(segment.endSec); });
-    video.addEventListener('pause', place);
-    video.addEventListener('play', place);
-    place();
-  };
-
-  const select = shotId => {
-    const item = itemsById.get(shotId);
-    const segment = segments.find(entry => entry.shotId === shotId);
-    if (!item || !segment) return;
-    selectedId = shotId;
-    clearPlayhead();
-    for (const button of buttons) button.setAttribute('aria-pressed', button.dataset.shot === shotId ? 'true' : 'false');
-    detailSlot.replaceChildren();
-    const card = document.createElement('div');
-    card.className = 'timeline-detail-card';
-    const stick = document.createElement('button');
-    stick.type = 'button';
-    stick.className = 'timeline-detail-stick';
-    stick.style.left = Math.min(100, Math.max(0, segment.startSec / totalSec * 100)) + '%';
-    stick.style.width = Math.max(0.6, (segment.endSec - segment.startSec) / totalSec * 100) + '%';
-    stick.textContent = '镜头 ' + shotId;
-    card.append(stick);
-    const meta = item.asset.metadata || {};
-    const metaLine = document.createElement('p');
-    metaLine.className = 'timeline-detail-meta';
-    const parts = [
-      formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec),
-      formatTimelineTime(segment.durationSec),
-      item.renderId,
-    ];
-    if (meta.width && meta.height) parts.push(meta.width + '×' + meta.height);
-    parts.push('当前渲染 · 第 ' + item.attempt + ' 次');
-    metaLine.textContent = parts.join(' · ');
-    const figure = document.createElement('figure');
-    figure.className = 'asset-shot timeline-shot-figure';
-    figure.append(createMediaElement(item.asset, { preload: 'metadata' }));
-    appendAssetCaption(figure, item.asset, { title: '镜头 ' + item.shotId, path: item.asset.localPath });
-    card.append(metaLine);
-    card.append(figure);
-    detailSlot.append(card);
-    syncPlayhead(segment);
-  };
-
-  const step = timelineTickStep(totalSec);
-  const ruler = document.createElement('div');
-  ruler.className = 'timeline-ruler';
-  for (let t = 0; t <= totalSec + 0.01; t += step) {
-    const tick = document.createElement('span');
-    tick.className = 'timeline-tick';
-    tick.style.left = (Math.min(t, totalSec) / totalSec * 100) + '%';
-    tick.textContent = formatTimelineTime(t);
-    ruler.append(tick);
-  }
-
-  for (const segment of segments) {
-    const item = itemsById.get(segment.shotId);
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'timeline-seg';
-    button.dataset.shot = segment.shotId;
-    button.title = '镜头 ' + segment.shotId + ' · ' + formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec) + ' · ' + formatTimelineTime(segment.durationSec);
-    button.setAttribute('aria-label', button.title);
-    button.setAttribute('aria-pressed', segment.shotId === selectedId ? 'true' : 'false');
-    button.style.flexGrow = String(Math.max(segment.durationSec, 0.001));
-    const video = createMediaElement(item.asset, { preload: 'none' });
-    video.muted = true;
-    video.controls = false;
-    video.tabIndex = -1;
-    const overlay = document.createElement('span');
-    overlay.className = 'timeline-seg-label';
-    const idLabel = document.createElement('span');
-    idLabel.className = 'timeline-seg-id';
-    idLabel.textContent = segment.shotId;
-    const durLabel = document.createElement('span');
-    durLabel.className = 'timeline-seg-dur';
-    durLabel.textContent = formatTimelineTime(segment.durationSec);
-    overlay.append(idLabel, durLabel);
-    button.append(video, overlay);
-    button.addEventListener('click', () => select(segment.shotId));
-    button.addEventListener('mouseenter', () => { if (video.preload === 'none') video.preload = 'metadata'; });
-    track.append(button);
-    buttons.push(button);
-  }
-
-  track.append(playhead);
-  track.append(ruler);
-  canvas.append(track);
-  scroller.append(canvas);
-  const tick = () => {
-    const width = scroller.clientWidth;
-    canvas.style.width = Math.max(width, 720) + 'px';
-  };
-  tick();
-  if (typeof ResizeObserver === 'function') new ResizeObserver(tick).observe(scroller);
-  head.append(scroller);
-  wrap.append(head, detailSlot);
-  if (selectedId) select(selectedId);
-  return wrap;
-}
-
-/**
- * Compact, information-only film timeline shared by the overview progress steps and the director's shot order:
- * one segment per shot, width proportional to screen time, in delivery order. Each segment carries a status/to class
- * and an optional label; clicking a segment invokes onSelect(shotId). No video is rendered here.
- */
-function renderCompactTimeline(segments, totalSec, options = {}) {
-  const wrap = document.createElement('div');
-  wrap.className = 'mini-timeline';
-  const safeTotal = Math.max(1, Number(totalSec) || segments.reduce((max, s) => Math.max(max, Number(s.endSec) || 0), 0));
-  const head = document.createElement('div');
-  head.className = 'mini-timeline-head';
-  const caption = document.createElement('span');
-  caption.className = 'mini-timeline-caption';
-  caption.textContent = options.caption || ('成片时间轴 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(safeTotal));
-  head.append(caption);
-  if (options.note) {
-    const note = document.createElement('span');
-    note.className = 'mini-timeline-note';
-    note.textContent = options.note;
-    head.append(note);
-  }
-  const track = document.createElement('div');
-  track.className = 'mini-timeline-track';
-  const ruler = document.createElement('div');
-  ruler.className = 'mini-timeline-ruler';
-  const step = timelineTickStep(safeTotal);
-  for (let t = 0; t <= safeTotal + 0.01; t += step) {
-    const tick = document.createElement('span');
-    tick.className = 'mini-timeline-tick';
-    tick.style.left = (Math.min(t, safeTotal) / safeTotal * 100) + '%';
-    tick.textContent = formatTimelineTime(t);
-    ruler.append(tick);
-  }
-  track.append(ruler);
-  for (const segment of segments) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'mini-timeline-seg' + (segment.status ? ' is-' + segment.status : '') + (segment.selected ? ' is-selected' : '') + (segment.extraClass ? ' ' + segment.extraClass : '');
-    button.dataset.shot = segment.shotId;
-    const range = formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec);
-    const title = (segment.title || ('镜头 ' + segment.shotId)) + ' · ' + range + ' · ' + formatTimelineTime(segment.durationSec) + (segment.statusLabel ? ' · ' + segment.statusLabel : '');
-    button.title = title;
-    button.setAttribute('aria-label', title);
-    if (segment.selected) button.setAttribute('aria-current', 'true');
-    button.style.flexGrow = String(Math.max(Number(segment.durationSec) || 0, 0.001));
-    const idLabel = document.createElement('span');
-    idLabel.className = 'mini-timeline-seg-id';
-    idLabel.textContent = segment.label != null ? segment.label : segment.shotId;
-    button.append(idLabel);
-    const durLabel = document.createElement('span');
-    durLabel.className = 'mini-timeline-seg-dur';
-    durLabel.textContent = formatTimelineTime(segment.durationSec);
-    button.append(durLabel);
-    if (typeof options.onSelect === 'function') {
-      button.addEventListener('click', () => options.onSelect(segment.shotId));
-    }
-    track.append(button);
-  }
-  const scroller = document.createElement('div');
-  scroller.className = 'mini-timeline-scroll';
-  const canvas = document.createElement('div');
-  canvas.className = 'mini-timeline-canvas';
-  canvas.append(track);
-  scroller.append(canvas);
-  wrap.append(head, scroller);
-  return wrap;
-}
-
-function defaultAssetStage(stage) {
-  const value = String(stage ?? '').toLowerCase();
-  if (value.includes('release')) return 'masters';
-  if (value.includes('reference') || value.includes('visual') || value.includes('style')) return 'references';
-  if (value.includes('audio') || value.includes('bgm') || value.includes('asr') || value.includes('post') || value.includes('subtitle')) return 'audio';
-  return 'shots';
-}
-
-async function loadMedia() {
-  const epoch = pageEpoch;
-  const body = await api('/api/assets');
-  if (epoch !== pageEpoch) return;
-  const assets = body.assets ?? [];
-  const box = $('media');
-  box.replaceChildren();
-  if (!assets.length) { box.innerHTML = '<p class="muted">项目还没有登记素材。</p>'; return; }
-  const view = organizeAssets(assets, body.context || {});
-  const shotStage = view.stages.find(stage => stage.id === 'shots');
-  mediaTimeline = shotStage?.groups?.[0]?.timeline ?? null;
-  // The shot strip may have been built before the assets arrived (status usually lands first); rebuild it now.
-  renderProgressTimeline();
-  const summary = document.createElement('p');
-  summary.className = 'muted media-summary';
-  const top = view.stages.filter(stage => stage.count > 0).map(stage => stage.label + ' ' + stage.count);
-  summary.textContent = '当前项目素材：' + top.join(' · ') + '。镜头按成片时间轴排列，点选片段查看对应视频。审阅帧是 Agent 审片用的中间产物，不在此展示；同一路径的重复登记已去重，历史版本和旧音频记录折叠在对应阶段底部，展开即可查看。';
-  box.append(summary);
-  const openStage = defaultAssetStage(body.context?.stage);
-  for (const stage of view.stages) {
-    if (!stage.count && !stage.history?.count) continue;
-    const section = document.createElement('details');
-    section.className = 'asset-stage';
-    section.open = stage.id === openStage;
-    const summaryEl = document.createElement('summary');
-    const title = document.createElement('span');
-    title.className = 'asset-stage-title';
-    title.textContent = stage.label + ' · ' + stage.countLabel;
-    summaryEl.append(title);
-    if (stage.note) {
-      const note = document.createElement('span');
-      note.className = 'asset-stage-note';
-      note.textContent = stage.note;
-      summaryEl.append(note);
-    }
-    section.append(summaryEl);
-    const stageBody = document.createElement('div');
-    stageBody.className = 'asset-stage-body';
-    for (const group of stage.groups ?? []) {
-      if (!group.items?.length) continue;
-      const groupEl = document.createElement('div');
-      groupEl.className = 'asset-group';
-      const heading = document.createElement('h3');
-      heading.textContent = group.label;
-      if (group.type === 'shot' && group.timeline?.segments?.length) {
-        groupEl.append(heading, renderShotTimeline(group));
-        stageBody.append(groupEl);
-        continue;
-      }
-      const grid = document.createElement('div');
-      grid.className = 'grid';
-      for (const item of group.items) {
-        let node;
-        if (item.kind === 'shot') node = renderShotFigure(item);
-        else if (item.kind === 'audio') node = renderAudioFigure(item);
-        else if (item.kind === 'master') node = renderMasterFigure(item);
-        else if (item.kind === 'file') node = renderAssetFigure(item.asset, { title: (item.note ? item.note + ' · ' : '') + item.asset.id, preload: 'none' });
-        else node = renderAssetFigure(item.asset);
-        grid.append(node);
-      }
-      groupEl.append(heading, grid);
-      stageBody.append(groupEl);
-    }
-    if (stage.history?.count) {
-      const history = document.createElement('details');
-      history.className = 'asset-history';
-      const historySummary = document.createElement('summary');
-      historySummary.textContent = stage.history.label;
-      history.append(historySummary);
-      const mount = document.createElement('div');
-      mount.className = 'asset-history-body';
-      let built = false;
-      const build = () => {
-        if (built) return;
-        built = true;
-        for (const item of stage.history.items ?? []) mount.append(renderHistoryItem(item));
-      };
-      history.addEventListener('toggle', () => { if (history.open) build(); });
-      history.append(mount);
-      stageBody.append(history);
-    }
-    section.append(stageBody);
-    box.append(section);
+    await loadAssetsAndScript(mine);
+  } catch (error) {
+    if (mine === pageEpoch && !silent) notice(error.message);
   }
 }
 
-function showScriptMessage(message) {
-  $('reviewToolbar').hidden = true;
-  $('shotNavigation').hidden = true;
-  $('scriptDetails').hidden = true;
-  if (!historyMode) {
-    $('historyLayout').hidden = true;
-    $('scriptDoc').hidden = false;
-  }
-  $('scriptDoc').textContent = message;
-}
-
-function appendShotIndex(shots) {
-  if (!shots.length) return;
-  const heading = document.createElement('h3');
-  heading.textContent = '镜头顺序';
-  const list = document.createElement('ol');
-  list.className = 'shot-index';
-  // One timeline in delivery order: the same proportional segments as the overview progress and the assets page.
-  // Segments keep the data-review-shot hook so the existing click handler opens that shot's review.
-  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
-  const { segments, totalSec } = buildShotOrderTimeline(shots, media);
-  const timelineItem = document.createElement('li');
-  timelineItem.className = 'shot-index-timeline';
-  const timeline = renderCompactTimeline(segments, totalSec, {
-    caption: '镜头顺序 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(totalSec),
-    onSelect: shotId => { reviewSection = 'shots'; selectedShot = shotId; saveReviewPref(projectDir); renderReview(); },
-  });
-  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
-  timelineItem.append(timeline);
-  list.append(timelineItem);
-  // A readable single-line index under the timeline: every shot's label in delivery order as text, so the full
-  // titles stay visible without repeating 24 buttons; the timeline segment opens the shot's review.
-  const index = document.createElement('li');
-  index.className = 'shot-index-rows';
-  const itemsById = new Map(shots.map(shot => [shot.id, shot]));
-  for (const segment of segments) {
-    const shot = itemsById.get(segment.shotId);
-    if (!shot) continue;
-    const row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'shot-index-row';
-    row.dataset.reviewShot = shot.id;
-    row.textContent = shotIndexRowText(shot, segment, formatTimelineClock);
-    index.append(row);
-  }
-  list.append(index);
-  $('scriptDoc').append(heading, list);
-}
-
-function renderReview() {
-  if (!directorScript || historyMode) return;
-  const { chapters, shots, full } = directorScript;
-  const sections = {
-    summary: chapters.summary, visual: [chapters.visual, chapters.anchors].filter(Boolean).join('\n\n'),
-    shots: chapters.shots, post: chapters.post, notes: chapters.notes, full,
-  };
-  const suggested = reviewSectionForStage(lastStatus?.stage, nextAction?.code, directorScript);
-  const recommended = sections[suggested] ? suggested : Object.keys(sections).find(key => sections[key]) ?? 'full';
-  if (reviewSection !== 'auto' && !sections[reviewSection]) reviewSection = 'auto';
-  const section = reviewSection === 'auto' ? recommended : reviewSection;
-  const chooser = $('reviewSection');
-  chooser.replaceChildren(new Option('当前阶段 · ' + reviewLabels[recommended], 'auto'),
-    ...Object.keys(sections).filter(key => sections[key]).map(key => new Option(reviewLabels[key], key)));
-  chooser.value = reviewSection;
-  $('scriptDoc').hidden = false;
-  $('historyLayout').hidden = true;
-  $('reviewToolbar').hidden = recommended === 'full' && !Object.keys(chapters).length;
-  $('shotNavigation').hidden = true;
-  $('scriptDetails').hidden = true;
-  $('scriptDetails').open = false;
-  if (section === 'shots' && shots.length) {
-    const match = shots.findIndex(shot => shot.id === (selectedShot ?? lastStatus?.active_shot_id));
-    const index = Math.max(0, match);
-    const shot = shots[index];
-    const select = $('reviewShot');
-    select.replaceChildren(...shots.map(entry => new Option(entry.label, entry.id)));
-    select.value = shot.id;
-    $('previousShot').disabled = index === 0;
-    $('nextShot').disabled = index === shots.length - 1;
-    $('shotNavigation').hidden = false;
-    $('scriptDoc').innerHTML = renderMarkdown(shot.review);
-    $('scriptDetails').hidden = !shot.details;
-    $('scriptDetailDoc').innerHTML = renderMarkdown(shot.details);
-    return;
-  }
-  $('scriptDoc').innerHTML = renderMarkdown(sections[section]);
-  if (section === 'summary') appendShotIndex(shots);
-}
-
-async function loadScript() {
-  const request = ++scriptLoad;
-  const epoch = pageEpoch;
-  const dir = projectDir;
-  try {
-    const [text, versions] = await Promise.all([
-      fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } })
-        .then(async response => ({ ok: response.ok, status: response.status, text: response.ok ? await response.text() : '' })),
-      loadVersions().catch(() => null),
-    ]);
-    if (request !== scriptLoad || epoch !== pageEpoch || projectDir !== dir) return;
-    renderVersionChip();
-    if (!text.text.trim()) {
-      directorScript = null;
-      if (!historyMode) showScriptMessage(text.ok || text.status === 404 ? '当前项目暂无导演稿。' : '导演稿读取失败，请刷新后重试。');
-      return;
-    }
-    directorScript = splitDirectorScript(text.text);
-    if (!historyMode) renderReview();
-  } catch {
-    if (request === scriptLoad && epoch === pageEpoch && !historyMode) showScriptMessage('导演稿读取失败，请刷新后重试。');
-  }
-}
-
-// ---------------------------------------------------------------- version history (read-only)
+// ======================== Secondary View: Script Version History (Read-Only) ========================
 
 function formatDate(value) {
   if (!value) return '';
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString('zh-CN', { hour12: false });
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('zh-CN', { hour12: false });
 }
-
 function makeBadge(text, kind = '') {
   const span = document.createElement('span');
   span.className = 'badge' + (kind ? ' ' + kind : '');
   span.textContent = text;
   return span;
 }
-
 function changeBadge(change) {
-  const label = changeLabels[change] ?? change;
   const kind = change === 'added' ? 'added' : change === 'removed' ? 'removed'
-    : change === 'moved' || change === 'moved-modified' ? 'restore'
-    : change === 'modified' ? 'current' : '';
-  return makeBadge(label, kind);
+    : change === 'moved' || change === 'moved-modified' ? 'restore' : change === 'modified' ? 'current' : '';
+  return makeBadge(changeLabels[change] ?? change, kind);
 }
-
 function noteEl(text, kind = '') {
   const p = document.createElement('p');
   p.className = 'history-note' + (kind ? ' ' + kind : '');
   p.textContent = text;
   return p;
 }
-
 function currentVersionCommit() {
   return versionsData?.currentCommit ?? versionsData?.entries?.find(entry => entry.current)?.commit ?? null;
 }
-
 function renderVersionChip() {
   const chip = $('versionChip');
   if (!versionsData?.available || versionsData.currentRevision == null) {
@@ -1197,23 +2269,18 @@ function renderVersionChip() {
     return;
   }
   chip.hidden = false;
-  const dirty = Boolean(versionsData.current?.dirty);
-  chip.textContent = 'V' + versionsData.currentRevision + (dirty ? ' · 有未同步修改' : '');
+  chip.textContent = '历史 · V' + versionsData.currentRevision + (versionsData.current?.dirty ? ' *' : '');
   chip.setAttribute('aria-pressed', String(historyMode));
-  chip.title = historyMode ? '返回当前稿' : (dirty ? '查看版本历史与未同步修改差异' : '查看剧本版本历史与只读对比');
 }
-
 async function loadVersions(force = false) {
   if (!projectDir) return null;
   if (!force && versionsLoaded && versionsProject === projectDir) return versionsData;
-  const dir = projectDir;
-  const epoch = pageEpoch;
+  const dir = projectDir; const epoch = pageEpoch;
   try {
     const body = await api('/api/script/versions?limit=30');
     if (epoch !== pageEpoch || projectDir !== dir) return null;
     versionsProject = dir; versionsLoaded = true; versionsData = body.result;
-    renderVersionChip();
-    return versionsData;
+    renderVersionChip(); return versionsData;
   } catch (error) {
     if (epoch === pageEpoch && projectDir === dir) {
       versionsProject = dir; versionsLoaded = true;
@@ -1223,83 +2290,47 @@ async function loadVersions(force = false) {
     return versionsData;
   }
 }
-
-function renderHistoryListLoading() {
-  if (historyEntries.length) return;
-  const list = $('historyList');
-  list.replaceChildren();
-  const li = document.createElement('li');
-  li.className = 'muted';
-  li.textContent = '正在读取版本历史…';
-  list.append(li);
-}
-
 function renderHistoryList() {
   const list = $('historyList');
   list.replaceChildren();
-  if (versionsData?.available) {
-    $('historyMeta').textContent = '共 ' + (versionsData.total ?? historyEntries.length) + ' 个版本'
-      + (versionsData.query ? '（筛选：' + versionsData.query + '）' : '') + (versionsData.current?.dirty ? ' · 当前稿有未同步修改' : '');
-  } else {
-    $('historyMeta').textContent = '';
-  }
+  $('historyMeta').textContent = versionsData?.available
+    ? '共 ' + (versionsData.total ?? historyEntries.length) + ' 个版本' + (versionsData.current?.dirty ? ' · 有未同步修改' : '') : '';
   if (!historyEntries.length) {
-    const li = document.createElement('li');
-    li.className = 'muted';
-    li.textContent = historyQuery ? '没有匹配的版本。' : '还没有可显示的历史版本。';
-    list.append(li);
+    list.innerHTML = '<li class="muted">' + (historyQuery ? '没有匹配的版本。' : '还没有可显示的历史版本。') + '</li>';
   }
   for (const entry of historyEntries) {
     const li = document.createElement('li');
     const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'history-item';
-    button.dataset.historyCommit = entry.commit;
+    button.type = 'button'; button.className = 'history-item'; button.dataset.historyCommit = entry.commit;
     if (entry.commit === historySelected) button.setAttribute('aria-current', 'true');
-    const top = document.createElement('span');
-    top.className = 'history-item-top';
-    const rev = document.createElement('span');
-    rev.className = 'history-rev';
-    rev.textContent = 'V' + (entry.revision ?? '?');
+    const top = document.createElement('span'); top.className = 'history-item-top';
+    const rev = document.createElement('span'); rev.className = 'history-rev'; rev.textContent = 'V' + (entry.revision ?? '?');
     top.append(rev);
     if (entry.current) top.append(makeBadge('当前', 'current'));
     if (entry.published === true) top.append(makeBadge('已发布', 'published'));
     if (entry.restoredFrom) top.append(makeBadge('恢复来源', 'restore'));
     if (entry.conflict) top.append(makeBadge('修订冲突', 'warn'));
-    if (entry.parseError) top.append(makeBadge('旧格式', 'warn'));
-    const title = document.createElement('span');
-    title.className = 'history-item-title';
-    title.textContent = entry.summary || entry.subject || entry.shortCommit;
-    const sub = document.createElement('span');
-    sub.className = 'history-item-sub';
-    sub.textContent = [entry.changeSummary, formatDate(entry.committedAt), entry.shortCommit].filter(Boolean).join(' · ');
-    button.append(top, title, sub);
-    li.append(button);
-    list.append(li);
+    const title = document.createElement('span'); title.className = 'history-item-title'; title.textContent = entry.summary || entry.subject || entry.shortCommit;
+    const sub = document.createElement('span'); sub.className = 'history-item-sub'; sub.textContent = [entry.changeSummary, formatDate(entry.committedAt), entry.shortCommit].filter(Boolean).join(' · ');
+    button.append(top, title, sub); li.append(button); list.append(li);
   }
   $('historyMore').hidden = !historyNextCursor;
 }
-
 async function fetchVersionsPage({ cursor = null, append = false } = {}) {
   if (!projectDir) return;
-  const dir = projectDir;
-  const epoch = pageEpoch;
-  const token = ++historyPageToken;
-  const params = new URLSearchParams();
-  params.set('limit', '30');
+  const dir = projectDir; const epoch = pageEpoch; const token = ++historyPageToken;
+  const params = new URLSearchParams({ limit: '30' });
   if (historyQuery) params.set('query', historyQuery);
   if (cursor) params.set('cursor', cursor);
-  if (!append) renderHistoryListLoading();
+  if (!append && !historyEntries.length) $('historyList').innerHTML = '<li class="muted">正在读取版本历史…</li>';
   try {
     const body = await api('/api/script/versions?' + params.toString());
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyPageToken) return;
     versionsData = body.result; versionsProject = dir; versionsLoaded = true;
-    const entries = body.result.entries ?? [];
-    historyEntries = append ? [...historyEntries, ...entries] : entries;
+    historyEntries = append ? [...historyEntries, ...(body.result.entries ?? [])] : (body.result.entries ?? []);
     historyNextCursor = body.result.nextCursor ?? null;
-    if (!append && historySelected && !historyEntries.some(entry => entry.commit === historySelected)) historySelected = null;
-    renderVersionChip();
-    renderHistoryList();
+    if (!append && historySelected && !historyEntries.some(e => e.commit === historySelected)) historySelected = null;
+    renderVersionChip(); renderHistoryList();
     if (!body.result.available) renderHistoryUnavailable();
   } catch (error) {
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyPageToken) return;
@@ -1308,600 +2339,235 @@ async function fetchVersionsPage({ cursor = null, append = false } = {}) {
     renderVersionChip(); renderHistoryList(); renderHistoryUnavailable();
   }
 }
-
 function renderHistoryUnavailable() {
-  const message = versionsData?.message || '当前项目没有可用的版本历史。';
-  $('historyTitle').textContent = '版本历史不可用';
-  $('historyBadges').replaceChildren();
-  $('historySummary').textContent = '';
-  $('historyDiffBar').hidden = true;
-  $('historyCompare').hidden = true; $('historyRawMode').hidden = true;
-  $('historyTextMode').hidden = true; $('historyYamlMode').hidden = true;
-  $('historyBody').replaceChildren(noteEl(message + ' 版本历史只读取项目自身的 Git 仓库；需要历史对比时请在对话中让 Agent 检查项目仓库。', 'warn'));
+  $('historyTitle').textContent = '版本历史不可用'; $('historyBadges').replaceChildren(); $('historySummary').textContent = '';
+  $('historyDiffBar').hidden = true; $('historyCompare').hidden = true; $('historyRawMode').hidden = true;
+  $('historyTextMode').hidden = true; $('historyYamlMode').hidden = true; $('historyRestoreCopy').hidden = true;
+  $('historyBody').replaceChildren(noteEl(versionsData?.message || '当前项目没有可用的版本历史。', 'warn'));
 }
-
-function renderHistoryEmpty() {
-  $('historyTitle').textContent = '选择一个版本查看';
-  $('historyBadges').replaceChildren();
-  $('historySummary').textContent = '';
-  $('historyDiffBar').hidden = true;
-  $('historyCompare').hidden = true; $('historyRawMode').hidden = true;
-  $('historyTextMode').hidden = true; $('historyYamlMode').hidden = true;
-  $('historyBody').replaceChildren(noteEl('从左侧选择历史版本即可只读预览导演稿；可使用「与当前版对比」或选择任意两个版本进行结构化对比。'));
-}
-
 async function enterHistory(commit) {
   if (!projectDir) return;
-  historyMode = true;
+  corkboardOpen = false; historyMode = true;
   historyCompare = false; historyDiff = null; historyRaw = false; historyDiffMode = 'structured';
-  $('scriptDoc').hidden = true; $('scriptDetails').hidden = true;
-  $('reviewToolbar').hidden = true; $('shotNavigation').hidden = true;
-  $('historyLayout').hidden = false;
-  renderVersionChip();
-  historyQuery = '';
-  $('historySearch').value = '';
+  syncOverlayVisibility(); renderVersionChip();
+  historyQuery = ''; $('historySearch').value = '';
   await fetchVersionsPage({ cursor: null, append: false });
   if (!historyMode) return;
   if (!versionsData?.available) { renderHistoryUnavailable(); return; }
-  const target = commit && historyEntries.some(entry => entry.commit === commit)
-    ? commit : (versionsData.currentCommit || historyEntries[0]?.commit);
+  const target = commit && historyEntries.some(e => e.commit === commit) ? commit : (versionsData.currentCommit || historyEntries[0]?.commit);
   if (target) await selectHistoryVersion(target);
-  else renderHistoryEmpty();
 }
-
-function exitHistory() {
-  historyMode = false;
-  historyCompare = false; historyDiff = null;
-  $('historyLayout').hidden = true;
-  $('scriptDoc').hidden = false;
-  renderVersionChip();
-  if (directorScript) renderReview();
-  else void loadScript();
-}
-
+function exitHistory() { historyMode = false; historyCompare = false; historyDiff = null; syncOverlayVisibility(); renderVersionChip(); }
 function versionOptionLabel(commit) {
   const entry = historyEntries.find(item => item.commit === commit);
   if (entry) return 'V' + (entry.revision ?? '?') + ' · ' + (entry.changeSummary || entry.summary || entry.shortCommit);
-  if (commit === currentVersionCommit()) return '当前 V' + (versionsData?.currentRevision ?? '?') + ' · ' + commit.slice(0, 7);
+  if (commit === currentVersionCommit()) return '当前 V' + (versionsData?.currentRevision ?? '?');
   return commit.slice(0, 7);
 }
-
 function fillDiffSelect(select, value) {
-  const commits = historyEntries.map(entry => entry.commit);
+  const commits = historyEntries.map(e => e.commit);
   const extra = [];
-  for (const candidate of [currentVersionCommit(), value]) {
-    if (candidate && !commits.includes(candidate) && !extra.includes(candidate)) extra.push(candidate);
-  }
-  select.replaceChildren(...[...commits, ...extra].map(commit => new Option(versionOptionLabel(commit), commit)));
+  for (const c of [currentVersionCommit(), value]) if (c && !commits.includes(c) && !extra.includes(c)) extra.push(c);
+  select.replaceChildren(...[...commits, ...extra].map(c => new Option(versionOptionLabel(c), c)));
   select.value = value;
 }
-
+function defaultComparePair(commit) {
+  const cur = currentVersionCommit();
+  const other = historyEntries.find(e => e.commit !== (cur || commit))?.commit || commit;
+  if (cur && commit && commit !== cur) return { from: commit, to: cur };
+  if (commit && cur && commit === cur) return { from: other, to: cur };
+  return { from: other || commit || '', to: cur || commit || other || '' };
+}
 function syncHistoryControls() {
-  const detail = historyDetail;
-  const currentCommit = currentVersionCommit();
-  const compareAvailable = Boolean(currentCommit && detail && detail.commit !== currentCommit);
-  const compareBtn = $('historyCompare');
-  compareBtn.hidden = !compareAvailable && !historyCompare;
-  compareBtn.textContent = historyCompare ? '退出对比' : '与当前版对比';
-  compareBtn.setAttribute('aria-pressed', String(historyCompare));
-  const rawBtn = $('historyRawMode');
-  rawBtn.hidden = historyCompare || !detail;
-  rawBtn.textContent = historyRaw ? '查看渲染稿' : '查看原文';
-  rawBtn.setAttribute('aria-pressed', String(historyRaw));
-  $('historyTextMode').hidden = !historyCompare;
-  $('historyYamlMode').hidden = !historyCompare;
-  $('historyTextMode').setAttribute('aria-pressed', String(historyDiffMode === 'text'));
-  $('historyYamlMode').setAttribute('aria-pressed', String(historyDiffMode === 'yaml'));
+  const detail = historyDetail; const cur = currentVersionCommit();
+  const cmpAvail = Boolean(cur && detail && detail.commit !== cur);
+  $('historyCompare').hidden = !cmpAvail && !historyCompare;
+  $('historyCompare').textContent = historyCompare ? '退出对比' : '与当前版对比';
+  $('historyRawMode').hidden = historyCompare || !detail;
+  $('historyRawMode').textContent = historyRaw ? '查看渲染稿' : '查看原文';
+  $('historyTextMode').hidden = !historyCompare; $('historyYamlMode').hidden = !historyCompare;
   $('historyDiffBar').hidden = !historyCompare;
-  $('historyBadges').hidden = !$('historyBadges').childNodes.length;
+  const restoreBtn = $('historyRestoreCopy');
+  if (detail && !detail.current && detail.restorable !== false) {
+    restoreBtn.hidden = false;
+    const rev = detail.revision != null ? 'V' + detail.revision : detail.shortCommit;
+    restoreBtn.dataset.copyPrompt = '请帮我预览将剧本恢复到历史版本 ' + rev + '（' + detail.shortCommit + '）的影响，确认后再恢复。';
+  } else restoreBtn.hidden = true;
   if (historyCompare) {
-    if (!historyDiffFrom) historyDiffFrom = historySelected || currentCommit || historyEntries[0]?.commit || '';
-    if (!historyDiffTo) historyDiffTo = currentCommit || historyEntries[0]?.commit || '';
-    fillDiffSelect($('diffFrom'), historyDiffFrom);
-    fillDiffSelect($('diffTo'), historyDiffTo);
+    if (!historyDiffFrom) historyDiffFrom = historySelected || cur || historyEntries[0]?.commit || '';
+    if (!historyDiffTo) historyDiffTo = cur || historyEntries[0]?.commit || '';
+    fillDiffSelect($('diffFrom'), historyDiffFrom); fillDiffSelect($('diffTo'), historyDiffTo);
     $('diffChangesOnly').checked = historyChangesOnly;
   }
 }
-
-function defaultComparePair(commit) {
-  const currentCommit = currentVersionCommit();
-  const other = historyEntries.find(entry => entry.commit !== (currentCommit || commit))?.commit || commit;
-  if (currentCommit && commit && commit !== currentCommit) return { from: commit, to: currentCommit };
-  if (commit && currentCommit && commit === currentCommit) return { from: other, to: currentCommit };
-  return { from: other || commit || '', to: currentCommit || commit || other || '' };
-}
-
 async function selectHistoryVersion(commit) {
   if (!commit) return;
   historySelected = commit;
-  if (historyCompare) {
-    const pair = defaultComparePair(commit);
-    historyDiffFrom = pair.from; historyDiffTo = pair.to;
-    historyDiff = null;
-  } else {
-    historyRaw = false;
-    historyDiff = null;
-  }
+  if (historyCompare) { const pair = defaultComparePair(commit); historyDiffFrom = pair.from; historyDiffTo = pair.to; historyDiff = null; }
+  else { historyRaw = false; historyDiff = null; }
   renderHistoryList();
-  const dir = projectDir;
-  const epoch = pageEpoch;
-  const token = ++historyDetailToken;
-  $('historyTitle').textContent = '读取版本…';
-  $('historyBadges').replaceChildren();
-  $('historySummary').textContent = '';
-  $('historyBody').replaceChildren();
+  const dir = projectDir; const epoch = pageEpoch; const token = ++historyDetailToken;
+  $('historyTitle').textContent = '读取版本…'; $('historyBadges').replaceChildren(); $('historySummary').textContent = ''; $('historyBody').replaceChildren();
   try {
     const body = await api('/api/script/version?commit=' + encodeURIComponent(commit));
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyDetailToken) return;
-    historyDetail = body.result;
-    renderHistoryDetail();
+    historyDetail = body.result; renderHistoryDetail();
   } catch (error) {
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyDetailToken) return;
-    historyDetail = null;
-    $('historyTitle').textContent = '读取失败';
-    $('historySummary').textContent = '';
-    $('historyBody').replaceChildren(noteEl(error.message, 'warn'));
+    historyDetail = null; $('historyTitle').textContent = '读取失败'; $('historyBody').replaceChildren(noteEl(error.message, 'warn'));
   }
 }
-
 function renderHistoryDetail() {
-  const detail = historyDetail;
-  if (!detail) return;
+  const detail = historyDetail; if (!detail) return;
   syncHistoryControls();
   $('historyTitle').textContent = (detail.revision != null ? 'V' + detail.revision : '历史版本') + ' · ' + (detail.summary || detail.subject || detail.shortCommit);
-  const badges = $('historyBadges');
-  badges.replaceChildren();
+  const badges = $('historyBadges'); badges.replaceChildren();
   if (detail.current) badges.append(makeBadge('当前工作稿', 'current'));
   if (detail.published === true) badges.append(makeBadge('已发布', 'published'));
-  else if (detail.published === false) badges.append(makeBadge('未发布', ''));
-  if (detail.restoredFrom) badges.append(makeBadge('恢复来源：' + (detail.restoredFrom.revision != null ? 'V' + detail.restoredFrom.revision : '历史版本'), 'restore'));
-  if (detail.conflict) badges.append(makeBadge('与当前修订号重复', 'warn'));
-  if (detail.parseError) badges.append(makeBadge('旧格式', 'warn'));
-  badges.hidden = !badges.childNodes.length;
-  const summaryParts = [detail.shortCommit, formatDate(detail.committedAt), detail.author];
-  if (detail.shotCount != null) summaryParts.push(detail.shotCount + ' 个镜头');
-  if (detail.changedShotIds?.length) summaryParts.push('涉及镜头 ' + detail.changedShotIds.join('、'));
-  if (detail.restoredFrom?.note) summaryParts.push('恢复备注：' + detail.restoredFrom.note);
-  $('historySummary').textContent = summaryParts.filter(Boolean).join(' · ');
+  if (detail.restoredFrom) badges.append(makeBadge('恢复来源 V' + (detail.restoredFrom.revision ?? '?'), 'restore'));
+  if (detail.conflict) badges.append(makeBadge('修订冲突', 'warn'));
+  const parts = [detail.shortCommit, formatDate(detail.committedAt), detail.author];
+  if (detail.shotCount != null) parts.push(detail.shotCount + ' 个镜头');
+  $('historySummary').textContent = parts.filter(Boolean).join(' · ');
   if (historyCompare) {
-    if (!historyDiff || historyDiff.from?.commit !== historyDiffFrom || historyDiff.to?.commit !== historyDiffTo) {
-      void runHistoryDiff().catch(error => notice(error.message));
-    } else {
-      renderCompareBody();
-    }
+    if (!historyDiff || historyDiff.from?.commit !== historyDiffFrom || historyDiff.to?.commit !== historyDiffTo) void runHistoryDiff().catch(err => notice(err.message));
+    else renderCompareBody();
     return;
   }
-  renderDetailBody(detail);
-}
-
-function unsyncedBlock() {
-  const details = document.createElement('details');
-  details.className = 'diff-panel';
-  details.open = true;
-  const summary = document.createElement('summary');
-  summary.textContent = '当前工作稿有未同步修改（相对上次提交）';
-  details.append(summary, renderDiffLines(versionsData.current?.dirtyDiff || '（没有可显示的差异内容）'));
-  return details;
-}
-
-function renderDetailBody(detail) {
-  const body = $('historyBody');
-  body.replaceChildren();
-  if (detail.parseError) body.append(noteEl('该历史版本使用旧格式或无法解析，只展示原始文本，不能作为恢复目标：' + detail.parseError, 'warn'));
-  if (detail.conflict) body.append(noteEl('这个版本的修订号与当前相同，可能来自并行或旧分支；仅供参考。', 'warn'));
-  if (detail.markdownSource === 'rebuilt') body.append(noteEl('该历史提交未保存 script.md，以下内容由历史 script.yaml 重建。' + (detail.markdownNote ? ' ' + detail.markdownNote : ''), 'accent'));
-  else if (detail.markdownSource === 'raw') body.append(noteEl(detail.markdownNote || '仅能展示该历史版本的原始文本。', 'accent'));
-  if (detail.current && versionsData?.current?.dirty) body.append(unsyncedBlock());
-  const markdown = typeof detail.markdown === 'string' ? detail.markdown : '';
+  const body = $('historyBody'); body.replaceChildren();
+  if (detail.current && versionsData?.current?.dirty) {
+    const det = document.createElement('details'); det.className = 'diff-panel'; det.open = true;
+    const sum = document.createElement('summary'); sum.textContent = '当前工作稿有未同步修改';
+    det.append(sum, renderDiffLines(versionsData.current?.dirtyDiff || '')); body.append(det);
+  }
+  const md = typeof detail.markdown === 'string' ? detail.markdown : '';
   if (historyRaw || detail.markdownSource === 'raw' || detail.parseError) {
-    const pre = document.createElement('pre');
-    pre.textContent = markdown || '（该版本没有可显示的导演稿文本）';
-    body.append(pre);
-  } else if (markdown.trim()) {
-    const article = document.createElement('article');
-    article.className = 'script-preview';
-    article.innerHTML = renderMarkdown(markdown);
-    body.append(article);
-  } else {
-    body.append(noteEl('该版本没有可显示的导演稿文本。'));
-  }
-  if (detail.markdownExtra) {
-    const details = document.createElement('details');
-    const summary = document.createElement('summary');
-    summary.textContent = '旧导演稿中额外的手写文字';
-    const pre = document.createElement('pre');
-    pre.textContent = detail.markdownExtra;
-    details.append(summary, pre);
-    body.append(details);
-  }
+    const pre = document.createElement('pre'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = md || '（无文本）'; body.append(pre);
+  } else if (md.trim()) {
+    const art = document.createElement('article'); art.innerHTML = renderMarkdown(md); body.append(art);
+  } else body.append(noteEl('该版本没有可显示的导演稿文本。'));
 }
-
 async function runHistoryDiff() {
-  if (!historyCompare) { historyDiff = null; return; }
-  if (!historyDiffFrom || !historyDiffTo) return;
-  if (historyDiffFrom === historyDiffTo) {
-    historyDiff = null;
-    renderCompareBody();
-    return;
-  }
-  const dir = projectDir;
-  const epoch = pageEpoch;
-  const token = ++historyDiffToken;
-  $('historySummary').textContent = '正在对比版本…';
-  $('historyBody').replaceChildren(noteEl('正在对比…'));
+  if (!historyCompare || !historyDiffFrom || !historyDiffTo) return;
+  if (historyDiffFrom === historyDiffTo) { historyDiff = null; renderCompareBody(); return; }
+  const dir = projectDir; const epoch = pageEpoch; const token = ++historyDiffToken;
+  $('historyBody').replaceChildren(noteEl('正在对比版本差异…'));
   try {
     const body = await api('/api/script/diff?from=' + encodeURIComponent(historyDiffFrom) + '&to=' + encodeURIComponent(historyDiffTo));
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyDiffToken) return;
-    historyDiff = body.result;
-    renderCompareBody();
+    historyDiff = body.result; renderCompareBody();
   } catch (error) {
     if (epoch !== pageEpoch || projectDir !== dir || token !== historyDiffToken) return;
-    historyDiff = null;
-    $('historySummary').textContent = '';
     $('historyBody').replaceChildren(noteEl('对比失败：' + error.message, 'warn'));
   }
 }
-
 function renderDiffLines(text) {
-  const box = document.createElement('div');
-  box.className = 'diff-lines';
-  box.setAttribute('role', 'group');
-  box.setAttribute('aria-label', '逐行差异');
+  const box = document.createElement('div'); box.className = 'diff-lines';
   const value = String(text ?? '');
-  if (!value.trim()) {
-    const line = document.createElement('span');
-    line.className = 'diff-line meta';
-    line.textContent = '（没有差异内容）';
-    box.append(line);
-    return box;
-  }
+  if (!value.trim()) { box.innerHTML = '<span class="diff-line meta">（没有差异内容）</span>'; return box; }
   for (const line of value.split(/\r?\n/)) {
     const span = document.createElement('span');
     let cls = 'diff-line';
     if (line.startsWith('@@')) cls += ' hunk';
-    else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) cls += ' meta';
+    else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) cls += ' meta';
     else if (line.startsWith('+')) cls += ' add';
     else if (line.startsWith('-')) cls += ' del';
-    span.className = cls;
-    span.textContent = line || ' ';
-    box.append(span);
+    span.className = cls; span.textContent = line || ' '; box.append(span);
   }
   return box;
 }
-
-function renderTokens(tokens, side) {
-  const box = document.createElement('div');
-  box.className = side === 'before' ? 'diff-before' : 'diff-after';
-  for (const token of tokens ?? []) {
-    if (!token || !token.text) continue;
-    if (token.changed) {
-      const span = document.createElement('span');
-      span.className = side === 'before' ? 'tok-del' : 'tok-ins';
-      span.textContent = token.text;
-      box.append(span);
-    } else {
-      box.append(document.createTextNode(token.text));
-    }
-  }
-  return box;
-}
-
 function renderFieldDiff(field) {
-  const wrap = document.createElement('div');
-  wrap.className = 'diff-field';
-  const label = document.createElement('div');
-  label.className = 'diff-label';
+  const wrap = document.createElement('div'); wrap.className = 'diff-field';
+  const label = document.createElement('div'); label.className = 'diff-label';
   label.textContent = (field.label ?? field.key) + (field.change && field.change !== 'unchanged' ? ' · ' + (changeLabels[field.change] ?? field.change) : '');
   wrap.append(label);
-  if (field.inline && (field.inline.before?.length || field.inline.after?.length)) {
-    if (field.change !== 'added' && field.inline.before?.length) wrap.append(renderTokens(field.inline.before, 'before'));
-    if (field.change !== 'removed' && field.inline.after?.length) wrap.append(renderTokens(field.inline.after, 'after'));
-    return wrap;
-  }
   if (field.change !== 'added' && (field.change !== 'unchanged' || field.before)) {
-    const before = document.createElement('div');
-    before.className = 'diff-before';
-    before.textContent = field.before === '' ? '（空）' : String(field.before ?? '');
-    wrap.append(before);
+    const before = document.createElement('div'); before.className = 'diff-before'; before.textContent = String(field.before ?? '（空）'); wrap.append(before);
   }
   if (field.change !== 'removed' && (field.change !== 'unchanged' || field.after)) {
-    const after = document.createElement('div');
-    after.className = 'diff-after';
-    after.textContent = field.after === '' ? '（空）' : String(field.after ?? '');
-    wrap.append(after);
+    const after = document.createElement('div'); after.className = 'diff-after'; after.textContent = String(field.after ?? '（空）'); wrap.append(after);
   }
   return wrap;
 }
-
 function renderCompareBody() {
-  const body = $('historyBody');
-  body.replaceChildren();
-  if (historyDiffFrom === historyDiffTo) {
-    $('historySummary').textContent = '请选择两个不同的版本进行对比。';
-    body.append(noteEl('选择的起点与终点是同一版本，请更换其中一个版本。'));
-    return;
-  }
+  const body = $('historyBody'); body.replaceChildren();
+  if (historyDiffFrom === historyDiffTo) { body.append(noteEl('选择的起点与终点是同一版本，请更换其中一个版本。')); return; }
   const diff = historyDiff;
-  if (!diff) return;
-  if (diff.from?.commit !== historyDiffFrom || diff.to?.commit !== historyDiffTo) return;
-  const fromLabel = 'V' + (diff.from.revision ?? '?') + '（' + diff.from.shortCommit + '）';
-  const toLabel = 'V' + (diff.to.revision ?? '?') + '（' + diff.to.shortCommit + '）';
+  if (!diff || diff.from?.commit !== historyDiffFrom || diff.to?.commit !== historyDiffTo) return;
   const stats = diff.stats ?? {};
-  const statsText = diff.comparable
-    ? '分镜 ' + stats.shotsBefore + ' → ' + stats.shotsAfter + ' · 时长 ' + stats.durationBefore + ' → ' + stats.durationAfter + ' 秒 · 修改 ' + stats.modified + ' · 新增 ' + stats.added + ' · 删除 ' + stats.removed + ' · 移位 ' + stats.moved
-    : '无法结构化对比';
-  $('historySummary').textContent = fromLabel + ' → ' + toLabel + ' · ' + statsText + (diff.notes?.length ? ' · ' + diff.notes.join('；') : '');
-
-  const makePanel = title => {
-    const section = document.createElement('section');
-    section.className = 'diff-panel';
-    const heading = document.createElement('h3');
-    heading.textContent = title;
-    section.append(heading);
-    return section;
-  };
-  const appendFields = (panel, fields) => {
-    const list = (fields ?? []).filter(field => !historyChangesOnly || field.change !== 'unchanged');
-    for (const field of list) panel.append(renderFieldDiff(field));
-    return list.length;
-  };
-
-  if (historyDiffMode === 'yaml' || historyDiffMode === 'text') {
-    const panel = makePanel(historyDiffMode === 'yaml' ? '原始 YAML 逐行差异' : '导演稿逐行文本差异');
-    panel.append(renderDiffLines(historyDiffMode === 'yaml' ? diff.yamlDiff : diff.textDiff));
-    body.append(panel);
-    return;
+  $('historySummary').textContent = 'V' + (diff.from.revision ?? '?') + ' → V' + (diff.to.revision ?? '?')
+    + (diff.comparable ? ' · 分镜 ' + stats.shotsBefore + '→' + stats.shotsAfter + ' · 修改 ' + stats.modified + ' · 新增 ' + stats.added + ' · 删除 ' + stats.removed : '');
+  const makePanel = title => { const s = document.createElement('section'); s.className = 'diff-panel'; const h = document.createElement('h3'); h.textContent = title; s.append(h); return s; };
+  if (historyDiffMode === 'yaml' || historyDiffMode === 'text' || !diff.comparable) {
+    const p = makePanel(historyDiffMode === 'yaml' ? 'YAML 逐行差异' : '导演稿逐行文本差异');
+    p.append(renderDiffLines(historyDiffMode === 'yaml' ? diff.yamlDiff : diff.textDiff));
+    body.append(p); return;
   }
-
-  if (!diff.comparable) {
-    body.append(noteEl('至少一个版本无法解析为结构化剧本，以下仅展示逐行文本对比。', 'warn'));
-    const panel = makePanel('导演稿逐行文本差异');
-    panel.append(renderDiffLines(diff.textDiff));
-    body.append(panel);
-  } else {
-    const overview = makePanel('概览');
-    if (appendFields(overview, diff.overview?.fields)) body.append(overview);
-
-    const anchors = diff.anchors?.items ?? [];
-    const exclusions = diff.anchors?.exclusions ?? [];
-    if (anchors.length || exclusions.length) {
-      const panel = makePanel('角色与场景');
-      for (const item of anchors) {
-        const node = document.createElement('div');
-        node.className = 'diff-item';
-        const head = document.createElement('div');
-        head.className = 'diff-item-head';
-        head.append(document.createTextNode((item.name ?? item.id) + '（' + (item.kind ?? 'anchor') + ' · ' + item.id + '）'), changeBadge(item.change));
-        const meta = document.createElement('div');
-        meta.className = 'diff-item-meta';
-        meta.textContent = [item.summary, item.referencedBy?.length ? '被这些镜头引用：' + item.referencedBy.join('、') : null].filter(Boolean).join(' · ');
-        node.append(head);
-        if (meta.textContent) node.append(meta);
-        appendFields(node, item.fields);
-        panel.append(node);
-      }
-      for (const item of exclusions) {
-        const node = document.createElement('div');
-        node.className = 'diff-item';
-        const head = document.createElement('div');
-        head.className = 'diff-item-head';
-        head.append(document.createTextNode('排除项 ' + item.id), changeBadge(item.change));
-        node.append(head);
-        appendFields(node, item.fields);
-        panel.append(node);
-      }
-      body.append(panel);
+  const ov = (diff.overview?.fields ?? []).filter(f => !historyChangesOnly || f.change !== 'unchanged');
+  if (ov.length) { const p = makePanel('概览'); for (const f of ov) p.append(renderFieldDiff(f)); body.append(p); }
+  const sh = (diff.shots?.items ?? []).filter(s => !historyChangesOnly || s.change !== 'unchanged');
+  if (sh.length) {
+    const p = makePanel('分镜改动');
+    for (const shot of sh) {
+      const node = document.createElement('div'); node.className = 'diff-item';
+      const head = document.createElement('div'); head.className = 'diff-item-head';
+      head.append(document.createTextNode('镜头 ' + shot.shotId), changeBadge(shot.change)); node.append(head);
+      for (const f of (shot.fields ?? []).filter(field => !historyChangesOnly || field.change !== 'unchanged')) node.append(renderFieldDiff(f));
+      p.append(node);
     }
-
-    const shotItems = (diff.shots?.items ?? []).filter(shot => !historyChangesOnly || shot.change !== 'unchanged');
-    if (shotItems.length) {
-      const panel = makePanel('分镜');
-      for (const shot of shotItems) {
-        const node = document.createElement('div');
-        node.className = 'diff-item';
-        const head = document.createElement('div');
-        head.className = 'diff-item-head';
-        const title = shot.titleBefore || shot.titleAfter;
-        head.append(document.createTextNode('镜头 ' + shot.shotId + (title ? ' · ' + title : '')), changeBadge(shot.change));
-        const meta = document.createElement('div');
-        meta.className = 'diff-item-meta';
-        const parts = [];
-        if (shot.moved) parts.push('位置：第 ' + (shot.indexBefore != null ? shot.indexBefore + 1 : '—') + ' 位 → 第 ' + (shot.indexAfter != null ? shot.indexAfter + 1 : '—') + ' 位');
-        if (shot.engineBefore && shot.engineAfter && shot.engineBefore !== shot.engineAfter) parts.push('引擎：' + shot.engineBefore + ' → ' + shot.engineAfter);
-        else if (shot.engineAfter || shot.engineBefore) parts.push('引擎：' + (shot.engineAfter ?? shot.engineBefore));
-        if (shot.summary) parts.push(shot.summary);
-        meta.textContent = parts.join(' · ');
-        node.append(head);
-        if (meta.textContent) node.append(meta);
-        appendFields(node, shot.fields);
-        if (!historyChangesOnly && shot.unchangedFields?.length) {
-          const unchanged = document.createElement('div');
-          unchanged.className = 'diff-item-meta';
-          unchanged.textContent = '未变化字段：' + shot.unchangedFields.join('、');
-          node.append(unchanged);
-        }
-        panel.append(node);
-      }
-      if ((diff.shots.orderBefore ?? []).join(',') !== (diff.shots.orderAfter ?? []).join(',')) {
-        const details = document.createElement('details');
-        const summary = document.createElement('summary');
-        summary.textContent = '查看镜头顺序变化';
-        const pre = document.createElement('pre');
-        pre.textContent = '之前：' + (diff.shots.orderBefore ?? []).join(' → ') + '\n之后：' + (diff.shots.orderAfter ?? []).join(' → ');
-        details.append(summary, pre);
-        panel.append(details);
-      }
-      body.append(panel);
-    }
-
-    const postGroups = (diff.post ?? []).filter(group => (group.fields ?? []).some(field => !historyChangesOnly || field.change !== 'unchanged'));
-    if (postGroups.length) {
-      const panel = makePanel('声音与字幕');
-      for (const group of postGroups) {
-        const node = document.createElement('div');
-        node.className = 'diff-item';
-        const head = document.createElement('div');
-        head.className = 'diff-item-head';
-        head.textContent = group.label ?? group.key;
-        node.append(head);
-        appendFields(node, group.fields);
-        panel.append(node);
-      }
-      body.append(panel);
-    }
-
-    const metadata = makePanel('制作参数');
-    if (appendFields(metadata, diff.metadata?.fields)) body.append(metadata);
+    body.append(p);
   }
-
-  const related = diff.relatedFiles ?? [];
-  if (related.length || diff.relatedNote) {
-    const panel = document.createElement('section');
-    panel.className = 'diff-panel';
-    const heading = document.createElement('h3');
-    heading.textContent = '关联文件';
-    panel.append(heading);
-    if (diff.relatedNote) {
-      const note = document.createElement('p');
-      note.className = 'diff-item-meta';
-      note.textContent = diff.relatedNote;
-      panel.append(note);
-    }
-    if (related.length) {
-      const list = document.createElement('ul');
-      list.className = 'related-list';
-      const categoryLabels = { code: '代码', composition: '合成', other: '其他' };
-      for (const file of related) {
-        const li = document.createElement('li');
-        li.append(makeBadge(categoryLabels[file.category] ?? file.category ?? '文件', ''));
-        const code = document.createElement('code');
-        code.textContent = file.path;
-        li.append(code);
-        const metaText = [file.kind, file.shotId].filter(Boolean).join(' · ');
-        if (metaText) {
-          const meta = document.createElement('span');
-          meta.className = 'muted';
-          meta.textContent = metaText;
-          li.append(meta);
-        }
-        list.append(li);
-      }
-      panel.append(list);
-    } else {
-      const empty = document.createElement('p');
-      empty.className = 'diff-item-meta';
-      empty.textContent = '没有关联文件变化。';
-      panel.append(empty);
-    }
-    body.append(panel);
-  } else if (!historyChangesOnly || diff.comparable) {
-    const panel = document.createElement('section');
-    panel.className = 'diff-panel';
-    const heading = document.createElement('h3');
-    heading.textContent = '关联文件';
-    panel.append(heading);
-    const empty = document.createElement('p');
-    empty.className = 'diff-item-meta';
-    empty.textContent = '两个版本的剧本改动没有关联的代码或合成文件变化。';
-    panel.append(empty);
-    body.append(panel);
-  }
+  if (!body.childNodes.length) body.append(noteEl('所选两个版本之间没有检测到结构化改动。'));
 }
 
-// ---------------------------------------------------------------- environment (read-only)
+// ======================== Environment (Read-Only) ========================
 
 function renderEnvReport(report) {
   envReport = report;
   const summary = report.summary ?? {};
   const overall = envOverallLabels[summary.overall] ?? summary.overall ?? '未知';
-  $('envOverall').textContent = overall;
-  $('envOverall').className = 'pill ' + (summary.overall === 'ready' ? 'ok' : summary.overall === 'partial' ? 'reusable' : summary.overall === 'unknown' ? 'unknown' : 'missing');
-  $('envSummaryPill').textContent = overall;
-  $('envSummaryPill').className = $('envOverall').className;
+  const pillClass = 'pill ' + (summary.overall === 'ready' ? 'ok' : summary.overall === 'partial' ? 'reusable' : summary.overall === 'unknown' ? 'unknown' : 'missing');
+  $('envOverall').textContent = overall; $('envOverall').className = pillClass;
+  $('envSummaryPill').textContent = overall; $('envSummaryPill').className = pillClass;
   $('envHeadline').textContent = summary.headline ?? '';
   $('envSummaryText').textContent = (summary.headline ?? '') + (report.generatedAt ? ' · 最近回填 ' + new Date(report.generatedAt).toLocaleString() : '');
-  const blocking = $('envBlocking');
-  blocking.replaceChildren();
+
+  const hasAlert = summary.overall === 'blocked' || summary.overall === 'partial';
+  $('envTabDot').hidden = !hasAlert;
+
+  const blocking = $('envBlocking'); blocking.replaceChildren();
   const featureLabels = Object.fromEntries((report.features ?? []).map(item => [item.id, item.label]));
   const issues = [];
   for (const id of summary.blockedFeatures ?? []) issues.push('阻塞：' + (featureLabels[id] ?? id));
   for (const id of summary.optionalMissing ?? []) issues.push('可选未就绪：' + (featureLabels[id] ?? id));
-  for (const action of (report.nextActions ?? []).slice(0, 6)) issues.push((featureLabels[action.feature] ?? action.feature) + ' · ' + (envStatusLabels[action.status] ?? action.status) + ' · ' + action.label);
-  if (!issues.length && !report.features?.length) issues.push('可在对话中让 Agent 核查并回填已有工具与环境。');
-  for (const text of issues) {
-    const li = document.createElement('li');
-    li.textContent = text;
-    blocking.append(li);
+  for (const action of (report.nextActions ?? []).slice(0, 6)) {
+    issues.push((featureLabels[action.feature] ?? action.feature) + ' · ' + (envStatusLabels[action.status] ?? action.status) + ' · ' + action.label);
   }
-  const box = $('envFeatures');
-  box.replaceChildren();
-  if (!report.features?.length) {
-    const empty = document.createElement('p');
-    empty.className = 'env-meta';
-    empty.textContent = '尚无核查结果。请在对话中让 Agent 核查环境并回填结果，页面只读展示回填内容。';
-    box.append(empty);
-    return;
-  }
+  for (const text of issues) { const li = document.createElement('li'); li.textContent = text; blocking.append(li); }
+
+  const box = $('envFeatures'); box.replaceChildren();
+  if (!report.features?.length) { box.innerHTML = '<p class="env-meta">尚无核查结果。点击右上「复制：让 Agent 检查环境」即可回填。</p>'; return; }
   for (const item of report.features ?? []) {
-    const detail = document.createElement('details');
-    detail.className = 'env-item';
-    const summaryEl = document.createElement('summary');
-    const nameEl = document.createElement('strong');
-    nameEl.textContent = item.label;
-    const pill = document.createElement('span');
-    pill.className = 'pill ' + item.status;
-    pill.textContent = envStatusLabels[item.status] ?? item.status;
-    const note = document.createElement('span');
-    note.className = 'muted';
-    note.textContent = item.summary + (item.optional ? ' · 可选' : '');
-    summaryEl.append(nameEl, pill, note);
-    detail.append(summaryEl);
-    const body = document.createElement('div');
-    body.className = 'env-item-body';
-    const impact = document.createElement('p');
-    impact.className = 'muted';
-    impact.textContent = '影响：' + (item.impact ?? '—');
-    body.append(impact);
+    const detail = document.createElement('details'); detail.className = 'env-item';
+    const sum = document.createElement('summary');
+    const nameEl = document.createElement('strong'); nameEl.textContent = item.label;
+    const pill = document.createElement('span'); pill.className = 'pill ' + item.status; pill.textContent = envStatusLabels[item.status] ?? item.status;
+    const note = document.createElement('span'); note.className = 'muted'; note.textContent = item.summary + (item.optional ? ' · 可选' : '');
+    sum.append(nameEl, pill, note); detail.append(sum);
+    const body = document.createElement('div'); body.className = 'env-item-body';
     for (const check of item.checks ?? []) {
-      const row = document.createElement('div');
-      row.className = 'env-check';
-      const head = document.createElement('div');
-      head.className = 'row';
-      const label = document.createElement('strong');
-      label.textContent = check.label;
-      const badge = document.createElement('span');
-      badge.className = 'pill ' + check.status;
-      badge.textContent = envStatusLabels[check.status] ?? check.status;
-      head.append(label, badge);
-      if (check.required === false) {
-        const optional = document.createElement('span');
-        optional.className = 'pill';
-        optional.textContent = '可选';
-        head.append(optional);
-      }
-      row.append(head);
-      const location = document.createElement('div');
-      location.className = 'path';
-      location.textContent = [check.path, check.version].filter(Boolean).join(' · ');
-      if (location.textContent) row.append(location);
-      if (check.detail) {
-        const desc = document.createElement('div');
-        desc.textContent = check.detail;
-        row.append(desc);
-      }
-      if (check.action) {
-        const action = document.createElement('div');
-        action.textContent = '下一步：' + check.action;
-        row.append(action);
-      }
-      const stamp = document.createElement('div');
-      stamp.className = 'env-meta';
-      stamp.textContent = '最近检测：' + (check.lastCheckedAt ?? report.generatedAt ?? '—');
-      row.append(stamp);
+      const row = document.createElement('div'); row.className = 'env-check';
+      const head = document.createElement('div'); head.className = 'row';
+      const label = document.createElement('strong'); label.textContent = check.label;
+      const badge = document.createElement('span'); badge.className = 'pill ' + check.status; badge.textContent = envStatusLabels[check.status] ?? check.status;
+      head.append(label, badge); row.append(head);
+      const locText = [check.path, check.version].filter(Boolean).join(' · ');
+      if (locText) { const loc = document.createElement('div'); loc.className = 'path'; loc.textContent = locText; row.append(loc); }
+      if (check.detail) { const d = document.createElement('div'); d.textContent = check.detail; row.append(d); }
+      if (check.action) { const a = document.createElement('div'); a.textContent = '下一步：' + check.action; row.append(a); }
       body.append(row);
     }
-    detail.append(body);
-    box.append(detail);
+    detail.append(body); box.append(detail);
   }
 }
 
@@ -1911,13 +2577,63 @@ async function loadEnvironment(epoch = pageEpoch) {
     if (epoch !== pageEpoch) return;
     renderEnvReport(report);
   } catch (error) {
-    if (epoch !== pageEpoch) return;
-    $('envHeadline').textContent = '环境检测失败：' + error.message;
-    $('envSummaryText').textContent = '环境检测失败：' + error.message;
+    if (epoch === pageEpoch) $('envHeadline').textContent = '环境检测失败：' + error.message;
   }
 }
 
-async function selectTab(target) {
+// ======================== Tabs, Unified Back Stack & Mouse Side-Button ========================
+
+const tabs = [...document.querySelectorAll('[role=tab]')];
+let lastBackHandledAt = 0;
+
+function hasSecondaryView() {
+  return Boolean(pickerForced || historyMode || corkboardOpen || selectedView !== 'overview' || stageOverrideAsset);
+}
+
+function pushSecondaryState(kind) {
+  try {
+    if (window.history?.state?.mvwSecondary !== kind) {
+      window.history.pushState({ mvwSecondary: kind }, '');
+    }
+  } catch { /* ignore in restricted origins */ }
+}
+
+function clearSecondaryHistoryFlag() {
+  try {
+    if (!hasSecondaryView() && window.history?.state?.mvwSecondary) {
+      window.history.replaceState(null, '');
+    }
+  } catch { /* ignore */ }
+}
+
+async function navigateBack({ fromPopstate = false } = {}) {
+  const now = Date.now();
+  if (now - lastBackHandledAt < 120) return false;
+  if (!hasSecondaryView()) return false;
+  lastBackHandledAt = now;
+
+  if (pickerForced) {
+    pickerForced = false;
+    $('projectPicker').hidden = true;
+    syncToggleButtonStates();
+  } else if (historyMode) {
+    exitHistory();
+  } else if (corkboardOpen) {
+    corkboardOpen = false;
+    syncOverlayVisibility();
+  } else if (selectedView !== 'overview') {
+    const overviewTab = $('overviewTab');
+    if (overviewTab) await selectTab(overviewTab, { skipPush: true });
+  } else if (stageOverrideAsset) {
+    stageOverrideAsset = null;
+    renderStage(true);
+    renderMergedDock();
+  }
+  if (!fromPopstate) clearSecondaryHistoryFlag();
+  return true;
+}
+
+async function selectTab(target, { skipPush = false } = {}) {
   selectedView = target.getAttribute('aria-controls');
   for (const tab of tabs) {
     const selected = tab === target;
@@ -1925,29 +2641,22 @@ async function selectTab(target) {
     tab.tabIndex = selected ? 0 : -1;
     $(tab.getAttribute('aria-controls')).hidden = !selected;
   }
-  await loadView();
+  if (selectedView !== 'overview' && !skipPush) pushSecondaryState('tab:' + selectedView);
   if (selectedView === 'env') await loadEnvironment(pageEpoch);
 }
 
 async function switchProject(target) {
-  saveReviewPref(projectDir);
   const epoch = ++pageEpoch;
-  pickerForced = false;
-  projectDir = '';
-  resetProjectView('');
-  $('projectState').textContent = '切换中…';
-  $('projectPath').textContent = target ?? '未绑定项目';
-  $('projectPicker').hidden = true;
+  pickerForced = false; projectDir = ''; resetProjectView('');
+  $('projectState').textContent = '切换中…'; $('projectPath').textContent = target ?? '未绑定项目'; $('projectPicker').hidden = true;
   try {
     await post('/api/settings', { projectDir: target });
     if (epoch !== pageEpoch) return;
-    notice(target ? '已切换项目；旧审批已作废，旧轮询已停止' : '已清除当前工作区项目绑定');
-    await refresh(epoch);
-    await loadEnvironment(epoch);
+    notice(target ? '已切换项目' : '已清除当前工作区项目绑定');
+    await refresh(epoch); await loadEnvironment(epoch);
   } catch (error) {
     if (epoch !== pageEpoch) return;
-    notice('切换失败：' + error.message);
-    await refresh(epoch);
+    notice('切换失败：' + error.message); await refresh(epoch);
   }
 }
 
@@ -1962,49 +2671,87 @@ async function openSwitchPicker() {
       diagnostics: data.diagnostics ?? [], legacyHint: data.legacyHint ?? null, forced: true,
     });
     $('projectPicker').hidden = false;
-    $('projectPicker').scrollIntoView({ block: 'nearest' });
+    pushSecondaryState('picker');
+    syncToggleButtonStates();
   } catch (error) { notice(error.message); }
 }
 
-const tabs = [...document.querySelectorAll('[role=tab]')];
+// ======================== Event Listeners ========================
 
-$('reviewSection').addEventListener('change', event => {
-  reviewSection = event.target.value;
-  if (reviewSection === 'auto') selectedShot = null;
-  saveReviewPref(projectDir);
-  renderReview();
-});
-$('reviewShot').addEventListener('change', event => {
-  selectedShot = event.target.value;
-  saveReviewPref(projectDir);
-  renderReview();
-});
-$('diffFrom').addEventListener('change', event => {
-  historyDiffFrom = event.target.value;
-  historyDiff = null;
-  void runHistoryDiff().catch(error => notice(error.message));
-});
-$('diffTo').addEventListener('change', event => {
-  historyDiffTo = event.target.value;
-  historyDiff = null;
-  void runHistoryDiff().catch(error => notice(error.message));
-});
-$('diffChangesOnly').addEventListener('change', event => {
-  historyChangesOnly = event.target.checked;
-  if (historyCompare && historyDiff) renderCompareBody();
-});
-$('historySearch').addEventListener('input', event => {
-  historyQuery = event.target.value.trim();
+function timeFromPointerEvent(event) {
+  const track = $('timelineTrack');
+  if (!track || !timelineModel.totalSec) return 0;
+  const rect = track.getBoundingClientRect();
+  if (!rect.width) return 0;
+  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  return ratio * timelineModel.totalSec;
+}
+
+function showTimelineHoverTip(event) {
+  const tip = $('timelineHoverTip');
+  const track = $('timelineTrack');
+  if (!tip || !track || !timelineModel.totalSec) return;
+  const rect = track.getBoundingClientRect();
+  if (!rect.width) return;
+  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  const sec = ratio * timelineModel.totalSec;
+  const hit = findShotSegmentAt(sec);
+  tip.textContent = formatClock(sec) + (hit ? ' · ' + hit.shotId : '');
+  tip.style.left = (Math.min(96, Math.max(4, ratio * 100))) + '%';
+  tip.hidden = false;
+}
+
+const timelineTrackEl = $('timelineTrack');
+if (timelineTrackEl) {
+  timelineTrackEl.addEventListener('pointermove', event => {
+    showTimelineHoverTip(event);
+    if (timelineScrubbing) scrubTimelineTo(timeFromPointerEvent(event), { commit: false });
+  });
+  timelineTrackEl.addEventListener('pointerleave', () => {
+    if (!timelineScrubbing) {
+      const tip = $('timelineHoverTip');
+      if (tip) tip.hidden = true;
+    }
+  });
+  timelineTrackEl.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    timelineScrubbing = true;
+    timelineTrackEl.classList.add('is-scrubbing');
+    try { timelineTrackEl.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    showTimelineHoverTip(event);
+    scrubTimelineTo(timeFromPointerEvent(event), { commit: false });
+  });
+  const endScrub = event => {
+    if (!timelineScrubbing) return;
+    timelineScrubbing = false;
+    timelineTrackEl.classList.remove('is-scrubbing');
+    try { timelineTrackEl.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    scrubTimelineTo(timeFromPointerEvent(event), { commit: true });
+    const tip = $('timelineHoverTip');
+    if (tip) tip.hidden = true;
+  };
+  timelineTrackEl.addEventListener('pointerup', endScrub);
+  timelineTrackEl.addEventListener('pointercancel', endScrub);
+  timelineTrackEl.addEventListener('keydown', event => {
+    if (!timelineModel.totalSec) return;
+    if (event.key === 'ArrowLeft') { event.preventDefault(); scrubTimelineTo(currentTimelineSec - 5, { commit: true }); }
+    else if (event.key === 'ArrowRight') { event.preventDefault(); scrubTimelineTo(currentTimelineSec + 5, { commit: true }); }
+  });
+}
+
+$('diffFrom').addEventListener('change', e => { historyDiffFrom = e.target.value; historyDiff = null; void runHistoryDiff(); });
+$('diffTo').addEventListener('change', e => { historyDiffTo = e.target.value; historyDiff = null; void runHistoryDiff(); });
+$('diffChangesOnly').addEventListener('change', e => { historyChangesOnly = e.target.checked; if (historyCompare && historyDiff) renderCompareBody(); });
+$('historySearch').addEventListener('input', e => {
+  historyQuery = e.target.value.trim();
   if (historySearchTimer) clearTimeout(historySearchTimer);
   historySearchTimer = setTimeout(() => {
     historySearchTimer = null;
     void fetchVersionsPage({ cursor: null, append: false }).then(async () => {
       if (!historyMode || !versionsData?.available) return;
-      const target = historySelected && historyEntries.some(entry => entry.commit === historySelected)
-        ? historySelected : historyEntries[0]?.commit;
+      const target = historySelected && historyEntries.some(item => item.commit === historySelected) ? historySelected : historyEntries[0]?.commit;
       if (target) await selectHistoryVersion(target);
-      else renderHistoryEmpty();
-    }).catch(error => notice(error.message));
+    });
   }, 260);
 });
 
@@ -2012,115 +2759,294 @@ document.querySelector('[role=tablist]').addEventListener('keydown', event => {
   const index = tabs.indexOf(event.target);
   if (index < 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
-  const focus = { Home: 0, End: tabs.length - 1, ArrowLeft: (index + tabs.length - 1) % tabs.length,
-    ArrowRight: (index + 1) % tabs.length }[event.key];
+  const focus = { Home: 0, End: tabs.length - 1, ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length }[event.key];
   tabs[focus].focus();
-  void selectTab(tabs[focus]).catch(error => notice(error.message));
+  void selectTab(tabs[focus]).catch(err => notice(err.message));
+});
+
+document.addEventListener('keydown', event => {
+  const tag = (event.target?.tagName ?? '').toLowerCase();
+  if (['input', 'textarea', 'select', 'video', 'audio'].includes(tag)) return;
+  if (event.target?.getAttribute?.('role') === 'tab') return;
+  if (event.key === 'Escape' || (event.altKey && event.key === 'ArrowLeft')) {
+    if (hasSecondaryView()) {
+      event.preventDefault();
+      void navigateBack();
+      return;
+    }
+  }
+  if (selectedView !== 'overview' || !projectDir || historyMode) return;
+  if (event.key === 'ArrowLeft') {
+    if (corkboardOpen) { corkPage = Math.max(0, corkPage - 1); renderCorkboard(); }
+    else stepFilmItem(-1);
+  } else if (event.key === 'ArrowRight') {
+    if (corkboardOpen) { corkPage++; renderCorkboard(); }
+    else stepFilmItem(1);
+  }
+});
+
+// Mouse Side-Button Back support (both native WebView popstate AND raw button === 3)
+window.addEventListener('popstate', () => {
+  if (hasSecondaryView()) void navigateBack({ fromPopstate: true });
+});
+window.addEventListener('mouseup', event => {
+  if (event.button === 3 && hasSecondaryView()) {
+    event.preventDefault();
+    void navigateBack();
+  }
+});
+window.addEventListener('auxclick', event => {
+  if (event.button === 3 && hasSecondaryView()) event.preventDefault();
 });
 
 document.addEventListener('click', async event => {
+  // Click any sentence in the human-readable full screenplay to seek directly to that moment
+  const seekSentence = event.target.closest?.('.script-sentence[data-script-seek-shot]');
+  if (seekSentence) {
+    const shotId = seekSentence.dataset.scriptSeekShot;
+    const startSec = Number(seekSentence.dataset.scriptSeekSec) || 0;
+    masterActiveShotId = shotId;
+    scrubTimelineTo(startSec, { commit: true });
+    syncFullScriptActiveHighlight(shotId, { scroll: false });
+    return;
+  }
   const target = event.target.closest('button');
   if (!target) return;
   try {
-    if (tabs.includes(target)) await selectTab(target);
-    else if (target.dataset.openTab) {
-      const tab = tabs.find(item => item.getAttribute('aria-controls') === target.dataset.openTab);
-      if (tab) await selectTab(tab);
+    if (target.dataset.copyPrompt) { await copyPrompt(target.dataset.copyPrompt); return; }
+    if (tabs.includes(target)) {
+      const targetView = target.getAttribute('aria-controls');
+      // Clicking an already-active secondary tab (环境 / 帮助) toggles it closed back to 看片台
+      if (targetView !== 'overview' && selectedView === targetView) {
+        const overviewTab = $('overviewTab');
+        if (overviewTab) await selectTab(overviewTab, { skipPush: true });
+        clearSecondaryHistoryFlag();
+        return;
+      }
+      // Clicking 看片台 while a secondary overlay is open closes all overlays cleanly
+      if (targetView === 'overview' && (pickerForced || historyMode || corkboardOpen)) {
+        pickerForced = false;
+        $('projectPicker').hidden = true;
+        if (historyMode) exitHistory();
+        corkboardOpen = false;
+        syncOverlayVisibility();
+        clearSecondaryHistoryFlag();
+      }
+      await selectTab(target);
+      return;
     }
-    else if (target.dataset.selectProject) await switchProject(target.dataset.selectProject);
-    else if (target.id === 'switchProject') await openSwitchPicker();
-    else if (target.id === 'pickerCancel') {
-      pickerForced = false;
-      if (settingsCache) renderPickerFromSettings(settingsCache);
-      $('projectPicker').hidden = Boolean(projectDir);
-    } else if (target.id === 'pickerClear') {
-      await switchProject(null);
-    } else if (target.id === 'versionChip') {
-      if (historyMode) exitHistory();
-      else await enterHistory();
-    } else if (target.id === 'historyExit') {
-      exitHistory();
-    } else if (target.id === 'historyMore') {
-      if (historyNextCursor) await fetchVersionsPage({ cursor: historyNextCursor, append: true });
-    } else if (target.dataset.historyCommit) {
+    if (target.dataset.openTab) {
+      const tab = tabs.find(t => t.getAttribute('aria-controls') === target.dataset.openTab);
+      if (tab) await selectTab(tab);
+      return;
+    }
+    if (target.dataset.backToViewer) {
+      const overviewTab = $('overviewTab');
+      if (overviewTab) await selectTab(overviewTab, { skipPush: true });
+      clearSecondaryHistoryFlag();
+      return;
+    }
+    if (target.id === 'toggleStepsBtn') {
+      const box = $('allSteps');
+      const nextOpen = box.hidden || !box.open;
+      box.hidden = !nextOpen;
+      box.open = nextOpen;
+      target.textContent = nextOpen ? '收起 ▴' : '明细 ▾';
+      syncToggleButtonStates();
+      return;
+    }
+    if (target.id === 'themeToggle') { toggleTheme(); return; }
+    if (target.id === 'switchProject') {
+      if (pickerForced && !$('projectPicker').hidden) {
+        pickerForced = false;
+        $('projectPicker').hidden = true;
+        syncToggleButtonStates();
+        clearSecondaryHistoryFlag();
+      } else {
+        await openSwitchPicker();
+      }
+      return;
+    }
+    if (target.dataset.selectProject) { await switchProject(target.dataset.selectProject); return; }
+    if (target.id === 'pickerCancel') { pickerForced = false; $('projectPicker').hidden = true; syncToggleButtonStates(); clearSecondaryHistoryFlag(); return; }
+    if (target.id === 'pickerClear') { await switchProject(null); return; }
+    if (target.id === 'refresh') {
+      versionsLoaded = false; lastStatusSig = '';
+      await refresh(pageEpoch); await loadEnvironment(pageEpoch);
+      if (historyMode && projectDir) await enterHistory(historySelected || undefined);
+      showToast('已刷新最新项目状态');
+      return;
+    }
+
+    // Merged Bottom Dock Tabs (成片与分镜 / 定妆图 / 配音配乐 / 历史素材)
+    if (target.dataset.dockTab) {
+      dockTab = target.dataset.dockTab;
+      renderMergedDock();
+      return;
+    }
+
+    // Filmstrip & Stage Controls
+    if (target.dataset.selectFilm) {
+      if (corkboardOpen) { corkboardOpen = false; syncOverlayVisibility(); }
+      selectFilmItem(target.dataset.selectFilm);
+      return;
+    }
+    if (target.dataset.filmFilter) { filmFilter = target.dataset.filmFilter; renderFilmstrip(); return; }
+    if (target.dataset.audioFilter) { audioFilter = target.dataset.audioFilter; renderMergedDock(); return; }
+    if (target.dataset.historyFilter) { historyFilter = target.dataset.historyFilter; renderMergedDock(); return; }
+    if (target.id === 'stagePrev') { stepFilmItem(-1); return; }
+    if (target.id === 'stageNext') { stepFilmItem(1); return; }
+    if (target.id === 'stageBackToFilm') {
+      stageOverrideAsset = null; renderStage(true); renderMergedDock(); return;
+    }
+
+    // Preview Dock Asset (Anchor Image / Audio / History Render) on Left Stage
+    if (target.dataset.previewAssetId) {
+      const asset = findAssetById(target.dataset.previewAssetId);
+      if (asset) {
+        stageOverrideAsset = {
+          kind: target.dataset.previewKind || classifyAsset(asset).type,
+          asset,
+          title: target.dataset.previewTitle || asset.id,
+          meta: assetBaseName(asset.localPath),
+        };
+        const linkedShot = target.dataset.previewShotId;
+        if (linkedShot && unifiedShots.some(s => s.id === linkedShot)) {
+          masterActiveShotId = linkedShot;
+          selectedFilmId = linkedShot;
+          scriptChapter = 'shot';
+          renderScriptPanel();
+        }
+        renderStage(true);
+        renderMergedDock();
+        pushSecondaryState('preview');
+      }
+      return;
+    }
+
+    // Full-film screenplay line click: seek Master straight to that shot's timestamp!
+    if (target.dataset.scriptSeekShot) {
+      const shotId = target.dataset.scriptSeekShot;
+      const startSec = Number(target.dataset.scriptSeekSec) || 0;
+      masterActiveShotId = shotId;
+      scrubTimelineTo(startSec, { commit: true });
+      syncFullScriptActiveHighlight(shotId, { scroll: false });
+      return;
+    }
+
+    // Script Chapters & Pager
+    if (target.dataset.scriptChapter) {
+      scriptChapter = target.dataset.scriptChapter;
+      chapterPage = 0;
+      renderScriptPanel();
+      return;
+    }
+    if (target.dataset.jumpShot) {
+      selectFilmItem(target.dataset.jumpShot, { scrollIntoView: true, switchToFilmstrip: true });
+      return;
+    }
+    if (target.id === 'previousShot' || target.id === 'nextShot') {
+      const delta = target.id === 'previousShot' ? -1 : 1;
+      if (scriptChapter === 'shot' && unifiedShots.length) {
+        const curId = activeScriptShotId();
+        const idx = Math.max(0, unifiedShots.findIndex(s => s.id === curId));
+        const next = unifiedShots[idx + delta];
+        if (next) {
+          if (selectedFilmId === '__master__' && !stageOverrideAsset && currentMasterItem?.asset) {
+            const seg = timelineModel.segments.find(s => s.shotId === next.id);
+            const vid = $('viewerStage')?.querySelector('video');
+            masterActiveShotId = next.id;
+            if (vid && seg) vid.currentTime = seg.startSec;
+            updateTimelinePlayheadUI(seg?.startSec ?? 0);
+            renderScriptPanel();
+          } else {
+            selectFilmItem(next.id, { scrollIntoView: true });
+          }
+        }
+      } else {
+        chapterPage = Math.max(0, chapterPage + delta);
+        renderScriptPanel();
+      }
+      return;
+    }
+
+    // Mode B: Director Corkboard
+    if (target.id === 'scriptCorkboardBtn' || target.id === 'filmstripCorkboardBtn') {
+      corkboardOpen = !corkboardOpen;
+      if (corkboardOpen) { historyMode = false; corkPage = 0; renderCorkboard(); pushSecondaryState('corkboard'); }
+      else clearSecondaryHistoryFlag();
+      syncOverlayVisibility();
+      return;
+    }
+    if (target.id === 'corkboardExit') { corkboardOpen = false; syncOverlayVisibility(); clearSecondaryHistoryFlag(); return; }
+    if (target.dataset.corkFilter) { corkFilter = target.dataset.corkFilter; corkPage = 0; renderCorkboard(); return; }
+    if (target.id === 'corkboardPrev') { corkPage = Math.max(0, corkPage - 1); renderCorkboard(); return; }
+    if (target.id === 'corkboardNext') { corkPage++; renderCorkboard(); return; }
+    if (target.dataset.corkSelectShot) {
+      corkboardOpen = false; syncOverlayVisibility();
+      selectFilmItem(target.dataset.corkSelectShot, { scrollIntoView: true, switchToFilmstrip: true });
+      return;
+    }
+
+    // Secondary View: Version History
+    if (target.id === 'versionChip') {
+      if (historyMode) { exitHistory(); clearSecondaryHistoryFlag(); }
+      else { pushSecondaryState('history'); await enterHistory(); }
+      return;
+    }
+    if (target.id === 'historyExit') { exitHistory(); clearSecondaryHistoryFlag(); return; }
+    if (target.id === 'historyMore') { if (historyNextCursor) await fetchVersionsPage({ cursor: historyNextCursor, append: true }); return; }
+    if (target.dataset.historyCommit) {
       if (historyCompare) {
         const commit = target.dataset.historyCommit;
-        const currentCommit = currentVersionCommit();
-        if (currentCommit && commit !== currentCommit) { historyDiffFrom = commit; historyDiffTo = currentCommit; }
-        else {
-          historyDiffTo = commit;
-          historyDiffFrom = historyEntries.find(entry => entry.commit !== commit)?.commit || historyDiffFrom;
-          if (historyDiffFrom === historyDiffTo) historyDiffFrom = currentCommit && currentCommit !== commit ? currentCommit : historyDiffFrom;
-        }
+        const cur = currentVersionCommit();
+        if (cur && commit !== cur) { historyDiffFrom = commit; historyDiffTo = cur; }
+        else historyDiffTo = commit;
       }
       await selectHistoryVersion(target.dataset.historyCommit);
-    } else if (target.id === 'historyCompare') {
+      return;
+    }
+    if (target.id === 'historyCompare') {
       if (!historyMode) return;
-      historyCompare = !historyCompare;
-      historyDiff = null;
+      historyCompare = !historyCompare; historyDiff = null;
       if (historyCompare) {
         const pair = defaultComparePair(historySelected || currentVersionCommit());
-        historyDiffFrom = pair.from; historyDiffTo = pair.to;
-        historyDiffMode = 'structured';
-        if (historyDetail) renderHistoryDetail();
-        else void runHistoryDiff();
-      } else if (historyDetail) {
-        renderHistoryDetail();
+        historyDiffFrom = pair.from; historyDiffTo = pair.to; historyDiffMode = 'structured';
       }
-    } else if (target.id === 'historyRawMode') {
-      historyRaw = !historyRaw;
       if (historyDetail) renderHistoryDetail();
-    } else if (target.id === 'historyTextMode') {
-      historyDiffMode = historyDiffMode === 'text' ? 'structured' : 'text';
-      syncHistoryControls();
-      if (historyDiff) renderCompareBody();
-    } else if (target.id === 'historyYamlMode') {
-      historyDiffMode = historyDiffMode === 'yaml' ? 'structured' : 'yaml';
-      syncHistoryControls();
-      if (historyDiff) renderCompareBody();
-    } else if (target.id === 'diffSwap') {
-      const swap = historyDiffFrom; historyDiffFrom = historyDiffTo; historyDiffTo = swap;
-      historyDiff = null;
-      syncHistoryControls();
-      await runHistoryDiff();
-    } else if (target.dataset.reviewShot) {
-      if (historyMode) exitHistory();
-      reviewSection = 'shots';
-      selectedShot = target.dataset.reviewShot;
-      saveReviewPref(projectDir);
-      if (selectedView !== 'script') {
-        const scriptTab = tabs.find(tab => tab.getAttribute('aria-controls') === 'script');
-        if (scriptTab) selectTab(scriptTab);
-      }
-      renderReview();
-      $('reviewShot').focus();
-    } else if (['previousShot', 'nextShot'].includes(target.id)) {
-      const select = $('reviewShot');
-      const index = select.selectedIndex + (target.id === 'previousShot' ? -1 : 1);
-      if (index < 0 || index >= select.options.length) return;
-      selectedShot = select.options[index].value;
-      saveReviewPref(projectDir);
-      renderReview();
-    } else if (target.id === 'refresh') {
-      versionsLoaded = false;
-      await refresh(pageEpoch);
-      await loadEnvironment(pageEpoch);
-      if (selectedView === 'script' && historyMode && projectDir) await enterHistory(historySelected || undefined);
+      else if (historyCompare) void runHistoryDiff();
+      return;
     }
+    if (target.id === 'historyRawMode') { historyRaw = !historyRaw; if (historyDetail) renderHistoryDetail(); return; }
+    if (target.id === 'historyTextMode') { historyDiffMode = historyDiffMode === 'text' ? 'structured' : 'text'; syncHistoryControls(); if (historyDiff) renderCompareBody(); return; }
+    if (target.id === 'historyYamlMode') { historyDiffMode = historyDiffMode === 'yaml' ? 'structured' : 'yaml'; syncHistoryControls(); if (historyDiff) renderCompareBody(); return; }
+    if (target.id === 'diffSwap') { const t = historyDiffFrom; historyDiffFrom = historyDiffTo; historyDiffTo = t; historyDiff = null; syncHistoryControls(); await runHistoryDiff(); return; }
   } catch (error) { notice(error.message); }
 });
+
+// ======================== Auto-Sync & Gentle Polling ========================
 
 function recheckWorkspace() {
   if (!document.hidden) void syncWorkspace().catch(error => notice(error.message));
 }
 recheckWorkspace();
+
 addEventListener('focus', async () => {
   await syncWorkspace().catch(error => notice(error.message));
+  if (workspaceKey && projectDir && !isMediaPlaying()) void refresh(pageEpoch, { silent: true });
   if (workspaceKey && selectedView === 'env') await loadEnvironment(pageEpoch);
 });
-document.addEventListener('visibilitychange', recheckWorkspace);
-setInterval(() => { if (workspaceKey !== pageKey) recheckWorkspace(); }, 2500);
-const preferences = window.miniapp?.host?.ui?.subscribe?.(({ theme }) => {
-  document.documentElement.dataset.theme = theme;
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    recheckWorkspace();
+    if (workspaceKey && projectDir && !isMediaPlaying()) void refresh(pageEpoch, { silent: true });
+  }
 });
+setInterval(() => {
+  if (document.hidden) return;
+  if (workspaceKey !== pageKey) recheckWorkspace();
+  if (workspaceKey && projectDir && !isMediaPlaying() && !historyMode) void refresh(pageEpoch, { silent: true });
+}, 6000);
+
+const preferences = window.miniapp?.host?.ui?.subscribe?.(({ theme }) => { if (theme) applyTheme(theme); });
 addEventListener('pagehide', () => preferences?.dispose(), { once: true });

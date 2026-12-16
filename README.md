@@ -41,6 +41,7 @@
 | [docs/tools-integration-spec.md](docs/tools-integration-spec.md) | HyperFrames / FFmpeg / VSR / ComfyUI 集成契约与零硬编码薄适配器规范 |
 | [docs/codex-implementation-spec.md](docs/codex-implementation-spec.md) | **Codex 实施交接规范**：Phase 1–4 文件清单、不可妥协铁律、官方 API 校验规则与零付费验收命令 |
 | [docs/script-version-management.md](docs/script-version-management.md) | **剧本版本管理设计**：基于项目 Git 的只读版本历史、结构化差异对比与受控恢复 |
+| [docs/workbench-ux-spec.md](docs/workbench-ux-spec.md) | **工作台前端交互与视觉规范**：液态玻璃纯阅览看片台、统一成片/故事板胶片带与零滚动模式 A+B 剧本阅读 |
 
 ### 创作与制作规程（按制作阶段分类）
 | 分类 | 文档 | 内容范围 |

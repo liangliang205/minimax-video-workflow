@@ -62,7 +62,7 @@ export function zipBuffer(entries) {
   return Buffer.concat([...locals, centralBuffer, end]);
 }
 
-const include = ['.minimax-plugin', 'package.json', 'icon.png', 'servers.mcp.json', 'skills', 'miniapp', 'README.md', 'INSTALL.md'];
+const include = ['.minimax-plugin', 'package.json', 'icon.png', 'minireel-icon.png', 'servers.mcp.json', 'skills', 'miniapp', 'README.md', 'INSTALL.md'];
 
 await rm(target, { recursive: true, force: true });
 await mkdir(target, { recursive: true });
