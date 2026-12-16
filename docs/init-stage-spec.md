@@ -84,6 +84,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 ### 模块 4：`shots[]`（有序分镜、镜内节拍与双轨路由）
 每个分镜 `shot` 包含：
 - `shot_id` / `title` / `scene_group` / `source_excerpt`
+- `dramatic_intent`（可选，1–500 字符）：本镜要让观众看懂什么，只供导演与审稿，不写入 H3 Prompt，也不是 API 参数；会渲染到 `script.md` 与 `script.preview.html`，旧剧本可缺省。详见 [剧本创作与审稿指南](script-craft-guide.md)。
 - **`engine`**: **`'h3_video' | 'hyperframes_code'`**（决定本镜走 H3 AI 视频还是 M4 编写的 HyperFrames 代码视频）
 - **`video_route`**（当 `engine === 'h3_video'` 时必填，严格对齐官方 `/v2/video_generation`）：
   - `mode`: **`'t2va' | 'i2va_first' | 'i2va_last' | 'i2va_first_last' | 'r2va'`**
@@ -91,11 +92,11 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
   - `resolution_override`: 可选 `'480P' | '768P' | '2K'`（按所选模型能力校验）
   - `generate_audio`: `boolean`（默认按 `shot.audio.mode` 自动推导：原生对白/环境音为 `true`，纯旁白/静音为 `false`）
   - `use_context_ir`: `boolean`（可选，是否先调用 `/v2/h3_context_ir` 深化多模态 Prompt）
-  - `r2va_refs`（仅 `mode === 'r2va'` 时允许，与首尾帧**严格互斥**）：`reference_image`（≤ 9）、`reference_video`（≤ 3，总长 ≤ 15s）、`reference_audio`（≤ 3，总长 ≤ 15s，可用于固定角色音色）
+  - `r2va_refs`（仅 `mode === 'r2va'` 时允许，与首尾帧**严格互斥**）：`reference_image`（≤ 9）、`reference_video`（≤ 3，总长 ≤ 15s）、`reference_audio`（≤ 3，总长 ≤ 15s，可用于固定角色音色）；三类**合计 ≤ 12 项**，音频必须搭配至少一张参考图或一段参考视频，`video_extend` 续接视频也计入数量
 - **`code_video_spec`**（当 `engine === 'hyperframes_code'` 时必填）：
   - `visual_type`: `'chart' | 'ui_demo' | 'kinetic_type' | 'title_card' | 'diagram' | 'custom'`
   - `data_payload`: 图表数据、文案卡片内容、高亮重点（纯数据，不写实现代码）
-  - `registry_hints`: 可选 HyperFrames Registry 组件建议
+  - `registry_hints`: 可选 HyperFrames Registry 组件建议（检索与挂载方式见 [HyperFrames 代码镜头与总剪辑指南](hyperframes-authoring-guide.md)）
 - `anchor_refs[]`: 本镜引用的锚点 ID（角色/场景/道具/音色）
 - `continuity`:
   - `mode`: `'chain_start' | 'tail_frame' | 'video_extend' | 'hard_cut'`
@@ -110,6 +111,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 - `beats[]`（镜内多阶段节拍，至少 1 个）：
   - `beat_id` / `start_sec` / `end_sec` / `camera` / `start_state` / `action` / `dialogue[]` / `end_state`
   - `dialogue[].role` 可显式区分旁白（`narration`）和角色对白（`dialogue`）。旧剧本中，旁白、解说、画外音等说话人按旁白处理。其余未标角色的 TTS 台词默认按旁白处理，已绑定角色锚点的对白除外。
+  - `dialogue[].speech_text`（可选）：送读稿，实际发给 TTS 的文本（中文读法、`<#x#>` 停顿、行内纠音或语气标签）；显示、字幕与导演稿仍用 `text`。停顿标记只能放在两段可发音文字之间，范围 0.01–99.99 秒、最多两位小数、不能连续叠加或放在首尾，否则计划核对以 `SPEECH_PAUSE_MARKER_INVALID` 拒收。`script.md` 与 HTML 预览会在台词后显示 `（读法：…）`。
 - `acceptance[]`: 本镜视觉与信息验收清单（供阶段 4 M4 多模态截图质检逐项打钩）
 
 **全片旁白音色一致。** 片头、正文、片尾和补录统一使用 `tts_voiceover`，复用同一旁白锚点。情绪与语速可随内容调整。角色对白可保留各自的声音。
@@ -117,7 +119,8 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 剧本审核比较已声明的旁白 `voice_id`，定妆绑定和合成前再比较实际绑定值。即使锚点别名不同，实际音色 ID 也必须一致。台词显式指定的音色优先，其次是镜头的旁白音色，最后才按说话人查找。宿主回交多句旁白时须为每条音频提供实际使用的 `voiceId`，缺失或不符则保留待处理工单。交付前还须试听，确认生成或导入的音频听感一致。
 
 ### 模块 5：`post_production`（后期合成契约——严格与单镜生成隔离）
-- `audio_tracks[]`: 旁白轨（TTS）、配乐轨（MiniMax BGM 风格/情绪/分段 Cue：`enter / duck / mute / swell / exit`）、音效轨（SFX）
+- `audio_tracks[]`: 旁白轨（TTS）、配乐轨（MiniMax BGM；`kind: bgm` 可选 `caption` ≤2000 字符、`lyrics` ≤3500 字符、`is_instrumental`；非纯音乐必须有 `lyrics`，纯音乐不填歌词；Speech 2.8 停顿/语气标签不得入歌词；分段 Cue：`enter / duck / mute / swell / exit`）、音效轨（SFX）
+- **配乐约束**：引擎按 bgm 轨自动生成 `Global Metadata / Vocal Details / Arrangement` 三段 Caption（`caption` 可覆盖）；`caption`/`lyrics` 同样接受禁词核对；生成后 `bgm-request.json` 指纹变化会重生成。
 - `subtitles`: 是否启用 **MiniMax ASR** 自动对齐、字幕样式主题、避让安全区
 - `overlays[]`: 标题条、角标、免责声明、数据浮层（**硬规则：严禁混入 H3 Video 生成 Prompt，统一在 HyperFrames 总剪辑阶段叠加**）
 - `master`: 目标响度（默认 `-14 LUFS`）、转场策略、片头片尾规范
@@ -132,7 +135,8 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 2. **时长与规格核对**：
    - `engine === 'h3_video'` 镜头时长是否落在所选 H3 模型合法整数范围（`4–15s` 或 `5–15s`），且已确定的分辨率与 `ratio` 组合合法（如 `t2va` 禁止 `adaptive`、`Lite/NC` 禁止 `adaptive`、`Highspeed/Lite/Max/NC` 不支持 `2K`）；项目未设置默认分辨率且镜头无 `resolution_override` 时，分辨率在 `video_prompt` 阶段按镜头选择后再校验；
    - 全片总时长是否在 `target_duration_sec ± duration_tolerance_sec` 内；
-   - 台词字数与 `duration_sec` 是否存在明显语速超载告警。
+   - 台词字数与 `duration_sec` 是否存在明显语速超载告警（按剥离停顿/语气标签后的送读稿估算语速，并把 `<#x#>` 停顿秒数计入台词时长）；
+   - H3 镜头节拍超过 3 个（`PLAN_AUDIT_BEAT_DENSITY`）或 `native_speech` 镜头在最后一条对白后仍有镜内节拍（`PLAN_AUDIT_SPEECH_BEAT_CONFLICT`）时给出 warning（不拒收），依据见 [H3 分镜与表演指南](h3-storyboard-guide.md)。H3 镜头节拍同时写了相同的 `start_state` 与 `end_state` 时给出 `PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收），依据见 [剧本创作与审稿指南](script-craft-guide.md)。
 3. **锚点对账、模式互斥与参考容量核对**：
    - 所有 `anchor_refs` 与 `speaker_voice_anchor_id` 是否在 `anchors.entities` 中有定义；
    - **硬互斥检查**：`i2va`（`first_frame / last_frame`）与 `r2va`（`reference_image / reference_video / reference_audio`）严禁混用；
@@ -142,7 +146,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
    - `hyperframes_code` 镜头与 `h3_video` 镜头之间的切换边界是否明确声明 `hard_cut` 或转场说明。
 5. **前后期边界与红线核对**：
    - 检查单镜 `beats.action` 中是否误混入了「加字幕 / 叠大字 / 配 BGM」等后期指令（提示移入 `post_production`）；
-   - 检查全局与分镜 `forbidden_term` 禁词红线。
+   - 检查全局与分镜 `forbidden_term` 禁词红线（含 `shots[].dramatic_intent` 的 `scope: all` 词语）。
 
 ---
 

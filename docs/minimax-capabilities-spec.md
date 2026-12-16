@@ -14,9 +14,9 @@
 | **视频提示词增强** | `MiniMax-H3`（`h3_context_ir`） | `POST /v2/h3_context_ir` | 深度理解文本+图+音+视频多模态上下文，返回结构化 `integrated_multimodal_description` + 声景 + 配乐描述，**不扣视频生成费** |
 | **视频 768P→2K 再生** | `MiniMax-H3`（`regeneration`） | `POST /v2/video_regeneration` | 将符合 H3 `768P` 规格的视频再生为 `2K`（支持按 `source_task_id` 或 `base_video`） |
 | **图像生成 & 编辑** | `MiniMax-H3-Image`、`MiniMax-H3-Image-Highspeed` | `POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/images/context_ir` / `mmx image generate` | 文生图 + **1–16 张参考图编辑**；`1K / 2K / 4K` 或自定义 `WIDTHxHEIGHT`；单次最多 `n=10`；**非幂等，超时 ≥ 600s，严禁自动重试** |
-| **语音合成（TTS）** | `speech-2.8-hd`、`speech-2.8-turbo` | `POST /v1/t2a_v2`（同步/流式）+ 异步长文本 / `mmx speech synthesize` | 40 语种、7 情绪、停顿 `<#x#>`、拼音/IPA 纠音、19 种拟声词标签（`(laughs)`/`(sighs)` 等）；**原生支持 `subtitle_enable` 输出词/句级毫秒时间戳**；支持音色克隆与音色设计 |
+| **语音合成（TTS）** | `speech-2.8-hd`、`speech-2.8-turbo` | `POST /v1/t2a_v2`（同步/流式）+ 异步长文本 / `mmx speech synthesize` | 40 语种、7 情绪（`fluent`/`whisper` 仅 2.6）、停顿 `<#x#>`（仅两段可发音文字之间，0.01–99.99 秒，最多两位小数，不叠加）、拼音/IPA 纠音、19 种拟声词标签（`(laughs)`/`(sighs)` 等）；**原生支持 `subtitle_enable` 输出词/句级毫秒时间戳**；中文项目必须显式指定中文 voice ID（默认音色为英文）；支持音色克隆与音色设计 |
 | **语音识别（ASR）** | `asr-1.0` | `POST /v1/speech_to_text` | `multipart/form-data`（≤ 500s、≤ 50MB）；输出 `json / verbose_json / srt / vtt`；支持 `timestamp_level=word\|sentence` 与多说话人分离（`S1/S2`） |
-| **背景音乐（BGM）** | `music-3.0`（云端首选）/ `MiniMax-Music3`（本地次选） | 首选：`POST /v1/music_generation`；次选：本地 **ComfyUI / Diffusers（8–24GB VRAM）/ SGLang-Omni** | 云端支持 `is_instrumental: true`（纯音乐 BGM 无需歌词）、结构标签、`44100Hz` mp3/wav；本地版最长 5 分钟 32kHz 立体声 WAV（供无云端 Music API 权限或离线降级使用） |
+| **背景音乐（BGM）** | `music-3.0`（云端首选；2026-08-20 起不再向新用户开放）/ `MiniMax-Music3`（本地次选） | 首选：`POST /v1/music_generation`；次选：本地 **ComfyUI / Diffusers（8–24GB VRAM）/ SGLang-Omni / 已有素材** | 官方 `prompt` ≤2000、`lyrics` ≤3500（非纯音乐必填）、`is_instrumental` 默认 `false`（本仓库默认 `true` 并显式发送）；支持段落标签与 `audio_setting`（16000/24000/32000/44100 Hz，mp3/wav/pcm）；本地版最长 5 分钟 32kHz 立体声 WAV（离线降级） |
 | **文件上传通道** | Platform Files | `POST /v1/files/upload` | 本地素材直传获取 `mm_file://{file_id}`（7 天有效），**彻底免除第三方公网图床/腾讯云中转** |
 
 ---
@@ -45,23 +45,27 @@
 | `i2va_first` | `text` + 1× `image_url(role=first_frame)` | 恒按首帧 `adaptive` | 锚点首帧起拍、**上一镜实测尾帧承接链** |
 | `i2va_last` | `text` + 1× `image_url(role=last_frame)` | 恒按尾帧 `adaptive` | 倒推收敛到指定定格画面 |
 | `i2va_first_last` | `text` + `first_frame` + `last_frame` | 恒按首尾帧 `adaptive` | 精准起止构图过渡、转场镜头 |
-| `r2va` | `text` + 任意组合：`reference_image`(≤9)、`reference_video`(≤3)、`reference_audio`(≤3) | 可选，默认 `adaptive`（`Lite/NC` 须显式指定） | **多锚点一致性表演**（固定角色+场景+参考动作视频+参考音色说话！） |
+| `r2va` | `text` + 任意组合：`reference_image`(≤9)、`reference_video`(≤3)、`reference_audio`(≤3)，**合计 ≤12 项** | 可选，默认 `adaptive`（`Lite/NC` 须显式指定） | **多锚点一致性表演**（固定角色+场景+参考动作视频+参考音色说话！） |
+
+> **官方结构化写词（仅提示词内部结构，不是 API 参数）**：前四种模式按 `integrated_multimodal_description` → `overall_soundscape` → `non_diegetic_music` 顺序；Ref2VA 按 `subject_definitions` → `summary` → `retention_analysis` → `detailed_description` → `overall_soundscape` → `non_diegetic_music` 顺序。画面与声音描述用英文，对白、歌词和画内文字保留原语言。静态闸门会校验结构化提示词的缺项、模式匹配与顺序，普通非结构化提示词仍可使用。
 
 > **引擎硬门禁（Schema + Pre-Flight 双重拦截）**：
 > 1. **绝对互斥**：`first_frame / last_frame` 与 `reference_image / reference_video / reference_audio` **严禁在同一请求混用**；
-> 2. **媒体规格预检**（请求总大小 ≤ 64 MB，推荐通过 `/v1/files/upload` 转 `mm_file://{file_id}`）：
+> 2. **Ref2VA 容量与配对**：图片 ≤ 9、视频 ≤ 3、音频 ≤ 3，**合计 ≤ 12 项**；音频必须搭配至少 1 张参考图或 1 段参考视频；`video_extend` 注入的上一镜续接视频同样计入视频数与总项数；
+> 3. **媒体规格预检**（请求总大小 ≤ 64 MB，推荐通过 `/v1/files/upload` 转 `mm_file://{file_id}`）：
 >    - 图片：`JPG/JPEG/PNG/WEBP/HEIC/HEIF`，单张 ≤ 30 MB，宽高 `[256, 5760]`，宽高比 `[0.4, 2.5]`，参考图 ≤ 9 张；
 >    - 参考视频：`MP4/MOV`（H.264/H.265 + AAC/MP3），单条 ≤ 50 MB，≤ 3 条，单段 `[2, 15]s` 且**总时长 ≤ 15s**，帧率 `[23.976, 60]`；
 >    - 参考音频：`WAV/MP3`，单条 ≤ 15 MB，≤ 3 条，单段 `[2, 15]s` 且**总时长 ≤ 15s**。
-> 3. **任务查询窗口**：`/v2/query/video_generation/{task_id}` 与 `/v2/list/video_generation` 仅保留 **最近 7 天** 任务，结果 URL 限时有效——Worker 成功后必须**立即下载落盘并计算 sha256 登记进 `assets/manifest.json`**；同时 `/v2/list/video_generation` 直接赋能 `UNKNOWN` 付费锁核查！
+> 4. **任务查询窗口**：`/v2/query/video_generation/{task_id}` 与 `/v2/list/video_generation` 仅保留 **最近 7 天** 任务，结果 URL 限时有效——Worker 成功后必须**立即下载落盘并计算 sha256 登记进 `assets/manifest.json`**；同时 `/v2/list/video_generation` 直接赋能 `UNKNOWN` 付费锁核查！
 
 ---
 
 ## 3. H3-Image 规格与非幂等防呆锁
 
-- **文生图**：`POST /v1/images/generations`（支持 `disable_prompt_enhanced: true/false`）。
-- **多图编辑**：`POST /v1/images/edits`（支持 **1–16 张参考图**，单张 ≤ 64 MiB，宽高 `[128, 8192]`，长短边比 ≤ `4:1`，支持 `mm_file://{file_id}` 或 multipart；编辑模式恒开启提示词增强）。
-- **尺寸策略**：二选一互斥——要么传精确 `size: "WIDTHxHEIGHT"`（面积 `655,360 .. 20,000,000 px`，比例 `1:3 .. 3:1`），要么省略 `size`（或 `auto`）并传 `aspect_ratio` + `area: 1K | 2K | 4K`（默认 `4K`；如 `2K + 16:9` 输出 `2720x1536`）。
+- **文生图**：`POST /v1/images/generations`（支持 `disable_prompt_enhanced: true/false`）。按官方随附脚本口径，平台生成路径（HTTP 客户端与生成 worker）未显式指定时默认发送 `disable_prompt_enhanced: true`（关闭扩写）；显式传 `false` 才开启扩写。
+- **多图编辑**：`POST /v1/images/edits`（支持 **1–16 张参考图**，单张 ≤ 64 MiB，宽高 `[128, 8192]`，长短边比 ≤ `4:1`，支持 `mm_file://{file_id}` 或 multipart；编辑模式恒开启提示词增强，不发送该开关）。提示词按输入顺序使用 `<Picture 1>`、`<Picture 2>`…；用英文描述最终整张画面，保留画中文字原文，并分别说明每张图的贡献、修改区域与必须保留的细节。启用标签时不得越界，且需覆盖每张输入图。
+- **尺寸策略**：二选一互斥——要么传精确 `size: "WIDTHxHEIGHT"`（面积 `655,360 .. 20,000,000 px`，比例 `1:3 .. 3:1`），要么省略 `size`（或 `auto`）并传 `aspect_ratio` + `area: 1K | 2K | 4K`（默认 `4K`；如 `2K + 16:9` 输出 `2720x1536`）。约 1600 万像素是官方推荐工作点，2000 万像素是接口上限；制作视频资产时先对齐目标镜头比例完成构图，再出高分辨率定稿。
+- **扩写与失败检查**：接口返回扩写文本（如 `revised_prompt` / `expanded_prompt`）时，引擎将其写入锚点资产 `assets/manifest.json` 的 `metadata.revised_prompt`，便于排查改图后背景或服装变化的原因。返回结果必须检查 `failed_count` 与 `failures`（以及实际返回张数是否少于请求的 `n`）；任一项表明部分失败时，不视为完整成功，任务进入待人工核实状态，不自动重试。
 - **付费防呆铁律**：官方文档明确警告 **H3-Image 非幂等，服务端最长等待 600s，断连也会照常扣费**。因此客户端必须设置 `timeout >= 600s` 且 **`max_retries = 0`**，同样纳入引擎单飞文件锁与 `UNKNOWN` 熔断管理！
 
 ---
@@ -84,15 +88,17 @@
 ## 5. 音频闭环执行顺序（对齐官方 TTS / BGM / ASR 能力）
 
 1. **① 配音最优先（`speech-2.8-hd` / `speech-2.8-turbo`）**：
-   - 调用 `POST /v1/t2a_v2`，直接开启 **`subtitle_enable: true` + `subtitle_type: "word"`**，一次请求同时拿到高质量配音与**词级毫秒时间戳**！
-   - 剧本台词支持 `<#0.5#>` 精确停顿、(拼音/IPA) 多音字纠音及 `(laughs)`/`(sighs)` 等 19 种拟声词标签。
-   - 若镜头本身使用 H3 `generate_audio: true` 生成原生对白，则由 FFmpeg 拆离原声轨作为对白轨。
-2. **② BGM 其次（云端 `music-3.0` API 首选，本地 `MiniMax-Music3` 次选）**：
-   - **首选（`api`）**：调用 `POST /v1/music_generation`（`model: "music-3.0"`, `is_instrumental: true`, `audio_setting: { sample_rate: 44100, bitrate: 256000, format: "wav" }`）；
-   - **次选 A（`local_comfyui`）**：云端不可用或需要离线降级时，复用本机 ComfyUI 的 `MiniMax-Music3` 工作流生成 32kHz 立体声 WAV；
-   - **次选 B（`local_diffusers`）**：Windows 通过 Python 薄适配器调用 `ModularPipeline("MiniMaxAI/MiniMax-Music3")`（24GB 直跑，22GB 开 CPU offload，最低 8GB 开 `leaf_level` 流式 offload）；
+   - 调用 `POST /v1/t2a_v2`，按 `speech.subtitleEnable` / `subtitleType` 发送 **`subtitle_enable` + `subtitle_type`**（默认 `true` + `"word"`，整句字幕可设 `"sentence"`），一次请求同时拿到高质量配音与**词级/句级毫秒时间戳**；请求体可用 `subtitle_enable` / `subtitle_type` 单次覆盖。非流式字幕在 `subtitle_file` 的 JSON 下载链接里，需立即落盘归档。
+   - 显示稿与送读稿分离：`dialogue[].text` 是显示稿（字幕/画面），`dialogue[].speech_text` 是送读稿（省略时等同 `text`）。台词支持 `<#x#>` 精确停顿（只能放在两段可发音文字之间，0.01–99.99 秒、最多两位小数、不叠加，违规报 `SPEECH_PAUSE_MARKER_INVALID`）、(拼音/IPA) 行内纠音、`pronunciation_dict.tone` 及 2.8 的 19 种语气标签；`fluent`/`whisper` 仅 2.6。
+   - `speech-2.8-turbo` 试读、`speech-2.8-hd` 定稿；换模型、改送读文本或改字幕配置必须重算音频、字幕与卡点（引擎用 `tts-<shot>-<n>.request.json` 请求指纹使旧 receipt 失效）。计费：汉字按 2、其他按 1，以响应 `extra_info.usage_characters` 为准；可选配置 `estimatedCostPer10kChars` 按字符估算，宿主 speech 工单同时给出 `request.speechChars` 与 `context.speechGuide`。
+   - 若镜头本身使用 H3 `generate_audio: true` 生成原生对白，则由 FFmpeg 拆离原声轨作为对白轨；H3 原生开口镜头另加画外音时先审原声，只给画外音单独生成 TTS，避免重复念词。
+2. **② BGM 其次（宿主官方音乐工具优先；独立平台 `music-3.0` 仅限历史付费账号，新用户改用本地 `MiniMax-Music3` 或已有素材）**：
+   - **平台 API（`api`，仅历史付费账号或明确配置的独立平台模式）**：调用 `POST /v1/music_generation`；官方文档注明自 2026-08-20 起中国大陆音乐模型不再向新用户开放、免费接口停服；不要调用 `mmx music generate`（mmx 1.0.31 无 music 命令）或 `music-2.6-free`。
+   - **请求字段**：`prompt` 1–2000 字符（可写 `music-caption-rewriter` 三段：`Global Metadata` / `Vocal Details` / `Arrangement`）；`lyrics` ≤3500 字符且非纯音乐必填（段落标签 `[Intro]` `[Verse]` …，Speech 停顿/语气标签不得入歌词）；`is_instrumental` 官方默认 `false`，本仓库默认 `true` 并显式发送；`audio_setting` 支持 `sample_rate` 16000/24000/32000/44100、`bitrate` 32000/64000/128000/256000、`format` mp3/wav/pcm；`output_format` 默认 `hex`。引擎按 `bgm-request.json` 指纹失效重生成，缺歌词报 `MUSIC_LYRICS_REQUIRED`、超限或违规报 `INVALID_MUSIC_REQUEST`。
+   - **次选 A（`local_comfyui`）**：云端不可用或需要离线降级时，复用本机 ComfyUI 的 `MiniMax-Music3` 原生节点工作流生成 32kHz 立体声 WAV；适配器传三段 Caption、`--lyrics`（纯音乐占位 `[Instrumental]`）与合计时长（最长 300 秒），内置工作流已用 `VAEDecodeAudioTiled`；8GB 显存与分块拼接听感未实测；
+   - **次选 B（`local_diffusers`）**：Windows 通过 Python 薄适配器调用 `ModularPipeline("MiniMaxAI/MiniMax-Music3")`（24GB 直跑，22GB 开 CPU offload，最低 8GB 开 `leaf_level` 流式 offload）；只传 `prompt`/`lyrics`，未猜加 `max_duration` 或 seed 参数；
    - **次选 C（`local_sglang` / `local_file`）**：Linux/WSL `sgl-omni serve`（`POST /v1/audio/speech`），或直接导入用户本地 BGM 文件；
-   - 混音阶段按对白区间自动 ducking（`-12 dB` 至 `-16 dB`）。提示词可配合官方 `music-caption-rewriter` 规范拆成 `Global Metadata` / `Vocal Details` / `Arrangement` 三段。
+   - 混音阶段按对白区间自动 ducking（`-12 dB` 至 `-16 dB`）。引擎按脚本 bgm 轨自动拼装 `Global Metadata` / `Vocal Details` / `Arrangement` 三段 Caption（可用 `caption` 显式覆盖）；宿主音乐工单提供 `context.musicGuide`，剧本与总剪辑工单也携带该指南。
 3. **③ 字幕与卡点终审对齐（`asr-1.0`）**：
    - 对**已定稿的最终混合对白轨**（尤其是含 H3 原生对白或多段拼接配音时），先经 FFmpeg 转为 **16kHz 单声道 MP3/WAV**（确保 ≤ 500s 且 ≤ 50MB），调用 `POST /v1/speech_to_text`（`model: "asr-1.0"`, `response_format: "verbose_json"`, `timestamp_level: "word"`），拿到带说话人标签（`S1/S2`）的精确逐字/逐词时间轴；
    - 若全片为纯 TTS 旁白，也可直接复用 TTS 返回的 `subtitle_file` 词级时间戳，省去一次 ASR 调用。
@@ -120,7 +126,8 @@ minimax:
   speech:
     defaultModel: speech-2.8-hd
     subtitleEnable: true
-    subtitleType: word
+    subtitleType: word                # word（逐词动效）| sentence（整句字幕）
+    # estimatedCostPer10kChars: 3.5   # 可选：按计费字符估算（汉字 2、其他 1；中国大陆 HD 参考价 3.5，Turbo 2）
   asr:
     model: asr-1.0
     responseFormat: verbose_json
@@ -129,6 +136,7 @@ minimax:
     mode: api                         # 首选 api；次选 local_comfyui | local_diffusers | local_sglang | local_file
     model: music-3.0                  # 本地模式使用 MiniMaxAI/MiniMax-Music3
     vramProfile: auto                 # 本地 diffusers 用: full_24g | cpu_offload_22g | stream_8g
-    isInstrumental: true
+    isInstrumental: true              # 仓库默认纯音乐；官方 API 默认 false，请求会显式发送
+    sampleRate: 44100                 # 16000 | 24000 | 32000 | 44100
 ```
 

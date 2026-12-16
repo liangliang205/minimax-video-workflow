@@ -5,6 +5,18 @@
 
 [MiniMax 能力与选型表](miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/minimax-capabilities.md)随工作台发布。工作流优先匹配官方 MiniMax 工具，制作、审批与验收的独立规程由 Skill 按阶段加载。
 
+## 生成约束与写词口径（2026-12-15）
+
+- **视频写词**：前四种 H3 模式按 `integrated_multimodal_description` → `overall_soundscape` → `non_diegetic_music`，Ref2VA 按 `subject_definitions` → `summary` → `retention_analysis` → `detailed_description` → `overall_soundscape` → `non_diegetic_music` 编写提示词。分节名只属于提示词内部结构，不是 API 参数；描述使用英文，对白、歌词和画内文字保留原语言。`video_prompt` 工单 `context` 提供 `promptStructure` 与语言规则，静态闸门会校验结构化提示词的缺项、模式与顺序。
+- **Ref2VA 限制**：参考图 ≤ 9 张、参考视频 ≤ 3 段、参考音频 ≤ 3 段，合计 ≤ 12 项；音频必须搭配参考图或参考视频；`video_extend` 续接视频计入数量。首尾帧与参考媒体仍严格互斥。
+- **H3 Image**：官方推荐约 1600 万像素工作点，接口上限 2000 万像素，宽高比 1:3–3:1。参考图编辑按输入顺序使用 `<Picture 1>`…（最多 16 张），描述最终整张画面并保留画中文字原文。平台文生图默认关闭提示词扩写（`disable_prompt_enhanced: true`），云端编辑恒开启扩写；接口返回的扩写文本记入资产 `metadata.revised_prompt`。返回结果会检查 `failed_count`、`failures` 与实际张数，部分失败任务进入待人工核实，不自动重试。
+- **分镜与表演**：先定观众感受再定机位，单镜聚焦 1 个主节拍（最多 3 个），原生对白镜头不追加「说完之后」的拍子，成片片尾预留约 1.5 秒余量。详见 [H3 分镜与表演指南](docs/h3-storyboard-guide.md)。剧本工单提供 `context.storyboardGuide`，提示词工单提供 `context.promptCraft`，H3 审片工单提供 `context.tailMarginSec`；节拍过密或对白后仍有镜内节拍会给出 warning。
+- **代码镜头（HyperFrames）**：逐帧 seek 必须确定（跳到 t 与从 0 播到 t 同帧）；GSAP 用 paused 时间线并注册 `window.__timelines["<data-composition-id>"]`，CSS/WAAPI 有限循环，Canvas/p5/Three 监听 `hf-seek`；中文字体放 `assets/fonts/` 并用 `@font-face`；关键文字留在 80% 标题安全区；组件先用 `catalog` 英文检索再 `add`。`code_video_author` 与 `master_composition` 工单提供 `context.hyperframesGuide`（总剪辑另有 `context.masterGuide`）。写完后用 `lint` → `check --json` → `snapshot` 自检；母版响度仍由渲染后的 FFmpeg 归一化。详见 [HyperFrames 代码镜头与总剪辑指南](docs/hyperframes-authoring-guide.md)。
+- **语音生成（TTS）**：中文项目必须显式指定中文 voice ID（`mmx` 默认 `English_expressive_narrator` 是英文）；`speech-2.8-turbo` 试读、`speech-2.8-hd` 定稿，换模型或改送读文本后要重算字幕与卡点。显示稿写 `dialogue[].text`，送读稿写 `dialogue[].speech_text`（停顿 `<#x#>` 只能放在两段可发音文字之间，0.01–99.99 秒、最多两位小数、不叠加，违规以 `SPEECH_PAUSE_MARKER_INVALID` 拒收）。`config/providers.yaml` 的 `subtitleEnable`/`subtitleType` 真正生效；宿主 speech 工单提供 `context.speechGuide`、`request.speechChars` 与按字符估算。详见 [语音生成指南](docs/speech-generation-guide.md)。
+- **音乐生成（BGM / Music 3）**：bgm 轨可用 `caption`（三段式，≤2000 字符）、`lyrics`（≤3500 字符）与 `is_instrumental`；非纯音乐必须提供歌词，纯音乐不填歌词。不要把 Speech 2.8 的 `<#x#>` 停顿或 `(laughs)` 等语气标签写进歌词，演唱要求放 Caption。引擎按脚本自动拼装三段 Caption，平台/本地生成后写 `bgm-request.json` 请求指纹，改词、改描述或改配置后重生成；非纯音乐缺歌词报 `MUSIC_LYRICS_REQUIRED`。宿主音乐工单提供 `context.musicGuide`；中国大陆平台音乐模型自 2026-08-20 起不再向新用户开放，宿主无音乐能力时改用本地 MiniMax-Music3 或已有素材。详见 [音乐生成指南](docs/music-generation-guide.md)。
+
+- **剧本创作**：一句话前提写清谁、眼下要做什么、失败会失去什么；每场有可表演的改变，冲突双方都有理由且下一步互相妨碍，台词遮住角色名仍可分辨，转折提前埋可见线索，结尾兑现开头承诺。保留作者已确认事实与逐字原稿，改写时单列理由与可能失去的信息；本镜意图写 `shots[].dramatic_intent`（可选，≤500 字，只供导演与审稿，不写进 H3 Prompt），H3 节拍起止状态相同触发 `PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收）。剧本类工单提供 `context.scriptGuide`。详见 [剧本创作与审稿指南](docs/script-craft-guide.md)。
+
 ## 设计理念
 
 1. **文档驱动（Doc-First）**：所有状态机、Schema、MMX CLI 能力映射与本地适配器均以 `docs/` 为唯一真相源。
@@ -27,6 +39,11 @@
 | [docs/minimax-capabilities-spec.md](docs/minimax-capabilities-spec.md) | MiniMax 全栈能力矩阵（M4 / H3 Image / H3 Video / TTS / BGM / ASR）与官方 OpenAPI / MMX CLI 双通道契约 |
 | [docs/tools-integration-spec.md](docs/tools-integration-spec.md) | HyperFrames / FFmpeg / VSR / ComfyUI 集成契约与零硬编码薄适配器规范 |
 | [docs/codex-implementation-spec.md](docs/codex-implementation-spec.md) | **Codex 实施交接规范**：Phase 1–4 文件清单、不可妥协铁律、官方 API 校验规则与零付费验收命令 |
+| [docs/h3-storyboard-guide.md](docs/h3-storyboard-guide.md) | **H3 分镜与表演指南**：借鉴 h3-storyboard 的分镜、表演、参考图与剪接验收原则（已适配本仓库 4–15 秒云端约束） |
+| [docs/hyperframes-authoring-guide.md](docs/hyperframes-authoring-guide.md) | **HyperFrames 代码镜头与总剪辑指南**：确定性时间线、中文字体与安全区、Registry 复用、渲染前自检（来自 HyperFrames Skills 调研报告） |
+| [docs/speech-generation-guide.md](docs/speech-generation-guide.md) | **语音生成指南**：中文音色与模型选择、计费字符、送读稿与停顿/语气标签、词级时间线换算、混音小样验证（来自 MiniMax Speech Skills 调研报告与官方 T2A 文档核对） |
+| [docs/music-generation-guide.md](docs/music-generation-guide.md) | **音乐生成指南**：Music 3 三段式 Caption、歌词与段落标签、纯音乐判定、渠道限制、本地 ComfyUI/Diffusers 与时间线验收（来自 MiniMax Music Skills 调研报告与官方 music-generation 文档核对） |
+| [docs/script-craft-guide.md](docs/script-craft-guide.md) | **剧本创作与审稿指南**：前提、冲突、对白、信息揭晓与结尾兑现，题材路由，审稿指令与剧本到分镜的字段映射（来自剧本设计 Skills 调研报告，确定性落地） |
 
 ## 安装与使用
 
@@ -41,9 +58,9 @@
 
 ## 本地 ComfyUI 配乐
 
-将 `music.mode` 设为 `local_comfyui`，或沿用 `music.fallbackMode: local_comfyui`。宿主模式中，两种写法都可从配乐工单直接运行本机 ComfyUI。也可在宿主会话提交已生成的音乐文件。仅在独立的 `platform` 模式下，`music.mode: api` 会优先尝试平台 Music API。
+将 `music.mode` 设为 `local_comfyui`，或沿用 `music.fallbackMode: local_comfyui`。宿主模式中，两种写法都可从配乐工单直接运行本机 ComfyUI。也可在宿主会话提交已生成的音乐文件。仅在独立的 `platform` 模式下，`music.mode: api` 会优先尝试平台 Music API（中国大陆平台音乐模型自 2026-08-20 起不再向新用户开放，先确认账号权限）。
 
-`tools.local_comfyui` 的 `--server` 指向已启动的本机实例。示例使用 `http://127.0.0.1:8192`。该实例需有 MiniMax-Music3 原生节点，以及内置工作流指定的 INT8 扩散模型、INT8 文本编码器和 DAV VAE。适配器把定稿镜头的合计时长传给模型，最长 300 秒，并把输出转为 WAV 交给现有混音流程。
+`tools.local_comfyui` 的 `--server` 指向已启动的本机实例。示例使用 `http://127.0.0.1:8192`。该实例需有 MiniMax-Music3 原生节点，以及内置工作流指定的 INT8 扩散模型、INT8 文本编码器和 DAV VAE；内置工作流使用 `VAEDecodeAudioTiled` 分块解码。适配器把定稿镜头的合计时长传给模型，最长 300 秒，并通过 `--prompt` 与 `--lyrics` 传入三段 Caption 与歌词（纯音乐传 `[Instrumental]` 占位），把输出转为 WAV 交给现有混音流程。8GB 显存与分块拼接听感未实测。
 
 
 ## 零付费验收

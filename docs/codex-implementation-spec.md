@@ -29,7 +29,7 @@
      - Models: `MiniMax-H3` (`480P/768P/2K`, `4–15s`), `MiniMax-H3-Highspeed` (`480P/768P`, `4–15s`), `MiniMax-H3-Lite` (`480P/768P`, `4–15s`, no `adaptive`), `MiniMax-H3-Max` (`480P/768P`, `5–15s`), `MiniMax-H3-Max-Turbo` (`480P/768P`, `5–15s`), `MiniMax-H3-MG` (`768P/2K`, `4–15s`), `MiniMax-H3-NC` (`480P/768P`, `4–15s`, no `adaptive`).
      - **Strict mutual exclusion**: `first_frame / last_frame` MUST NEVER be mixed with `reference_image / reference_video / reference_audio`.
      - `t2va` forbids `ratio: 'adaptive'`.
-     - `r2va` caps: `reference_image <= 9`, `reference_video <= 3` (each `2–15s`, total `<= 15s`), `reference_audio <= 3` (each `2–15s`, total `<= 15s`).
+     - `r2va` caps: `reference_image <= 9`, `reference_video <= 3` (each `2–15s`, total `<= 15s`), `reference_audio <= 3` (each `2–15s`, total `<= 15s`), **12 items in total**; `reference_audio` requires at least one image or video reference. Every injected `video_extend` clip counts toward the video and total caps.
      - `generate_audio` boolean supported natively (default `true`).
      - Optional `/v2/h3_context_ir` prompt enrichment and `/v2/video_regeneration` (`768P -> 2K` via `source_task_id` or `base_video`).
    - **H3-Image (`/v1/images/generations` & `/v1/images/edits`)**:
@@ -38,8 +38,8 @@
    - **Platform Files (`/v1/files/upload`)**:
      - Upload local assets to obtain `mm_file://{file_id}` (`video_generation_input`, `image_generation_input`, `video_understanding`, `voice_clone`, `prompt_audio`). Cache by `sha256` with 6-day local TTL (server expires at 7 days). No external public relay required.
    - **Audio Loop (Strict Order)**:
-     1. **TTS (`POST /v1/t2a_v2`, `speech-2.8-hd/turbo`)**: enable `subtitle_enable: true`, `subtitle_type: 'word'` to capture word-level timestamps directly.
-     2. **BGM**: **Primary = Cloud `POST /v1/music_generation`** (`music-3.0`, `is_instrumental: true`); **Fallback = Local `MiniMaxAI/MiniMax-Music3`** (`local_comfyui | local_diffusers | local_sglang | local_file`).
+     1. **TTS (`POST /v1/t2a_v2`, `speech-2.8-hd/turbo`)**: send `subtitle_enable` / `subtitle_type` from `speech.subtitleEnable` / `speech.subtitleType` (defaults `true` / `word`, `sentence` for whole-sentence captions; per-call body overrides win) to capture millisecond timestamps directly. AI lines send `speech_text` when present and keep `text` as the display copy.
+     2. **BGM**: host official music tool first; **Platform API = `POST /v1/music_generation`** (`music-3.0`; China mainland docs note no new users since 2026-08-20, historical paid accounts only, free tier stopped); **Local = `MiniMaxAI/MiniMax-Music3`** (`local_comfyui | local_diffusers | local_sglang | local_file`). Requests carry a three-section `prompt` (≤2000), `lyrics` for vocal tracks (≤3500, required when `is_instrumental` is false; Speech pause/tone tags rejected), effective `is_instrumental`, and configured `audio_setting.sample_rate`; `bgm-request.json` fingerprint invalidates stale audio on any request change.
      3. **ASR (`POST /v1/speech_to_text`, `asr-1.0`)**: FFmpeg pre-converts dialogue track to 16kHz mono (`<= 500s`, `<= 50MB`), outputs `verbose_json` with `timestamp_level: 'word'` and speaker diarization (`S1/S2`).
 5. **5-Layer Paid Spend Guard + `UNKNOWN` Hard Stop**:
    - Applies to H3 Video AND H3 Image (non-idempotent): (1) `script.yaml` revision lock, (2) deterministic `jobId = sha256(profile + canonicalPayload + sortedRefSha256s)` dedup against `ledger/jobs.jsonl`, (3) exclusive single-flight lock `ledger/.lock.<targetId>`, (4) `budgetCap` check against `ledger/costs.jsonl` (skipped when the project leaves `budgetCap` unset), (5) local input file existence & spec validation.
@@ -95,11 +95,11 @@ D:\minimax_video_workflow\
 - Implement `src/storage/*` (`fs-store.ts`, `git.ts`, `asset-manifest.ts`, `knowledge-base.ts`) and `templates/external-script-prompt.md`.
 
 ### Phase 2 — Guards, MiniMax Hybrid Runner & Serial Orchestrator
-- Implement `src/guards/*` (5-layer spend guard for both H3 Video & non-idempotent H3 Image, prompt static gate, VSR/ComfyUI explicit gates, Feedback-to-Script sync gate).
+- Implement `src/guards/*` (5-layer spend guard for both H3 Video & non-idempotent H3 Image, prompt static gate, VSR/ComfyUI explicit gates, Feedback-to-Script sync gate, speech pause/billing guards, music caption/lyrics request guards and request fingerprints).
 - Implement `src/minimax/*`:
   - `http-client.ts`: zero-dep Node `fetch` client for `/v1/files/upload`, `/v2/video_generation`, `/v2/query/video_generation/{task_id}`, `/v2/list/video_generation`, `/v2/h3_context_ir`, `/v2/video_regeneration`, `/v1/images/generations`, `/v1/images/edits`, `/v1/t2a_v2`, `/v1/music_generation`, `/v1/speech_to_text` (all injectable/mockable for tests; `maxRetries = 0` on non-idempotent endpoints).
   - `mmx-runner.ts` & `hybrid-provider.ts`: prefers `mmx` CLI where configured, routes full V2/r2va/Files/ASR/Context-IR/Regeneration to official HTTP API.
-- Implement `src/engine/orchestrator.ts`: all 7 operations (`mvw_project_init`, `mvw_status`, `mvw_next`, `mvw_submit`, `mvw_run_workers`, `mvw_human_decide`, `mvw_import_script`), strict serial shot unlocking, `HUMAN_DOC_EDIT_DETECTED` dirty-check gate, dual-track shot routing (`h3_video` + `hyperframes_code`), M4 multimodal review ticket (`video_understanding` file ref + FFmpeg keyframes), audio loop (`TTS -> BGM(cloud primary / local fallback) -> ASR`), Safe Auto-Approve (OFF by default).
+- Implement `src/engine/orchestrator.ts`: all 7 operations (`mvw_project_init`, `mvw_status`, `mvw_next`, `mvw_submit`, `mvw_run_workers`, `mvw_human_decide`, `mvw_import_script`), strict serial shot unlocking, `HUMAN_DOC_EDIT_DETECTED` dirty-check gate, dual-track shot routing (`h3_video` + `hyperframes_code`), M4 multimodal review ticket (`video_understanding` file ref + FFmpeg keyframes), audio loop (`TTS -> BGM(host official tool / platform API / local fallback, with request fingerprints) -> ASR`), `musicGuide` in script and master tickets, `scriptGuide` in script tickets (script tickets also expose `shots[].dramatic_intent`; H3 beats with identical `start_state` and `end_state` get the `PLAN_AUDIT_BEAT_STATIC_STATE` warning without rejection), Safe Auto-Approve (OFF by default).
 
 ### Phase 3 — Local Tool Adapters & Smoke Verifier
 - Implement zero-dep ESM adapters under `scripts/adapters/` (`hyperframes-render.mjs`, `comfyui-upscale.mjs`, `comfyui-music3.mjs`, `diffusers-music3.py`), all supporting `--dry-run` and `shell: false`.
