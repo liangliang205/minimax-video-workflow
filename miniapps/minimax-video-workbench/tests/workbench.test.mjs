@@ -12,6 +12,7 @@ import { renderMarkdown } from '../miniapp/client/markdown.mjs';
 import { splitDirectorScript, reviewSectionForStage } from '../miniapp/client/director-review.mjs';
 import { DEFAULT_ENGINE_DIR, loadEngine } from '../miniapp/node/engine.mjs';
 import { classifyAsset, groupAssets, organizeAssets } from '../miniapp/client/media-groups.mjs';
+import { buildProgressTimeline, buildShotOrderTimeline, shotIndexRowText } from '../miniapp/client/progress-timeline.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = join(here, '..', '..');
@@ -210,6 +211,7 @@ test('page and static assets are served by the plugin backend', async t => {
   assert.equal((await fetch(base + '/markdown.mjs')).status, 200);
   assert.equal((await fetch(base + '/director-review.mjs')).status, 200);
   assert.equal((await fetch(base + '/media-groups.mjs')).status, 200);
+  assert.equal((await fetch(base + '/progress-timeline.mjs')).status, 200);
 });
 
 test('end to end: create project, import script, read status, human decision', async () => {
@@ -606,6 +608,63 @@ test('organizeAssets timeline keeps declared film length and appends shots missi
     { shotId: 'a', startSec: 4, endSec: 9, durationSec: 5, filmOrdered: false },
   ]);
   assert.equal(fallbackGroup.timeline.totalSec, 9);
+});
+
+test('progress timeline lays the shot steps out along the delivered film and keeps process steps separate', () => {
+  const labels = { pending: '待开始', in_progress: '进行中', done: '已完成', blocked: '待处理' };
+  const shotSteps = [
+    { title: '镜头 s03', stage: 'shot', shotId: 's03', status: 'done' },
+    { title: '镜头 s01', stage: 'shot', shotId: 's01', status: 'done' },
+    { title: '镜头 s02', stage: 'shot', shotId: 's02', status: 'in_progress' },
+  ];
+  const media = {
+    totalSec: 24,
+    segments: [
+      { shotId: 's01', startSec: 0, endSec: 9, durationSec: 9 },
+      { shotId: 's03', startSec: 9, endSec: 16, durationSec: 7 },
+      { shotId: 's02', startSec: 16, endSec: 24, durationSec: 8 },
+    ],
+  };
+  const along = buildProgressTimeline(shotSteps, media, labels);
+  assert.deepEqual(along.segments.map(segment => segment.shotId), ['s01', 's03', 's02']);
+  assert.deepEqual(along.segments.map(segment => segment.status), ['done', 'done', 'in_progress']);
+  assert.deepEqual(along.segments.map(segment => segment.statusLabel), ['已完成', '已完成', '进行中']);
+  assert.equal(along.totalSec, 24);
+  assert.equal(along.segments[0].title, '镜头 s01');
+
+  const fallback = buildProgressTimeline(shotSteps, null, labels);
+  assert.deepEqual(fallback.segments.map(segment => [segment.shotId, segment.startSec, segment.endSec, segment.durationSec]), [
+    ['s03', 0, 1, 1], ['s01', 1,2, 1], ['s02', 2, 3, 1],
+  ]);
+  assert.equal(fallback.totalSec, 3);
+});
+
+test('shot order timeline uses delivery order and readable index rows', () => {
+  const shots = [
+    { id: 's01', label: '开场', duration: 6 },
+    { id: 's02', label: '冲突', duration: 4 },
+    { id: 's03', label: '结尾', duration: 5 },
+  ];
+  const media = {
+    totalSec: 20,
+    segments: [
+      { shotId: 's02', startSec: 0, endSec: 4, durationSec: 4 },
+      { shotId: 's01', startSec: 4, endSec: 10, durationSec: 6 },
+      { shotId: 's03', startSec: 10, endSec: 15, durationSec: 5 },
+    ],
+  };
+  const along = buildShotOrderTimeline(shots, media);
+  assert.deepEqual(along.segments.map(segment => segment.shotId), ['s02', 's01', 's03']);
+  assert.deepEqual(along.segments.map(segment => segment.title), ['冲突', '开场', '结尾']);
+  assert.equal(along.totalSec, 20);
+  const clock = value => Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0');
+  assert.equal(shotIndexRowText(shots[0], along.segments[1], clock), '开场 · 镜头 s01 · 0:04–0:10');
+
+  const fallback = buildShotOrderTimeline(shots, null);
+  assert.deepEqual(fallback.segments.map(segment => [segment.shotId, segment.startSec, segment.endSec]), [
+    ['s01', 0, 6], ['s02', 6, 10], ['s03', 10, 15],
+  ]);
+  assert.equal(fallback.totalSec, 15);
 });
 
 test('assets endpoint adds project context and live state audio candidates', async () => {
@@ -1090,7 +1149,7 @@ test('package directory and zip contain every declared artifact', async () => {
   const zip = join(repo, 'miniapps', 'dist', sourceManifest.name + '-' + sourceManifest.version + '.zip');
   if (!existsSync(zip)) return; // run `node scripts/build-miniapp.mjs` first
   for (const file of ['.minimax-plugin/plugin.json', 'package.json', 'servers.mcp.json', 'miniapp/miniapp.json',
-    'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs', 'miniapp/client/media-groups.mjs',
+    'miniapp/client/index.html', 'miniapp/client/app.js', 'miniapp/client/markdown.mjs', 'miniapp/client/director-review.mjs', 'miniapp/client/media-groups.mjs', 'miniapp/client/progress-timeline.mjs',
     'miniapp/node/server.mjs', 'miniapp/node/mcp.mjs', 'miniapp/node/approvals.mjs', 'miniapp/node/env-doctor.mjs', 'miniapp/node/env-install.mjs', 'miniapp/node/env-catalog.mjs', 'miniapp/node/agent-findings.mjs',
     'skills/minimax-video-workbench/SKILL.md', 'skills/minimax-video-workbench/references/minimax-capabilities.md',
     'skills/minimax-video-workbench/references/production.md', 'skills/minimax-video-workbench/references/review.md', 'icon.png']) {

@@ -809,7 +809,7 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client/index.html')));
       return;
     }
-    if (request.method === 'GET' && ['/app.js', '/markdown.mjs', '/director-review.mjs', '/media-groups.mjs'].includes(path)) {
+    if (request.method === 'GET' && ['/app.js', '/markdown.mjs', '/director-review.mjs', '/media-groups.mjs', '/progress-timeline.mjs'].includes(path)) {
       response.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;

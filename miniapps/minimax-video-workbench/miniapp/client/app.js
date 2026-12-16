@@ -1,6 +1,7 @@
 import { renderMarkdown } from './markdown.mjs';
 import { reviewSectionForStage, splitDirectorScript } from './director-review.mjs';
 import { classifyAsset, organizeAssets } from './media-groups.mjs';
+import { buildProgressTimeline, buildShotOrderTimeline, shotIndexRowText } from './progress-timeline.mjs';
 
 const $ = id => document.getElementById(id);
 const notice = text => { $('notice').textContent = text ?? ''; };
@@ -76,6 +77,7 @@ let projectCandidates = [];
 let selectedView = 'overview';
 let nextAction = null;
 let directorScript = null;
+let mediaTimeline = null;
 let reviewSection = 'auto';
 let selectedShot = null;
 let scriptLoad = 0;
@@ -160,6 +162,7 @@ function saveReviewPref(dir) {
 
 function resetProjectView(dir) {
   directorScript = null;
+  mediaTimeline = null;
   envReport = null;
   versionsData = null; versionsProject = ''; versionsLoaded = false;
   historyMode = false; historyEntries = []; historyNextCursor = null; historyQuery = '';
@@ -299,6 +302,23 @@ async function loadSettings(epoch) {
   return settings;
 }
 
+// Only the shot-steps timeline is rebuilt once the media timeline arrives, so the progress list does not re-render
+// (and collapse open steps) when the assets response lands after the status response.
+function renderProgressTimeline() {
+  const host = document.querySelector('.step-timeline');
+  if (!host || !lastStatus) return;
+  const shotSteps = (lastStatus.stepsSnapshot ?? []).filter(step => step.stage === 'shot' && step.shotId);
+  if (!shotSteps.length) return;
+  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
+  const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
+  const doneShots = shotSteps.filter(step => step.status === 'done').length;
+  const timeline = renderCompactTimeline(segments, totalSec, {
+    caption: '镜头 ' + shotSteps.length + ' 步 · 按成片时间轴排列' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · ' + doneShots + ' / ' + shotSteps.length + ' 完成'),
+  });
+  host.replaceChildren(timeline);
+  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
+}
+
 function renderStatus(status) {
   lastStatus = status;
   const cap = status.budgetCap;
@@ -322,7 +342,12 @@ function renderStatus(status) {
   allSteps.hidden = !total;
   const steps = $('steps');
   steps.replaceChildren();
-  items.forEach((step, index) => {
+  // The 24 per-shot steps are shown as one film timeline (proportional, in delivery order) inside the progress
+  // details; the remaining process steps (script, references, audio, master, release) stay as a short list.
+  const shotSteps = items.filter(step => step.stage === 'shot' && step.shotId);
+  const processSteps = items.filter(step => !(step.stage === 'shot' && step.shotId));
+  let timelineInserted = false;
+  const appendProcessStep = (step, index) => {
     const item = document.createElement('li');
     const detail = document.createElement('details');
     detail.className = 'step-item';
@@ -348,7 +373,31 @@ function renderStatus(status) {
     detail.append(summary, body);
     item.append(detail);
     steps.append(item);
+  };
+  const insertTimeline = () => {
+    if (timelineInserted || !shotSteps.length) return;
+    timelineInserted = true;
+    const li = document.createElement('li');
+    li.className = 'step-timeline';
+    const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
+    const { segments, totalSec } = buildProgressTimeline(shotSteps, media, statusLabels);
+    const doneShots = shotSteps.filter(step => step.status === 'done').length;
+    const timeline = renderCompactTimeline(segments, totalSec, {
+      caption: '镜头 ' + shotSteps.length + ' 步 · 按成片时间轴排列' + (doneShots === shotSteps.length ? ' · 全部完成' : ' · ' + doneShots + ' / ' + shotSteps.length + ' 完成'),
+    });
+    // Same data hook as the director's shot index: the global click handler switches to the script tab and opens that shot.
+    for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
+    li.append(timeline);
+    steps.append(li);
+  };
+  items.forEach((step, index) => {
+    if (step.stage === 'shot' && step.shotId) {
+      insertTimeline();
+      return;
+    }
+    appendProcessStep(step, index);
   });
+  if (!timelineInserted) insertTimeline();
 }
 
 function renderNext(next) {
@@ -710,6 +759,74 @@ function renderShotTimeline(group) {
   return wrap;
 }
 
+/**
+ * Compact, information-only film timeline shared by the overview progress steps and the director's shot order:
+ * one segment per shot, width proportional to screen time, in delivery order. Each segment carries a status/to class
+ * and an optional label; clicking a segment invokes onSelect(shotId). No video is rendered here.
+ */
+function renderCompactTimeline(segments, totalSec, options = {}) {
+  const wrap = document.createElement('div');
+  wrap.className = 'mini-timeline';
+  const safeTotal = Math.max(1, Number(totalSec) || segments.reduce((max, s) => Math.max(max, Number(s.endSec) || 0), 0));
+  const head = document.createElement('div');
+  head.className = 'mini-timeline-head';
+  const caption = document.createElement('span');
+  caption.className = 'mini-timeline-caption';
+  caption.textContent = options.caption || ('成片时间轴 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(safeTotal));
+  head.append(caption);
+  if (options.note) {
+    const note = document.createElement('span');
+    note.className = 'mini-timeline-note';
+    note.textContent = options.note;
+    head.append(note);
+  }
+  const track = document.createElement('div');
+  track.className = 'mini-timeline-track';
+  const ruler = document.createElement('div');
+  ruler.className = 'mini-timeline-ruler';
+  const step = timelineTickStep(safeTotal);
+  for (let t = 0; t <= safeTotal + 0.01; t += step) {
+    const tick = document.createElement('span');
+    tick.className = 'mini-timeline-tick';
+    tick.style.left = (Math.min(t, safeTotal) / safeTotal * 100) + '%';
+    tick.textContent = formatTimelineTime(t);
+    ruler.append(tick);
+  }
+  track.append(ruler);
+  for (const segment of segments) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'mini-timeline-seg' + (segment.status ? ' is-' + segment.status : '') + (segment.selected ? ' is-selected' : '') + (segment.extraClass ? ' ' + segment.extraClass : '');
+    button.dataset.shot = segment.shotId;
+    const range = formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec);
+    const title = (segment.title || ('镜头 ' + segment.shotId)) + ' · ' + range + ' · ' + formatTimelineTime(segment.durationSec) + (segment.statusLabel ? ' · ' + segment.statusLabel : '');
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    if (segment.selected) button.setAttribute('aria-current', 'true');
+    button.style.flexGrow = String(Math.max(Number(segment.durationSec) || 0, 0.001));
+    const idLabel = document.createElement('span');
+    idLabel.className = 'mini-timeline-seg-id';
+    idLabel.textContent = segment.label != null ? segment.label : segment.shotId;
+    button.append(idLabel);
+    const durLabel = document.createElement('span');
+    durLabel.className = 'mini-timeline-seg-dur';
+    durLabel.textContent = formatTimelineTime(segment.durationSec);
+    button.append(durLabel);
+    if (typeof options.onSelect === 'function') {
+      button.addEventListener('click', () => options.onSelect(segment.shotId));
+    }
+    track.append(button);
+  }
+  const scroller = document.createElement('div');
+  scroller.className = 'mini-timeline-scroll';
+  const canvas = document.createElement('div');
+  canvas.className = 'mini-timeline-canvas';
+  canvas.append(track);
+  scroller.append(canvas);
+  wrap.append(head, scroller);
+  return wrap;
+}
+
 function defaultAssetStage(stage) {
   const value = String(stage ?? '').toLowerCase();
   if (value.includes('release')) return 'masters';
@@ -727,6 +844,9 @@ async function loadMedia() {
   box.replaceChildren();
   if (!assets.length) { box.innerHTML = '<p class="muted">项目还没有登记素材。</p>'; return; }
   const view = organizeAssets(assets, body.context || {});
+  const shotStage = view.stages.find(stage => stage.id === 'shots');
+  mediaTimeline = shotStage?.groups?.[0]?.timeline ?? null;
+  renderProgressTimeline();
   const summary = document.createElement('p');
   summary.className = 'muted media-summary';
   const top = view.stages.filter(stage => stage.count > 0).map(stage => stage.label + ' ' + stage.count);
@@ -817,14 +937,35 @@ function appendShotIndex(shots) {
   heading.textContent = '镜头顺序';
   const list = document.createElement('ol');
   list.className = 'shot-index';
-  for (const shot of shots) {
-    const item = document.createElement('li');
-    const button = document.createElement('button');
-    button.textContent = shot.label;
-    button.dataset.reviewShot = shot.id;
-    item.append(button);
-    list.append(item);
+  // One timeline in delivery order: the same proportional segments as the overview progress and the assets page.
+  // Segments keep the data-review-shot hook so the existing click handler opens that shot's review.
+  const media = mediaTimeline?.segments?.length ? mediaTimeline : null;
+  const { segments, totalSec } = buildShotOrderTimeline(shots, media);
+  const timelineItem = document.createElement('li');
+  timelineItem.className = 'shot-index-timeline';
+  const timeline = renderCompactTimeline(segments, totalSec, {
+    caption: '镜头顺序 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(totalSec),
+    onSelect: shotId => { reviewSection = 'shots'; selectedShot = shotId; saveReviewPref(projectDir); renderReview(); },
+  });
+  for (const button of timeline.querySelectorAll('.mini-timeline-seg')) button.dataset.reviewShot = button.dataset.shot;
+  timelineItem.append(timeline);
+  list.append(timelineItem);
+  // A readable single-line index under the timeline: every shot's label in delivery order as text, so the full
+  // titles stay visible without repeating 24 buttons; the timeline segment opens the shot's review.
+  const index = document.createElement('li');
+  index.className = 'shot-index-rows';
+  const itemsById = new Map(shots.map(shot => [shot.id, shot]));
+  for (const segment of segments) {
+    const shot = itemsById.get(segment.shotId);
+    if (!shot) continue;
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'shot-index-row';
+    row.dataset.reviewShot = shot.id;
+    row.textContent = shotIndexRowText(shot, segment, formatTimelineClock);
+    index.append(row);
   }
+  list.append(index);
   $('scriptDoc').append(heading, list);
 }
 
@@ -1821,6 +1962,10 @@ document.addEventListener('click', async event => {
       reviewSection = 'shots';
       selectedShot = target.dataset.reviewShot;
       saveReviewPref(projectDir);
+      if (selectedView !== 'script') {
+        const scriptTab = tabs.find(tab => tab.getAttribute('aria-controls') === 'script');
+        if (scriptTab) selectTab(scriptTab);
+      }
       renderReview();
       $('reviewShot').focus();
     } else if (['previousShot', 'nextShot'].includes(target.id)) {
