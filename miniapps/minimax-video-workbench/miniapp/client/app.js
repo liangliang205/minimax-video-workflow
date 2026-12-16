@@ -542,6 +542,174 @@ function renderHistoryItem(item) {
   return renderAssetFigure(item.asset, { preload: 'none' });
 }
 
+function formatTimelineTime(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  const total = Math.round(value);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return minutes ? (minutes + ':' + String(rest).padStart(2, '0')) : (rest + 's');
+}
+
+function formatTimelineClock(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(value / 60);
+  const rest = Math.floor(value % 60);
+  return minutes + ':' + String(rest).padStart(2, '0');
+}
+
+function timelineTickStep(totalSec) {
+  if (totalSec <= 30) return 5;
+  if (totalSec <= 90) return 10;
+  if (totalSec <= 240) return 30;
+  return 60;
+}
+
+/**
+ * Render the current shots as a proportional film timeline: one segment per shot, width proportional to its screen
+ * time, in delivery order, with a time ruler above and a detail stage below that shows the selected shot's video.
+ */
+function renderShotTimeline(group) {
+  const itemsById = new Map(group.items.map(item => [item.shotId, item]));
+  const segments = (group.timeline?.segments ?? []).filter(segment => itemsById.has(segment.shotId));
+  const totalSec = Math.max(1, Number(group.timeline?.totalSec) || segments.reduce((max, s) => Math.max(max, s.endSec), 0));
+  const wrap = document.createElement('div');
+  wrap.className = 'shot-timeline';
+  const head = document.createElement('div');
+  head.className = 'timeline-head';
+  const caption = document.createElement('div');
+  caption.className = 'timeline-caption';
+  caption.textContent = '成片时间轴 · ' + segments.length + ' 个镜头 · ' + formatTimelineClock(totalSec);
+  head.append(caption);
+  const scroller = document.createElement('div');
+  scroller.className = 'timeline-scroll';
+  const canvas = document.createElement('div');
+  canvas.className = 'timeline-canvas';
+  const track = document.createElement('div');
+  track.className = 'timeline-track';
+  const playhead = document.createElement('div');
+  playhead.className = 'timeline-playhead';
+  playhead.hidden = true;
+  const detailSlot = document.createElement('div');
+  detailSlot.className = 'timeline-detail';
+  let selectedId = segments[0]?.shotId ?? group.items[0]?.shotId ?? null;
+  const buttons = [];
+
+  const clearPlayhead = () => { playhead.hidden = true; };
+  const placePlayhead = timeSec => {
+    playhead.style.left = (Math.min(Math.max(timeSec, 0), totalSec) / totalSec * 100) + '%';
+    playhead.hidden = false;
+  };
+  const syncPlayhead = segment => {
+    clearPlayhead();
+    const video = detailSlot.querySelector('video');
+    if (!video || !segment) return;
+    const base = segment.startSec;
+    const place = () => {
+      if (!Number.isFinite(video.currentTime)) return;
+      placePlayhead(base + video.currentTime);
+    };
+    video.addEventListener('timeupdate', place);
+    video.addEventListener('ended', () => { clearPlayhead(); placePlayhead(segment.endSec); });
+    video.addEventListener('pause', place);
+    video.addEventListener('play', place);
+    place();
+  };
+
+  const select = shotId => {
+    const item = itemsById.get(shotId);
+    const segment = segments.find(entry => entry.shotId === shotId);
+    if (!item || !segment) return;
+    selectedId = shotId;
+    clearPlayhead();
+    for (const button of buttons) button.setAttribute('aria-pressed', button.dataset.shot === shotId ? 'true' : 'false');
+    detailSlot.replaceChildren();
+    const card = document.createElement('div');
+    card.className = 'timeline-detail-card';
+    const stick = document.createElement('button');
+    stick.type = 'button';
+    stick.className = 'timeline-detail-stick';
+    stick.style.left = Math.min(100, Math.max(0, segment.startSec / totalSec * 100)) + '%';
+    stick.style.width = Math.max(0.6, (segment.endSec - segment.startSec) / totalSec * 100) + '%';
+    stick.textContent = '镜头 ' + shotId;
+    card.append(stick);
+    const meta = item.asset.metadata || {};
+    const metaLine = document.createElement('p');
+    metaLine.className = 'timeline-detail-meta';
+    const parts = [
+      formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec),
+      formatTimelineTime(segment.durationSec),
+      item.renderId,
+    ];
+    if (meta.width && meta.height) parts.push(meta.width + '×' + meta.height);
+    parts.push('当前渲染 · 第 ' + item.attempt + ' 次');
+    metaLine.textContent = parts.join(' · ');
+    const figure = document.createElement('figure');
+    figure.className = 'asset-shot timeline-shot-figure';
+    figure.append(createMediaElement(item.asset, { preload: 'metadata' }));
+    appendAssetCaption(figure, item.asset, { title: '镜头 ' + item.shotId, path: item.asset.localPath });
+    card.append(metaLine);
+    card.append(figure);
+    detailSlot.append(card);
+    syncPlayhead(segment);
+  };
+
+  const step = timelineTickStep(totalSec);
+  const ruler = document.createElement('div');
+  ruler.className = 'timeline-ruler';
+  for (let t = 0; t <= totalSec + 0.01; t += step) {
+    const tick = document.createElement('span');
+    tick.className = 'timeline-tick';
+    tick.style.left = (Math.min(t, totalSec) / totalSec * 100) + '%';
+    tick.textContent = formatTimelineTime(t);
+    ruler.append(tick);
+  }
+
+  for (const segment of segments) {
+    const item = itemsById.get(segment.shotId);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'timeline-seg';
+    button.dataset.shot = segment.shotId;
+    button.title = '镜头 ' + segment.shotId + ' · ' + formatTimelineClock(segment.startSec) + ' – ' + formatTimelineClock(segment.endSec) + ' · ' + formatTimelineTime(segment.durationSec);
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', segment.shotId === selectedId ? 'true' : 'false');
+    button.style.flexGrow = String(Math.max(segment.durationSec, 0.001));
+    const video = createMediaElement(item.asset, { preload: 'none' });
+    video.muted = true;
+    video.controls = false;
+    video.tabIndex = -1;
+    const overlay = document.createElement('span');
+    overlay.className = 'timeline-seg-label';
+    const idLabel = document.createElement('span');
+    idLabel.className = 'timeline-seg-id';
+    idLabel.textContent = segment.shotId;
+    const durLabel = document.createElement('span');
+    durLabel.className = 'timeline-seg-dur';
+    durLabel.textContent = formatTimelineTime(segment.durationSec);
+    overlay.append(idLabel, durLabel);
+    button.append(video, overlay);
+    button.addEventListener('click', () => select(segment.shotId));
+    button.addEventListener('mouseenter', () => { if (video.preload === 'none') video.preload = 'metadata'; });
+    track.append(button);
+    buttons.push(button);
+  }
+
+  track.append(playhead);
+  track.append(ruler);
+  canvas.append(track);
+  scroller.append(canvas);
+  const tick = () => {
+    const width = scroller.clientWidth;
+    canvas.style.width = Math.max(width, 720) + 'px';
+  };
+  tick();
+  if (typeof ResizeObserver === 'function') new ResizeObserver(tick).observe(scroller);
+  head.append(scroller);
+  wrap.append(head, detailSlot);
+  if (selectedId) select(selectedId);
+  return wrap;
+}
+
 function defaultAssetStage(stage) {
   const value = String(stage ?? '').toLowerCase();
   if (value.includes('release')) return 'masters';
@@ -562,7 +730,7 @@ async function loadMedia() {
   const summary = document.createElement('p');
   summary.className = 'muted media-summary';
   const top = view.stages.filter(stage => stage.count > 0).map(stage => stage.label + ' ' + stage.count);
-  summary.textContent = '当前项目素材：' + top.join(' · ') + '。审阅帧是 Agent 审片用的中间产物，不在此展示；同一路径的重复登记已去重，历史版本和旧音频记录折叠在对应阶段底部，展开即可查看。';
+  summary.textContent = '当前项目素材：' + top.join(' · ') + '。镜头按成片时间轴排列，点选片段查看对应视频。审阅帧是 Agent 审片用的中间产物，不在此展示；同一路径的重复登记已去重，历史版本和旧音频记录折叠在对应阶段底部，展开即可查看。';
   box.append(summary);
   const openStage = defaultAssetStage(body.context?.stage);
   for (const stage of view.stages) {
@@ -590,6 +758,11 @@ async function loadMedia() {
       groupEl.className = 'asset-group';
       const heading = document.createElement('h3');
       heading.textContent = group.label;
+      if (group.type === 'shot' && group.timeline?.segments?.length) {
+        groupEl.append(heading, renderShotTimeline(group));
+        stageBody.append(groupEl);
+        continue;
+      }
       const grid = document.createElement('div');
       grid.className = 'grid';
       for (const item of group.items) {

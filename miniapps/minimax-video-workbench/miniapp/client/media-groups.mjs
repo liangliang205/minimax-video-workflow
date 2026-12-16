@@ -247,13 +247,58 @@ export function organizeAssets(assets, context = {}) {
     kind: 'shot', shotId, history: Boolean(history),
     renderId: item.parsed.renderId, attempt: item.parsed.attempt, asset: item.asset,
   });
+  // The delivered film's composition lists every clip with its absolute start/duration in film order; that is
+  // the order a timeline must show. Without it, keep the state/script order of the current shots.
+  const filmTimeline = Array.isArray(ctx.timeline) ? ctx.timeline : [];
+  const filmOrder = new Map();
+  for (const entry of filmTimeline) {
+    if (entry && typeof entry.shotId === 'string' && !filmOrder.has(entry.shotId)) filmOrder.set(entry.shotId, entry);
+  }
+  if (filmOrder.size) {
+    const rank = id => (filmOrder.has(id) ? filmOrder.get(id).startSec ?? 0 : Number.MAX_SAFE_INTEGER);
+    currentShots = [...currentShots].sort((a, b) => {
+      const left = filmOrder.has(a.shotId) ? 0 : 1;
+      const right = filmOrder.has(b.shotId) ? 0 : 1;
+      if (left !== right) return left - right;
+      return left === 0 ? rank(a.shotId) - rank(b.shotId) : naturalCompare(a.shotId, b.shotId);
+    });
+  }
+  const shotDuration = entry => {
+    const asset = entry.item.asset;
+    const meta = asset.metadata || {};
+    const film = filmOrder.get(entry.shotId);
+    const duration = Number(film?.durationSec ?? meta.duration ?? 0);
+    return Number.isFinite(duration) && duration > 0 ? duration : 0;
+  };
   const currentShotItems = currentShots.map(entry => shotItem(entry, false));
   const historyShotItems = historyRenders.map(item => shotItem({ shotId: item.parsed.shotId, item }, true));
+  const timelineSegments = [];
+  let cursor = 0;
+  for (const entry of currentShots) {
+    const duration = shotDuration(entry);
+    const film = filmOrder.get(entry.shotId);
+    const startSec = Number.isFinite(film?.startSec) ? Number(film.startSec) : cursor;
+    const endSec = startSec + duration;
+    timelineSegments.push({ shotId: entry.shotId, startSec, endSec, durationSec: duration, filmOrdered: Boolean(film) });
+    cursor = endSec;
+  }
+  // The timeline covers the whole film: use the composition's declared length when available so gaps or tail
+  // fades still read correctly, otherwise the accumulated end of the last segment.
+  const filmTotal = filmTimeline.reduce((max, entry) => {
+    const start = Number(entry?.startSec);
+    const duration = Number(entry?.durationSec);
+    if (!Number.isFinite(start) || !Number.isFinite(duration)) return max;
+    return Math.max(max, start + duration);
+  }, 0);
+  const timelineTotalSec = Math.max(filmTotal, timelineSegments.reduce((max, segment) => Math.max(max, segment.endSec), 0));
   const shotCountParts = [];
   if (currentShotItems.length) shotCountParts.push(currentShotItems.length + ' 个当前镜头');
   if (extraShots.length) shotCountParts.push(extraShots.length + ' 项镜头素材');
   const shotGroups = [];
-  if (currentShotItems.length) shotGroups.push({ id: 'current', label: '当前镜头（' + currentShotItems.length + '）', type: 'shot', items: currentShotItems });
+  if (currentShotItems.length) shotGroups.push({
+    id: 'current', label: '当前镜头（' + currentShotItems.length + '）', type: 'shot', items: currentShotItems,
+    timeline: timelineSegments.length ? { segments: timelineSegments, totalSec: timelineTotalSec } : null,
+  });
   if (extraShots.length) shotGroups.push({ id: 'extras', label: '其他镜头素材（' + extraShots.length + '）', type: 'media', items: extraShots.map(asset => ({ kind: 'asset', asset })) });
   const shotStage = {
     id: 'shots',

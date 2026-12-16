@@ -551,6 +551,63 @@ test('organizeAssets falls back to the newest attempt per shot without project c
   assert.equal(shots.history.items[0].renderId, 'shot-s01-1');
 });
 
+test('organizeAssets orders shots by the delivered composition timeline and builds proportional segments', () => {
+  const assets = [
+    { id: 'shot-s01-1', kind: 'shot', localPath: 'assets/shots/history/shot-s01-1.mp4', metadata: { duration: 99, width: 1920, height: 1080 } },
+    { id: 'shot-s02-1', kind: 'shot', localPath: 'assets/shots/history/shot-s02-1.mp4', metadata: { duration: 99 } },
+    { id: 'shot-s03-1', kind: 'shot', localPath: 'assets/shots/history/shot-s03-1.mp4', metadata: { duration: 99 } },
+    { id: 'shot-s04-1', kind: 'shot', localPath: 'assets/shots/history/shot-s04-1.mp4', metadata: { duration: 99 } },
+  ];
+  const context = {
+    shots: {
+      s01: 'assets/shots/history/shot-s01-1.mp4',
+      s02: 'assets/shots/history/shot-s02-1.mp4',
+      s03: 'assets/shots/history/shot-s03-1.mp4',
+      s04: 'assets/shots/history/shot-s04-1.mp4',
+    },
+    timeline: [
+      { shotId: 's01', startSec: 0, durationSec: 9 },
+      { shotId: 's03', startSec: 9, durationSec: 7 },
+      { shotId: 's02', startSec: 16, durationSec: 8 },
+    ],
+  };
+  const view = organizeAssets(assets, context);
+  const group = view.stages.find(stage => stage.id === 'shots').groups[0];
+  assert.deepEqual(group.items.map(item => item.shotId), ['s01', 's03', 's02', 's04']);
+  assert.deepEqual(group.timeline.segments, [
+    { shotId: 's01', startSec: 0, endSec: 9, durationSec: 9, filmOrdered: true },
+    { shotId: 's03', startSec: 9, endSec: 16, durationSec: 7, filmOrdered: true },
+    { shotId: 's02', startSec: 16, endSec: 24, durationSec: 8, filmOrdered: true },
+    { shotId: 's04', startSec: 24, endSec: 123, durationSec: 99, filmOrdered: false },
+  ]);
+  assert.equal(group.timeline.totalSec, 123);
+});
+
+test('organizeAssets timeline keeps declared film length and appends shots missing from the composition', () => {
+  const assets = [
+    { id: 'shot-b-1', kind: 'shot', localPath: 'assets/shots/history/shot-b-1.mp4', metadata: { duration: 4 } },
+    { id: 'shot-a-1', kind: 'shot', localPath: 'assets/shots/history/shot-a-1.mp4', metadata: { duration: 5 } },
+  ];
+  const view = organizeAssets(assets, {
+    timeline: [{ shotId: 'b', startSec: 10, durationSec: 6 }],
+  });
+  const group = view.stages.find(stage => stage.id === 'shots').groups[0];
+  assert.deepEqual(group.items.map(item => item.shotId), ['b', 'a']);
+  assert.deepEqual(group.timeline.segments, [
+    { shotId: 'b', startSec: 10, endSec: 16, durationSec: 6, filmOrdered: true },
+    { shotId: 'a', startSec: 16, endSec: 21, durationSec: 5, filmOrdered: false },
+  ]);
+  assert.equal(group.timeline.totalSec, 21);
+
+  const fallback = organizeAssets(assets, { shots: { b: 'assets/shots/history/shot-b-1.mp4', a: 'assets/shots/history/shot-a-1.mp4' } });
+  const fallbackGroup = fallback.stages.find(stage => stage.id === 'shots').groups[0];
+  assert.deepEqual(fallbackGroup.timeline.segments, [
+    { shotId: 'b', startSec: 0, endSec: 4, durationSec: 4, filmOrdered: false },
+    { shotId: 'a', startSec: 4, endSec: 9, durationSec: 5, filmOrdered: false },
+  ]);
+  assert.equal(fallbackGroup.timeline.totalSec, 9);
+});
+
 test('assets endpoint adds project context and live state audio candidates', async () => {
   const { base, dataDir, close } = await boot(mockEngine().module);
   const projectDir = join(dataDir, 'live-audio-demo');
@@ -598,6 +655,25 @@ test('assets endpoint adds project context and live state audio candidates', asy
   assert.equal(media.headers.get('content-type'), 'audio/wav');
   assert.equal(Buffer.from(await media.arrayBuffer()).toString(), 'wav-live');
   assert.equal((await fetch(base + '/api/media?assetId=live-missing' + workspace)).status, 404);
+  await mkdir(join(projectDir, 'composition'), { recursive: true });
+  await writeFile(join(projectDir, 'composition', 'master.html'), '<video id="m-s02" src="s02.mp4" data-start="9" data-duration="7"></video><video id="m-s01" src="s01.mp4" data-start="0" data-duration="9"></video>');
+  await writeFile(join(projectDir, 'ledger', 'state.json'), JSON.stringify({
+    revision: 8, stage: 'released', index: 24,
+    shots: { s01: { file: 'assets/shots/history/shot-s01-4.mp4' }, s02: { file: 'assets/shots/history/shot-s02-1.mp4' } },
+    composition: { entryHtml: 'composition/master.html' },
+  }));
+  const timelineListed = await call(base, '/api/assets');
+  assert.deepEqual(timelineListed.body.context.timeline, [
+    { shotId: 's02', startSec: 9, durationSec: 7 },
+    { shotId: 's01', startSec: 0, durationSec: 9 },
+  ]);
+  await writeFile(join(projectDir, 'ledger', 'state.json'), JSON.stringify({
+    revision: 8, stage: 'released', index: 24, shots: {}, anchors: {}, composition: { entryHtml: '../outside.html' },
+  }));
+  const guarded = await call(base, '/api/assets');
+  assert.equal(guarded.status, 200, JSON.stringify(guarded.body));
+  assert.deepEqual(guarded.body.context.timeline, []);
+  await writeFile(join(projectDir, 'ledger', 'state.json'), JSON.stringify({ revision: 8, stage: 'released' }));
   await close();
 });
 

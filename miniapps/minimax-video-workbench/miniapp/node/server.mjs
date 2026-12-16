@@ -54,6 +54,36 @@ async function readManifestAssets(projectDir) {
   }));
 }
 
+/**
+ * Read the shot layout the delivered film actually uses. The composition HTML lists every shot clip with its
+ * absolute start/duration in film order, which is the ground truth for the timeline (script/state key order can
+ * differ after reordering). Returns [] when the composition cannot be read.
+ */
+async function readCompositionTimeline(projectDir, state) {
+  const entry = safeProjectRelative(state?.composition?.entryHtml);
+  if (!entry) return [];
+  const file = await resolveInside(projectDir, entry).catch(() => null);
+  if (!file) return [];
+  try {
+    const html = await readFile(file.path, 'utf8');
+    const entries = [];
+    const pattern = /<video\b[^>]*>/g;
+    let match;
+    while ((match = pattern.exec(html))) {
+      const tag = match[0];
+      const id = /\bid="m-([^"]+)"/.exec(tag)?.[1];
+      const start = Number(/\bdata-start="([0-9.]+)"/.exec(tag)?.[1]);
+      const duration = Number(/\bdata-duration="([0-9.]+)"/.exec(tag)?.[1]);
+      if (!id || !Number.isFinite(start) || !Number.isFinite(duration) || duration <= 0) continue;
+      entries.push({ shotId: id, startSec: start, durationSec: duration });
+    }
+    if (!entries.length) return [];
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
 async function readAssetContext(projectDir) {
   const file = await resolveInside(projectDir, ASSET_STATE_FILE).catch(() => null);
   if (!file) return null;
@@ -80,6 +110,7 @@ async function readAssetContext(projectDir) {
       if (list.length) audio.ttsSubtitles = list;
     }
     const master = safeProjectRelative(state.master) ?? safeProjectRelative(state.output);
+    const timeline = await readCompositionTimeline(projectDir, state);
     return {
       revision: typeof state.revision === 'number' ? state.revision : null,
       stage: typeof state.stage === 'string' ? state.stage : null,
@@ -88,6 +119,7 @@ async function readAssetContext(projectDir) {
       audio,
       master: master ?? null,
       masterAssetId: typeof state.masterAssetId === 'string' ? state.masterAssetId : null,
+      timeline,
     };
   } catch {
     return null;

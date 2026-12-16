@@ -245,6 +245,40 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
 .asset-caption-path{display:block;font-size:11px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}
 .asset-file-badge{padding:10px 10px 0;font-size:11px;letter-spacing:.06em;color:var(--accent-strong);font-weight:700}
 .asset-master-head{padding:8px 8px 0}
+.shot-timeline{margin-top:4px}
+.timeline-head{display:grid;gap:6px;padding:10px 10px 8px;border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%)}
+.timeline-caption{font-size:12px;font-weight:650;color:var(--muted);letter-spacing:.02em}
+.timeline-scroll{overflow-x:auto;overflow-y:hidden;padding-bottom:2px;scrollbar-width:thin}
+.timeline-canvas{min-width:720px}
+.timeline-track{position:relative;display:flex;gap:3px;height:86px;padding:18px 2px 0;box-sizing:border-box;align-items:stretch}
+.timeline-seg{position:relative;flex:1 1 0;min-width:44px;padding:0;border:1px solid var(--line-strong);border-radius:9px;overflow:hidden;background:#121a26;cursor:pointer;display:block;transition:border-color .15s ease,box-shadow .15s ease,transform .15s ease}
+.timeline-seg video{width:100%;height:100%;display:block;object-fit:cover;pointer-events:none;background:#121a26}
+.timeline-seg:hover{border-color:var(--accent-strong);box-shadow:0 0 0 1px var(--accent-strong)}
+.timeline-seg[aria-pressed="true"]{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent),0 6px 18px rgba(0,148,252,.28);transform:translateY(-1px)}
+.timeline-seg-label{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:baseline;justify-content:space-between;gap:4px;padding:10px 5px 3px;background:linear-gradient(transparent,rgba(4,8,16,.82));color:#fff;pointer-events:none}
+.timeline-seg-id{font-size:11px;font-weight:700;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.timeline-seg-dur{font-size:10px;color:rgba(255,255,255,.78);white-space:nowrap}
+.timeline-ruler{position:absolute;left:2px;right:2px;top:0;height:14px;pointer-events:none}
+.timeline-tick{position:absolute;top:0;font-size:9.5px;line-height:14px;color:var(--muted);white-space:nowrap;transform:translateX(-50%)}
+.timeline-tick:first-child{transform:none}
+.timeline-tick:last-child{transform:translateX(-100%)}
+.timeline-tick::after{content:'';position:absolute;left:50%;top:14px;width:1px;height:4px;background:var(--line-strong);transform:translateX(-50%)}
+.timeline-tick:first-child::after{left:0}
+.timeline-tick:last-child::after{left:100%}
+.timeline-playhead{position:absolute;top:18px;bottom:0;width:2px;margin-left:-1px;background:var(--warm,#ff9556);box-shadow:0 0 8px rgba(255,149,86,.75);pointer-events:none;z-index:3;transition:left .08s linear}
+.timeline-playhead::before{content:'';position:absolute;top:-4px;left:50%;width:8px;height:8px;border-radius:50%;background:var(--warm,#ff9556);transform:translateX(-50%)}
+.timeline-detail{margin-top:10px}
+.timeline-detail-card{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--pre-bg);padding:10px;backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%)}
+.timeline-detail-stick{position:relative;display:block;width:auto;height:18px;margin:0 0 8px;padding:0 6px;border:0;border-radius:6px;background:var(--soft);color:var(--accent-strong);font-size:11px;font-weight:700;line-height:18px;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:default;pointer-events:none}
+.timeline-detail-meta{margin:0 0 8px;font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+.timeline-shot-figure{border:0;border-radius:0;background:transparent}
+.timeline-shot-figure video{max-height:min(62vh,540px);object-fit:contain;border-radius:8px}
+@media (max-width:640px){
+  .timeline-track{height:74px}
+  .timeline-seg{min-width:38px}
+  .timeline-playhead{top:18px}
+  .timeline-seg-dur{display:none}
+}
 .script-preview{overflow:auto;overflow-wrap:anywhere;margin-top:10px}
 .script-preview h1,.script-preview h2,.script-preview h3,.script-preview h4{margin:1em 0 .35em}
 .script-preview p{margin:.6em 0}
@@ -484,7 +518,7 @@ figcaption{font-size:12px;color:var(--muted);overflow-wrap:anywhere;padding:8px}
           <li><strong>概览</strong>：查看下一步提示、环境状态和制作进度条；展开「进度详情」后，可逐项展开每个制作步骤，查看对应镜头、阶段中文名和状态。</li>
           <li><strong>导演稿</strong>：按当前阶段推荐审阅范围（项目概览、视觉与定妆、逐镜审阅、后期音画、修改意见、完整稿）。标题旁的版本标记可进入版本历史，只读查看任意历史版本与结构化对比。</li>
           <li><strong>版本历史</strong>：左侧搜索与加载更早版本，右侧预览历史导演稿、逐行文本与原始 YAML 对比，并列出剧本改动关联的代码或合成文件。恢复剧本需在对话中由 Agent 准备影响预览并请你确认。</li>
-          <li><strong>素材</strong>：按制作阶段汇总当前项目在用的素材——参考图按路径去重，镜头只列当前渲染版本并折叠历史渲染，字幕合并到对应配音，成片只显示当前版本并折叠历史版本；展开历史仍可查看和播放。审阅帧是 Agent 审片用的中间产物，不在素材页展示，也会在审片完成后自动清理。</li>
+          <li><strong>素材</strong>：按制作阶段汇总当前项目在用的素材——参考图按路径去重，镜头以成片时间轴呈现（顺序与起止时间取自合成文件里每个镜头的实际位置，片段宽度按镜头时长比例），点选片段即可在下方查看并播放该镜头；字幕合并到对应配音，成片只显示当前版本并折叠历史版本；展开历史仍可查看和播放。审阅帧是 Agent 审片用的中间产物，不在素材页展示，也会在审片完成后自动清理。</li>
           <li><strong>环境管理</strong>：只读查看 Agent 回填的工具、服务、节点、权重与缺项建议；安装缺项由 Agent 在对话中列出清单并经你确认后执行。</li>
         </ul>
       </article>
