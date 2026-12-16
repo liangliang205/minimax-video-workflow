@@ -4,4 +4,6 @@ config/providers.yaml
 __pycache__/
 .env
 .env.*
+.tmp/
+projects/
 
