@@ -24,7 +24,9 @@ const speechGuide = {
 
 /** Music 3 authoring rules from the Music Skills research and official music-generation docs (docs/music-generation-guide.md). */
 export const musicGuide = {
-  captionSections: '配乐描述分三段：Global Metadata（场合/拍感/节奏/情绪与时长）、Vocal Details（纯音乐写清全程无演唱；人声写清谁唱与演唱要求）、Arrangement（各段乐器进入/撤出/变化，旁白段留空间）。引擎会按 bgm 轨自动拼装；需要精确控制时写 bgm 轨 caption（≤2000 字符），三段标题用英文。',
+  captionSections: '配乐描述分三段：Global Metadata（场合/拍感/节奏/情绪与时长）、Vocal Details（纯音乐写清全程无演唱并指明主旋律乐器；人声写清谁唱与演唱要求）、Arrangement（按段落时间线写各段乐器进入/演变/撤出，旁白段留空间）。引擎会按 bgm 轨自动拼装；需要精确控制时写 bgm 轨 caption（≤2000 字符），三段标题用英文。',
+  genreRouter: '18 类曲风渐进路由：优先以主曲风、律动与核心配器归类，不单凭 cinematic/emotional/epic/dark/燃 等修饰词误判；融合曲风用 1 主族 + 至多 1 辅族，无明确曲风时保守兜底。',
+  captionDiscipline: '约束优先级：用户显式排除项 > 歌词段落标签 > Caption 暗示 > 参考特征 > 默认。严禁在 Caption 中引述/改写/总结歌词正文，不无据编造精确 BPM 或调号。',
   lyrics: '非纯音乐必须在 bgm 轨提供 lyrics（1–3500 字符），只放真正要唱的歌词与段落标签（[Intro]/[Verse]/[Pre Chorus]/[Chorus]/[Interlude]/[Bridge]/[Outro]/[Post Chorus]/[Transition]/[Break]/[Hook]/[Build Up]/[Inst]/[Solo]）；纯音乐不填歌词并把 is_instrumental 设为 true。不要把 Speech 2.8 的 <#x#> 停顿、(laughs)/(breath) 等语气标签或导演指令写进歌词；演唱要求放 Vocal Details。',
   arrangement: '配旁白时用稀疏、不抢中频的编曲并给旁白留空，混音阶段按 cues 在对白区间 ducking；主歌/副歌分工清楚，换气留空隙，2–4 音动机重复时可只换音色，高潮前先撤低音再加一层。',
   iteration: '每次只改一个变量（caption、歌词、seed 或时长），保留已批准的候选与 seed；本地 ComfyUI 工作流内 KSampler/TextEncode 的 seed 固定或单改，并记录每次参数。',

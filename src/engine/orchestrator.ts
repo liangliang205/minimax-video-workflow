@@ -53,12 +53,14 @@ const storyboardGuide = {
   physics: 'H3 不擅长碰撞接触因果与液体体积：拍结果不拍碰撞瞬间；动作以执行部位为主语并写明接触或距离恒定；尺寸用裁切关系或画面内参照物，不写带单位距离。',
   continuity: '跨镜每镜独立生成：逐字重述 6–8 个具体外观特征；共用描述只写每镜都成立的可见内容，不写本镜不入镜的物件，避免幻影物件。',
   reference: '人数、站位与环境强度优先由参考图或场景板决定；多张人物图需写清人数和同一角色关系，空场景文字只改高度与氛围。',
+  cinematography: '遵守 180° 轴线守恒与同场一致的主光方向；三人以上群戏先锁定空间站位标尺；景别、角度、焦段与景深彼此自洽，调序或微调时保持 shot_id 稳定。',
   verification: '完整视频才能判断动作，静帧只看构图与姿势；H3 成片末段约 1.2–1.7 秒易崩解，剪接时预留约 1.5 秒余量。',
 };
 
 /** Script craft rules from the screenwriting-skills research (docs/script-craft-guide.md); content only, never shot parameters. */
 const scriptGuide = {
   premise: '一句话写清：谁、眼下要做什么、失败会失去什么；先说出他做了与没做两个版本的结局，再写场景。',
+  shortFormHook: '短视频前 3 秒抛出明确冲突、反差结果或可回答的问题，跳过寒暄铺垫；中段每 5–10 秒给一次新证据或局势推进，结尾 2 秒内兑现开头承诺。',
   sceneChange: '每场用一个可表演、可被镜头和声音捕捉的变化开场和收场：谁改变了什么决定、关系或筹码。只靠解释心情或剧情的是大纲不是场景；拍不出来的信息留给字幕或删掉。',
   conflict: '冲突双方都要有理由，下一步行动互相妨碍（我要留下 / 他要走）；不必硬塞反派或反转。',
   dialogue: '写每句台词前先问「他希望通过这句话让对方做什么」；把直接解释心情、重复已交代信息的句子换成试探、回避、讨价还价或不说话的动作。遮住角色名，读者仍应能分辨谁在说话。',
@@ -82,6 +84,8 @@ const promptCraft = {
   faceAndDistance: '表情节拍让脸占画面约 1/3 以上；远景用画面位置、剪影、服装品类与可数特征保持人物一致，不写远景表情。',
   continuity: '逐字重述 6–8 个具体外观特征；只写本镜可见的物件名称，避免幻影物件。',
   referenceGrounding: '人数、站位与环境强度服从参考图或场景板；多张同一角色图需声明为同一人，多张脸对应多人时写明人数；Ref2VA 的参考职责与 retention_analysis 对齐。',
+  cinematography: '按 SCLCAM（主体→情境→景别焦段→运镜→环境质感→布光色调）写具体视听方向，不用空泛的 cinematic/beautiful；景别、角度、焦段与景深自洽，保持同场主光方向与 180° 轴线连戏。',
+  modeTimeline: '严格匹配 4–15 秒真实动作体量，不写梗概总结；I2VA/FL2VA/L2VA 写清首尾帧如何衔接时间线，Ref2VA 跨分节保持 <Picture N>/<Video N>/<Audio N> 标签一致。',
   pacing: '镜内节拍不超过 3 个表情拍，大肢体动作可更多；对白镜头不追加说完后的拍子。',
 };
 
@@ -103,11 +107,30 @@ const hyperframesGuide = {
   boundary: '数字、品牌字标、中文排版、UI 操作、图表和字幕留在代码镜头；人物、真实场景和实拍感素材交给 H3。不要套用 H3 视频提示词规则。',
 };
 
-/** Master-composition specifics layered on top of hyperframesGuide. */
+/** Anti-PPT motion doctrine & procedural animation craft (docs/motion-design-guide.md). */
+const motionGuide = {
+  vectorLaw: '矢量连续律：前镜退场决定下镜入场——同轴同向（Z 轴缩放符号守恒，禁退场缩小接从小放大）、退场加速接镜入场减速、切点落在双方运动中途。',
+  dominantCurrent: '全片选定一个主导运动方向流（默认向左推进），禁用相邻转场左右乒乓；改向须有可见因果（点击/撞击/章节切换）；用具体视觉载体交接而非纯叠化。',
+  noIdleWobble: '禁止无意义待机抖动（breathe/float/glow pulse）；用分阶段揭示、有意图相机路径、UI 真实运转、元素演戏或光标引导保持任意一秒都有信息进展。',
+  climaxStillness: '主要动作与结果揭示之间留 0.3–0.75s 静默逗号；单入场 ≤~800ms、总 stagger ≤500ms；禁用 bounce.out/elastic.out（可用克制 back.out(1.4–1.7)）；全片复用 2–3 种转场。',
+  disneyPrinciples: '动作按 Setup→Anticipation→Launch→Overshoot→Settle 分阶段打点；次要动作晚启动晚停稳、利用非对称间距表现重量感，保持纯函数 state=f(time) 确定性。',
+  textRelay: '屏幕核心文案具备 Entry（遮罩/扫描/接力）→Lock（停留静止）→Emphasis→Exit→Bridge 五步，禁止每镜都是居中文字纯 opacity+y 淡入。',
+};
+
+/** Video SFX & audiovisual sync principles (docs/sound-design-guide.md). */
+const soundGuide = {
+  principles: '有因才发声、全片统一材质色板、高密克制（每 10 秒约 5 个重点音效），效果音干声居中；商用交付只用核验授权的真实录音，避免廉价合成蜂鸣。',
+  syncMap: '点击对按下帧（+85ms 释放）、卡片弹出对 50% 行程、开关/计数锁死对接触帧、甩镜对速度峰值帧、主揭晓对音乐 Drop 强拍；光标移动/滚动/普通硬切不配独立音效。',
+  logoAndMix: '片尾 Logo 前由音乐在小节线收停并留 0.2–0.7s 近静音，再以单一柔和定调音淡出；打字/旁白段 BGM 下压 6–12dB；响度统一由渲染后 FFmpeg 归一化。',
+};
+
+/** Master-composition & editing craft layered on top of hyperframesGuide (docs/video-editing-guide.md). */
 const masterGuide = {
   timelineRule: '按 context.timeline 的镜头顺序、offset 与各自的 [in, out] 摆放素材，总时长等于各段 out - in 之和；时间计算方式与单镜一致。',
   audioRule: '音频取 context.audio（混音轨、字幕等）；每个音频元素单独 id，字幕时间跟随最终音轨；不要自行改响度，母版渲染后由 FFmpeg 按 post_production.master.loudness_target_lufs（默认 -14 LUFS）归一化。',
-  overlayRule: '标题、角标、免责声明等浮层和转场来自 context.postProduction；关键文字留在 80% 标题安全区，字幕不盖住人物主体。',
+  overlayRule: '标题、角标、免责声明等浮层和转场来自 context.postProduction；关键文字留在 80% 标题安全区，字幕不盖住人物主体；单行中文字幕建议 12–16 字、对比度 ≥4.5:1 且复杂画面加底条/阴影。',
+  seamWhiteFlash: 'composition/master.html 的 #root 必须设不透明实底色（如 #000）防转场白闪；相叠转场 wrapper 按 0/1 交替排 data-track-index，入场 clip 的 data-start 对齐切点并设初始 autoAlpha: 0。',
+  editingRhythm: '剪辑重压缩去冗余气口；用独立 <audio> 偏移 0.2–0.5s 做 J/L-cut；MV/动效按绝对时间 round(t*fps) 同步真实拍点；分层遵循 对白 > SFX > BGM 避让混音。',
 };
 
 const aims: Record<TicketStage, string> = {
@@ -115,11 +138,11 @@ const aims: Record<TicketStage, string> = {
   script_author: '按创意简报编写可通过五维核对的唯一剧本。剧本内容遵守 context.scriptGuide：一句话前提、每场可表演的改变、双方有理由的冲突、遮名仍可分辨的台词、信息揭晓时机与结尾兑现；保留作者已确认事实与逐字原稿，本镜意图写入 shots[].dramatic_intent。全片旁白使用同一个 TTS 音色，角色对白单独标记。分镜遵守 context.storyboardGuide：先定观众感受再定机位，单镜聚焦 1 个主节拍（最多 3 个），原生对白镜头不追加说完后的拍子。配乐遵守 context.musicGuide：bgm 轨可用 caption/lyrics/is_instrumental，非纯音乐必须写 lyrics，演唱要求写进 caption，不要把 Speech 停顿/语气标签写进歌词。',
   script_sync: '将导演意见回写剧本并递增版本。内容修改遵守 context.scriptGuide，保留未涉及的原意与已完成事实，单列改动理由；分镜修改遵守 context.storyboardGuide。',
   script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。内容修改遵守 context.scriptGuide；分镜修改遵守 context.storyboardGuide。',
-  references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。图像用英文描述最终整张画面并保留画内原文，参考图编辑按输入顺序使用 <Picture N>（最多 16 张）。',
-  video_prompt: '按照分镜验收条件编写 H3 提示词：按官方结构字段组织（英文描述，保留原语言对白、歌词和画内文字）；遵守 context.promptCraft；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
-  code_video_author: '在指定目录编写独立 HyperFrames 镜头，遵守 context.hyperframesGuide：确定性 seek、中文字体与安全区、组件库检索，并在提交前自检（check/snapshot，或在无 CLI 时说明并静态核对）。',
+  references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。图像遵守 context.imageGuide（六步规划、任务先于风格、可见光影材质、引号逐字或显式禁字、行列网格、参考图按 <Picture N> 三段式编辑与连戏锁）。',
+  video_prompt: '按照分镜验收条件编写 H3 提示词：按官方结构字段组织（英文描述，保留原语言对白、歌词和画内文字）；遵守 context.promptCraft（含 SCLCAM 视听方向与模式时间线衔接）；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
+  code_video_author: '在指定目录编写独立 HyperFrames 镜头，遵守 context.hyperframesGuide、context.motionGuide 与 context.soundGuide（确定性 seek、中文字体与安全区、矢量连续与反 PPT 动效、声画卡点、组件库检索），并在提交前自检（check/snapshot，或在无 CLI 时说明并静态核对）。',
   shot_review: '观看完整视频与关键帧，逐项核对验收条件。完整视频判断动作，静帧只看构图与姿势；H3 镜头片尾约 1.5 秒易崩解，检查并收紧剪接区间（仅 H3 镜头 context 含 tailMarginSec）。',
-  master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑，遵守 context.hyperframesGuide、context.masterGuide 与 context.musicGuide（时间线对齐、音频独立 id、配乐旁白避让、浮层来自 postProduction，响度由渲染后 FFmpeg 处理）。',
+  master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑，遵守 context.hyperframesGuide、context.motionGuide、context.masterGuide、context.musicGuide 与 context.soundGuide（时间线对齐、#root 实底防白闪、J/L-cut 与节拍同步、音频独立 id、分层避让混音与 SFX 克制卡点，响度由渲染后 FFmpeg 处理）。',
 };
 
 function snapshot(state: WorkflowState, script?: Script, blocked = false) {
@@ -307,9 +330,12 @@ export class Orchestrator {
     if (stage === 'references_author') Object.assign(context, {
       anchors: script?.anchors, styleBible: script?.global.style_bible,
       imageGuide: {
+        planningOrder: '按「用途与交付物→整体版式与空间→画幅比例→主体与动作→可见视觉风格→画内文字/禁字」六步规划；任务先于风格、版式先于细节，用具体色彩/材质/布光替代 premium 等空洞词。',
         languageRule: '用英文描述最终整张画面；画中文字保留原语言。',
+        textAndNoText: '画内文字逐字加引号并标明位置层级；无文字文生图显式写入 "The image contains no text, letters or numbers."，编辑不加新字写 "No other lettering is added"；网格按 "rows × columns" 书写。',
+        characterLock: '单图默认单一共存状态，多视角设定板声明分栏且不含视图标签；同角色/场景/道具跨图原字保留连戏锁定特征。',
         referenceLabels: '参考图编辑按输入顺序使用 <Picture 1>、<Picture 2>…，最多 ' + IMAGE_MAX_REFERENCE_IMAGES + ' 张。',
-        editRule: '分别说明每张图贡献的内容、要修改的区域和必须保留的细节。',
+        editRule: '编辑提示词采用「源图职责 → 变更目标与保留不变部分 → 最终完成画面」三段式，多轮编辑每轮只做一个清晰目标。',
         maxReferenceImages: IMAGE_MAX_REFERENCE_IMAGES,
         recommendedAreaPx: IMAGE_RECOMMENDED_AREA_PX,
         maxAreaPx: IMAGE_MAX_AREA_PX,
@@ -339,7 +365,7 @@ export class Orchestrator {
         });
       }
       if (stage === 'code_video_author') Object.assign(context, {
-        directory: 'shots/' + shot.shot_id + '/code/', hyperframesGuide, reviewPolicy: state.reviewPolicy,
+        directory: 'shots/' + shot.shot_id + '/code/', hyperframesGuide, motionGuide, soundGuide, reviewPolicy: state.reviewPolicy,
         codeFeedback: runtime?.codeFeedback, codeFailures: runtime?.codeFailures ?? [], feedback: state.feedback,
         styleKey: script ? styleKey(script) : undefined,
         styleApproved: script ? Boolean(state.styleGroups?.[styleKey(script)]) : false,
@@ -357,7 +383,7 @@ export class Orchestrator {
     if (stage === 'master_composition' && script) Object.assign(context, {
       entryHtml: 'composition/master.html', timeline: this.timeline(state, script), audio: state.audio, postProduction: script.post_production,
       aspectRatio: project.aspectRatio, resolution: project.resolution ?? this.config.minimax.video.defaultResolution,
-      hyperframesGuide, masterGuide, musicGuide,
+      hyperframesGuide, motionGuide, masterGuide, musicGuide, soundGuide,
     });
     return {
       ticketId: ticketId(state, stage, edit?.sha256), role: stage, aim: aims[stage],

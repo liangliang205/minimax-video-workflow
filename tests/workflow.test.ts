@@ -228,6 +228,15 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
         typography: expect.stringContaining('assets/fonts/'),
         selfCheck: expect.stringContaining('check --json'),
       },
+      motionGuide: {
+        vectorLaw: expect.stringContaining('矢量连续律'),
+        noIdleWobble: expect.stringContaining('禁止无意义待机抖动'),
+        disneyPrinciples: expect.stringContaining('Anticipation'),
+      },
+      soundGuide: {
+        principles: expect.stringContaining('有因才发声'),
+        syncMap: expect.stringContaining('Drop'),
+      },
     });
     await ticket(engine, root, 'code_video_author', { entryHtml: 'shots/chart/code/index.html' });
     await engine.runWorkers(root, 'code_render');
@@ -258,8 +267,19 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(masterTicket.ticket?.role).toBe('master_composition');
     expect(masterTicket.ticket?.context).toMatchObject({
       hyperframesGuide: { safeArea: expect.stringContaining('80%') },
-      masterGuide: { audioRule: expect.stringContaining('loudness_target_lufs') },
-      musicGuide: { arrangement: expect.stringContaining('ducking'), timeline: expect.stringContaining('beats') },
+      motionGuide: { dominantCurrent: expect.stringContaining('主导运动方向流') },
+      masterGuide: {
+        audioRule: expect.stringContaining('loudness_target_lufs'),
+        seamWhiteFlash: expect.stringContaining('#root'),
+        editingRhythm: expect.stringContaining('J/L-cut'),
+      },
+      musicGuide: {
+        arrangement: expect.stringContaining('ducking'),
+        timeline: expect.stringContaining('beats'),
+        genreRouter: expect.stringContaining('18 类曲风'),
+        captionDiscipline: expect.stringContaining('严禁在 Caption'),
+      },
+      soundGuide: { logoAndMix: expect.stringContaining('0.2–0.7s') },
     });
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
@@ -515,14 +535,21 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(scriptTicket.code).toBe('TICKET_READY');
     expect(scriptTicket.ticket?.role).toBe('script_author');
     expect(scriptTicket.ticket?.context).toMatchObject({
-      storyboardGuide: { beatBudget: expect.stringContaining('3'), verification: expect.stringContaining('1.5') },
+      storyboardGuide: {
+        beatBudget: expect.stringContaining('3'),
+        cinematography: expect.stringContaining('180°'),
+        verification: expect.stringContaining('1.5'),
+      },
       musicGuide: {
         captionSections: expect.stringContaining('Global Metadata'),
+        genreRouter: expect.stringContaining('18 类曲风'),
+        captionDiscipline: expect.stringContaining('严禁'),
         lyrics: expect.stringContaining('3500'),
         channels: expect.stringContaining('2026-08-20'),
       },
       scriptGuide: {
         premise: expect.stringContaining('失败'),
+        shortFormHook: expect.stringContaining('前 3 秒'),
         conflict: expect.stringContaining('互相妨碍'),
         dialogue: expect.stringContaining('遮住角色名'),
         shotHandoff: expect.stringContaining('dramatic_intent'),
@@ -537,7 +564,11 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     const promptTicket = await engine.next(root);
     expect(promptTicket.ticket?.role).toBe('video_prompt');
     expect(promptTicket.ticket?.context).toMatchObject({
-      promptCraft: { cameraStatic: expect.stringContaining('static, on a tripod') },
+      promptCraft: {
+        cameraStatic: expect.stringContaining('static, on a tripod'),
+        cinematography: expect.stringContaining('SCLCAM'),
+        modeTimeline: expect.stringContaining('4–15 秒'),
+      },
     });
     await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' });
     for (const worker of ['video_submit', 'video_poll', 'media_qa'] as const) await engine.runWorkers(root, worker);
@@ -707,7 +738,12 @@ it('checks H3-Image failed_count and failures and hard-locks instead of retrying
     await engine.projectInit(root, { ...project, autoApprove: true }, undefined, withAnchor);
     const refTicket = await engine.next(root);
     expect(refTicket.ticket?.context).toMatchObject({
-      imageGuide: { maxReferenceImages: 16, recommendedAreaPx: 16_000_000, maxAreaPx: 20_000_000 },
+      imageGuide: {
+        planningOrder: expect.stringContaining('用途与交付物'),
+        textAndNoText: expect.stringContaining('The image contains no text, letters or numbers.'),
+        characterLock: expect.stringContaining('连戏锁定特征'),
+        maxReferenceImages: 16, recommendedAreaPx: 16_000_000, maxAreaPx: 20_000_000,
+      },
     });
     await ticket(engine, root, 'references_author', {
       images: [{ anchorId: 'portrait', request: { prompt: '浅灰外套角色的自然光肖像', area: '2K' } }],
