@@ -22,17 +22,21 @@ minimax:
     estimatedCost: 1
   speech:
     defaultModel: speech-2.8-hd
-    subtitleEnable: true
-    subtitleType: word
+    subtitleEnable: true     # false 时不发送 subtitle_type
+    subtitleType: word       # word（逐词动效）| sentence（整句字幕）
+    # estimatedCostPer10kChars: 3.5  # 可选：按计费字符估算（汉字 2、其他 1；中国大陆 HD 参考价 3.5，Turbo 2）
   asr:
     model: asr-1.0
     responseFormat: verbose_json
     timestampLevel: word
   music:
+    # 中国大陆平台音乐模型自 2026-08-20 起不再向新用户开放（历史付费用户可继续）；
+    # 宿主无官方音乐工具时改用 local_comfyui / local_diffusers / local_file。
     mode: api
     model: music-3.0
     localModel: MiniMaxAI/MiniMax-Music3
-    isInstrumental: true
+    isInstrumental: true       # 仓库默认纯音乐；官方 API 默认 false，请求会显式发送
+    sampleRate: 44100          # 16000 | 24000 | 32000 | 44100
     vramProfile: auto
     # fallbackMode: local_comfyui
     # localFile: '{{env.MVW_BGM_FILE}}'
@@ -75,8 +79,8 @@ tools:
     args: ['{{packageDir}}/scripts/adapters/comfyui-interpolate.mjs', --input, '{{input}}', --output, '{{output}}', --server, 'http://127.0.0.1:8191', --multiplier, '{{multiplier}}']
   local_comfyui:
     executable: '{{node}}'
-    args: ['{{packageDir}}/scripts/adapters/comfyui-music3.mjs', --server, 'http://127.0.0.1:8192', --workflow, '{{packageDir}}/config/comfyui-music3.api.json', --prompt, '{{prompt}}', --duration, '{{duration}}', --ffmpeg, '{{ffmpeg}}', --output, '{{output}}']
+    args: ['{{packageDir}}/scripts/adapters/comfyui-music3.mjs', --server, 'http://127.0.0.1:8192', --workflow, '{{packageDir}}/config/comfyui-music3.api.json', --prompt, '{{prompt}}', --lyrics, '{{lyrics}}', --duration, '{{duration}}', --ffmpeg, '{{ffmpeg}}', --output, '{{output}}']
   local_diffusers:
     executable: '{{env.MVW_DIFFUSERS_PYTHON}}'
-    args: ['{{packageDir}}/scripts/adapters/diffusers-music3.py', --model, '{{model}}', --prompt, '{{prompt}}', --output, '{{output}}', --vram-profile, '{{vramProfile}}']
+    args: ['{{packageDir}}/scripts/adapters/diffusers-music3.py', --model, '{{model}}', --prompt, '{{prompt}}', --lyrics, '{{lyrics}}', --output, '{{output}}', --vram-profile, '{{vramProfile}}']
 

@@ -8,9 +8,10 @@ import type { Providers } from '../schemas/providers.js';
 import { auditPlan } from '../init-stage/plan-audit.js';
 import { renderHtml, renderMarkdown } from '../init-stage/doc-renderer.js';
 import { checkDirty } from '../init-stage/dirty-check.js';
-import { gitInit, gitCommit } from '../storage/git.js';
+import { gitInit, gitCommit, gitCommitPaths } from '../storage/git.js';
 import { atomicWrite, hasCode, readJson, readYaml, sha256, WorkflowError, writeJson, writeYaml, isInsideProject } from '../storage/fs-store.js';
 import type { WorkflowState } from './workflow-state.js';
+import { pendingMasterInterpolation, pendingShotInterpolationIds } from './stage-flow.js';
 
 const statePath = 'ledger/state.json';
 const journalPath = 'ledger/script-transaction.json';
@@ -22,6 +23,62 @@ interface Transaction {
   expectedDocHash?: string;
   resultingDocHash: string;
   message: string;
+  /** When present, recovery commits only these paths and leaves unrelated staged/unstaged changes untouched. */
+  ownedPaths?: string[];
+}
+
+export interface WriteScriptOptions {
+  message?: string;
+  ownedPaths?: string[];
+  extraWrites?: [string, string][];
+  /** Default true. Script restore keeps the current project.yaml untouched. */
+  includeProject?: boolean;
+}
+
+/**
+ * Fill interpolation requests/completions for ledgers written before per-target interpolation existed.
+ * Legacy completions are marked `unverified`: they are re-checked against the media before reuse, never trusted blindly.
+ */
+function migrateInterpolation(state: WorkflowState, legacyMultiplier: number) {
+  const interpolation = state.interpolation ?? (state.interpolation = { shots: {} });
+  interpolation.shots ??= {};
+  const multiplierOf = (path: string | undefined, fallback?: number) => {
+    const match = path ? /[.-]x(\d+)/.exec(path) : null;
+    return match ? Number(match[1]) : fallback;
+  };
+  const legacyAt = new Date(0).toISOString();
+  for (const shotId of state.explicitRequests.interpolateShots) {
+    if (!interpolation.shots[shotId]) {
+      interpolation.shots[shotId] = { multiplier: legacyMultiplier, requestedAt: legacyAt };
+    }
+  }
+  for (const [shotId, runtime] of Object.entries(state.shots ?? {})) {
+    if (!runtime.interpolated) continue;
+    const target = interpolation.shots[shotId] ?? (interpolation.shots[shotId] = {
+      multiplier: multiplierOf(runtime.interpolated, legacyMultiplier)!, requestedAt: legacyAt,
+    });
+    if (!target.completed) {
+      target.completed = {
+        status: 'unverified', multiplier: multiplierOf(runtime.interpolated, legacyMultiplier)!, sourcePath: '',
+        outputPath: runtime.interpolated, createdAt: legacyAt,
+      };
+    }
+  }
+  for (const shotId of Object.keys(interpolation.shots)) {
+    if (!state.explicitRequests.interpolateShots.includes(shotId)) state.explicitRequests.interpolateShots.push(shotId);
+  }
+  if (state.explicitRequests.interpolateMaster && !interpolation.master) {
+    interpolation.master = { multiplier: legacyMultiplier, requestedAt: legacyAt };
+  }
+  if (interpolation.master && !interpolation.master.completed && state.output?.includes('master.x')) {
+    const outputMultiplier = multiplierOf(state.output);
+    // Only treat the current output pointer as a legacy completion when it matches the requested multiplier.
+    if (outputMultiplier !== undefined && outputMultiplier === interpolation.master.multiplier) {
+      interpolation.master.completed = {
+        status: 'unverified', multiplier: outputMultiplier, sourcePath: '', outputPath: state.output, createdAt: legacyAt,
+      };
+    }
+  }
 }
 
 export class ProjectStore {
@@ -104,6 +161,16 @@ export class ProjectStore {
       interpolateMaster: requests.interpolateMaster ?? false,
       interpolateMultiplier: requests.interpolateMultiplier ?? 2,
     };
+    // Review policy defaults: code video confirms each style once; AI video keeps per-shot review.
+    state.reviewPolicy = {
+      codeVideo: state.reviewPolicy?.codeVideo ?? 'style_once',
+      aiVideo: state.reviewPolicy?.aiVideo ?? 'per_shot',
+    };
+    state.styleGroups ??= {};
+    migrateInterpolation(state, state.explicitRequests.interpolateMultiplier ?? 2);
+    // Resume pending post-processing that older ledgers left behind without a matching stage.
+    if (state.stage === 'tts' && pendingShotInterpolationIds(state).length) state.stage = 'interpolate';
+    if (state.stage === 'release_checkpoint' && pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
     return state;
   }
 
@@ -168,26 +235,28 @@ export class ProjectStore {
     return dirty;
   }
 
-  writeScript(project: Project, state: WorkflowState, validated: ReturnType<ProjectStore['validate']>, expected?: string) {
+  writeScript(project: Project, state: WorkflowState, validated: ReturnType<ProjectStore['validate']>, expected?: string, options: WriteScriptOptions = {}) {
     const { script, audit } = validated;
     const markdown = renderMarkdown(script, project);
     const raw = stringify(script);
     state.humanDocSha256 = sha256(markdown);
     state.revision = script.revision;
     state.scriptSha256 = sha256(raw);
-    const writes: Transaction['writes'] = [
-      ['script.yaml', raw],
-      ['project.yaml', stringify(project)],
+    const writes: Transaction['writes'] = [['script.yaml', raw]];
+    if (options.includeProject !== false) writes.push(['project.yaml', stringify(project)]);
+    writes.push(
       ['ledger/plan-audit.json', JSON.stringify(audit, null, 2) + '\n'],
       [baselinePath, markdown],
       [statePath, JSON.stringify(state, null, 2) + '\n'],
-    ];
+    );
     if (existsSync(this.path('script.preview.html'))) writes.push(['script.preview.html', renderHtml(script, project)]);
-    const transaction = {
+    for (const [file, content] of options.extraWrites ?? []) writes.push([file, content]);
+    const transaction: Transaction = {
       writes,
       expectedDocHash: expected,
       resultingDocHash: state.humanDocSha256,
-      message: 'Update canonical script to revision ' + script.revision,
+      message: options.message ?? 'Update canonical script to revision ' + script.revision,
+      ...(options.ownedPaths?.length ? { ownedPaths: options.ownedPaths } : {}),
     };
     writes.unshift(['script.md', markdown]);
     writeJson(this.path(journalPath), transaction);
@@ -206,7 +275,13 @@ export class ProjectStore {
       if (file === 'script.md' && current === plan.resultingDocHash) continue;
       atomicWrite(this.path(file), content);
     }
-    gitCommit(this.root, plan.message);
+    if (plan.ownedPaths?.length) {
+      const existing = plan.ownedPaths.filter(file => existsSync(this.path(file)));
+      if (existing.length) gitCommitPaths(this.root, existing, plan.message);
+      else gitCommit(this.root, plan.message);
+    } else {
+      gitCommit(this.root, plan.message);
+    }
     rmSync(this.path(journalPath), { force: true });
   }
 

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { MiniMaxHttp, filesTtlMs, type VideoPayload } from '../src/minimax/http-client.js';
+import { MiniMaxHttp, filesTtlMs, type VideoContent, type VideoPayload } from '../src/minimax/http-client.js';
 import { HybridProvider } from '../src/minimax/hybrid-provider.js';
 import { createServer } from '../src/mcp/server.js';
 import { Orchestrator } from '../src/engine/orchestrator.js';
@@ -80,6 +80,7 @@ describe('MiniMax requests with an injected fetch', () => {
       '/v1/images/edits', '/v1/t2a_v2', '/v1/music_generation',
     ]);
     expect(calls[0].body).toMatchObject({ generate_audio: true, ratio: '16:9' });
+    expect(calls[6].body).toMatchObject({ model: 'MiniMax-H3-Image', disable_prompt_enhanced: true });
     expect(calls[7].body).toMatchObject({ reference_image: ['mm_file://ref'] });
     expect(calls[7].body).not.toHaveProperty('disable_prompt_enhanced');
     expect(calls[8].body).toMatchObject({ model: 'speech-2.8-hd', subtitle_enable: true, subtitle_type: 'word' });
@@ -89,7 +90,82 @@ describe('MiniMax requests with an injected fetch', () => {
         { type: 'image_url', role: 'first_frame', image_url: { url: 'mm_file://a' } },
         { type: 'audio_url', role: 'reference_audio', audio_url: { url: 'mm_file://b' } }],
     })).toThrow(/INVALID_VIDEO_PAYLOAD/);
+    const text: VideoContent = { type: 'text', text: 'Soft light across a quiet room' };
+    const nineImages: VideoContent[] = Array.from({ length: 9 }, (_, index) => ({
+      type: 'image_url', role: 'reference_image', image_url: { url: 'mm_file://img-' + index },
+    }));
+    const threeAudio: VideoContent[] = Array.from({ length: 3 }, (_, index) => ({
+      type: 'audio_url', role: 'reference_audio', audio_url: { url: 'mm_file://audio-' + index },
+    }));
+    const oneVideo: VideoContent = { type: 'video_url', role: 'reference_video', video_url: { url: 'mm_file://video' } };
+    expect(() => http.video({ ...payload, content: [text, ...nineImages, ...threeAudio, oneVideo] })).toThrow(/INVALID_VIDEO_PAYLOAD.*max 12/);
+    expect(() => http.video({ ...payload, content: [text, ...threeAudio] })).toThrow(/INVALID_VIDEO_PAYLOAD.*paired/);
     expect(fetcher).toHaveBeenCalledTimes(10);
+  });
+
+  it('honours configured speech subtitle defaults and per-call overrides', async () => {
+    const calls: Record<string, unknown>[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      calls.push(typeof init?.body === 'string' ? JSON.parse(init.body) : {});
+      return Response.json({ base_resp: { status_code: 0 } });
+    });
+    const sentence = new MiniMaxHttp({
+      ...base.minimax,
+      speech: { defaultModel: 'speech-2.8-hd', subtitleEnable: true, subtitleType: 'sentence' },
+    }, fetcher, Date.now, () => 'mock');
+    await sentence.speech({ text: 'Hello', voice_setting: { voice_id: 'mock' } });
+    expect(calls[0]).toMatchObject({ subtitle_enable: true, subtitle_type: 'sentence' });
+    const disabled = new MiniMaxHttp({
+      ...base.minimax,
+      speech: { defaultModel: 'speech-2.8-hd', subtitleEnable: false, subtitleType: 'word' },
+    }, fetcher, Date.now, () => 'mock');
+    await disabled.speech({ text: 'Hello', voice_setting: { voice_id: 'mock' } });
+    expect(calls[1]).toMatchObject({ subtitle_enable: false });
+    expect(calls[1]).not.toHaveProperty('subtitle_type');
+    await sentence.speech({ text: 'Hello', voice_setting: { voice_id: 'mock' }, subtitle_enable: false, subtitle_type: 'word' });
+    expect(calls[2]).toMatchObject({ subtitle_enable: false });
+    expect(calls[2]).not.toHaveProperty('subtitle_type');
+  });
+
+  it('sends vocal music lyrics and configured audio settings, and rejects invalid requests', async () => {
+    const calls: Record<string, unknown>[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      calls.push(typeof init?.body === 'string' ? JSON.parse(init.body) : {});
+      return Response.json({ data: { audio: '0102' } });
+    });
+    const http = new MiniMaxHttp({
+      ...base.minimax,
+      music: { ...base.minimax.music, isInstrumental: false, sampleRate: 32000 },
+    }, fetcher, Date.now, () => 'mock');
+    await http.music({ prompt: 'Warm ballad', lyrics: '[Verse]\nHello' });
+    expect(calls[0]).toMatchObject({
+      model: 'music-3.0', is_instrumental: false, lyrics: '[Verse]\nHello',
+      audio_setting: { sample_rate: 32000, bitrate: 256000, format: 'wav' },
+    });
+    await http.music({ prompt: 'Warm ballad', lyrics: '[Verse]\nHello', is_instrumental: true, audio_setting: { bitrate: 128000 } });
+    expect(calls[1]).toMatchObject({
+      is_instrumental: true, audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'wav' },
+    });
+    expect(calls[1]).not.toHaveProperty('lyrics');
+    expect(() => http.music({ prompt: 'Warm ballad' })).toThrow(/INVALID_MUSIC_REQUEST.*lyrics/);
+    expect(() => http.music({ prompt: 'x'.repeat(2001), is_instrumental: true })).toThrow(/INVALID_MUSIC_REQUEST.*2000/);
+    const instrumental = new MiniMaxHttp(base.minimax, fetcher, Date.now, () => 'mock');
+    expect(() => instrumental.music({ prompt: ' ', is_instrumental: true })).toThrow(/INVALID_MUSIC_REQUEST.*prompt is required/);
+  });
+
+  it('keeps explicit H3-Image enhancement switches while edits never send one', async () => {
+    const calls: { path: string; body: Record<string, unknown> | undefined }[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      calls.push({ path, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined });
+      return Response.json({ task_id: 'mock' });
+    });
+    const http = new MiniMaxHttp(base.minimax, fetcher, Date.now, () => 'never-real');
+    await http.image({ model: 'MiniMax-H3-Image', prompt: 'A quiet room', area: '2K', disable_prompt_enhanced: false });
+    await http.image({ model: 'MiniMax-H3-Image', prompt: 'Keep the jacket', reference_image: 'mm_file://ref', disable_prompt_enhanced: false });
+    expect(calls.map(call => call.path)).toEqual(['/v1/images/generations', '/v1/images/edits']);
+    expect(calls[0].body?.disable_prompt_enhanced).toBe(false);
+    expect(calls[1].body).not.toHaveProperty('disable_prompt_enhanced');
   });
 
   it('uses the mocked CLI for configured simple video and HTTP for full V2 references', async () => {
@@ -125,10 +201,16 @@ it('publishes identical operation schemas and driving instructions through MCP a
     const lines: string[] = [];
     expect(await runCli(['tools'], value => lines.push(value))).toBe(0);
     const { tools } = await client.listTools();
-    expect(tools).toEqual(JSON.parse(lines.pop()!).result);
-    expect(tools).toHaveLength(7);
+    const cliTools = JSON.parse(lines.pop()!).result as { name: string }[];
+    // The unconfirmed restore write tool exists for the workbench approval flow only; MCP must never expose it.
+    expect(tools).toEqual(cliTools.filter(tool => tool.name !== 'mvw_script_restore'));
+    expect(cliTools.map(tool => tool.name)).toContain('mvw_script_restore');
+    expect(tools.map(tool => tool.name)).not.toContain('mvw_script_restore');
     expect(await runCli(['guide'], value => lines.push(value))).toBe(0);
     expect(client.getInstructions()).toBe(lines.pop());
+    const blocked = await client.callTool({ name: 'mvw_script_restore', arguments: { projectDir: root() } });
+    expect(blocked.isError).toBe(true);
+    expect(JSON.stringify(blocked.content)).toContain('HUMAN_CONFIRMATION_REQUIRED');
     const result = await client.callTool({ name: 'mvw_status', arguments: { projectDir: root() } });
     expect(result.isError).toBe(true);
     expect(fakeFetch).not.toHaveBeenCalled();
@@ -169,14 +251,14 @@ it('submits the MiniMax Music3 graph to a loopback ComfyUI and saves a WAV', asy
   const output = join(dir, 'bgm.wav');
   await execute('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '0.1', '-y', original]);
   const calls: string[] = [];
-  let submitted: any;
+  const submissions: any[] = [];
   const server = createHttpServer(async (req, res) => {
     const path = new URL(req.url!, 'http://localhost');
     calls.push(path.pathname);
     if (req.method === 'POST' && path.pathname === '/prompt') {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
-      submitted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      submissions.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ prompt_id: 'test-bgm' }));
     } else if (path.pathname === '/history/test-bgm') {
@@ -203,10 +285,26 @@ it('submits the MiniMax Music3 graph to a loopback ComfyUI and saves a WAV', asy
     expect(calls).toHaveLength(0);
     expect(JSON.parse((await execute(process.execPath, argv)).stdout)).toEqual({ output, promptId: 'test-bgm' });
     expect(calls).toEqual(['/prompt', '/history/test-bgm', '/view']);
-    expect(submitted.prompt['13'].inputs.caption).toContain('Warm piano under dialogue');
-    expect(submitted.prompt['13'].inputs.max_duration).toBe(12);
-    expect(submitted.prompt['6'].inputs.unet_name).toContain('int8_convrot');
+    const wrapped = submissions[0].prompt['13'].inputs;
+    expect(wrapped.caption).toContain('Global Metadata');
+    expect(wrapped.caption).toContain('Warm piano under dialogue');
+    expect(wrapped.caption).toContain('Entirely instrumental');
+    expect(wrapped.max_duration).toBe(12);
+    expect(submissions[0].prompt['6'].inputs.unet_name).toContain('int8_convrot');
     expect(readFileSync(output).toString('ascii', 8, 12)).toBe('WAVE');
+
+    const caption = '### Global Metadata\nWarm\n\n### Vocal Details\nSung\n\n### Arrangement\nSoft ending';
+    const vocalOut = join(dir, 'bgm-vocal.wav');
+    const common = argv.slice(0, argv.indexOf('--prompt'));
+    await execute(process.execPath, [
+      ...common, '--prompt', caption, '--lyrics', '[Verse]\nHello', '--duration', '12', '--output', vocalOut,
+    ]);
+    const sung = submissions[1].prompt['13'].inputs;
+    expect(sung.caption).toBe(caption);
+    expect(sung.lyrics).toBe('[Verse]\nHello');
+    expect(sung.max_duration).toBe(12);
+    expect(calls).toEqual(['/prompt', '/history/test-bgm', '/view', '/prompt', '/history/test-bgm', '/view']);
+    expect(readFileSync(vocalOut).toString('ascii', 8, 12)).toBe('WAVE');
   } finally {
     server.closeAllConnections();
     await new Promise<void>((done, fail) => server.close(error => error ? fail(error) : done()));

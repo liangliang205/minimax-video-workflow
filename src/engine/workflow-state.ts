@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { h3ResolutionSchema, scriptSchema, type Shot } from '../schemas/script.js';
+import type { ReviewPolicy } from '../schemas/project.js';
 
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/);
 const path = z.string().trim().min(1);
 const nonempty = z.string().trim().min(1);
 const checkpoint = [
-  'script_checkpoint', 'references_checkpoint', 'human_checkpoint', 'release_checkpoint',
+  'script_checkpoint', 'references_checkpoint', 'style_checkpoint', 'human_checkpoint', 'code_qa_failed', 'release_checkpoint',
 ] as const;
 export const humanStages: ReadonlySet<string> = new Set(checkpoint);
 export const submitSchemas = {
@@ -31,7 +32,7 @@ export const submitSchemas = {
 };
 export type TicketStage = keyof typeof submitSchemas;
 export const workerStages = [
-  'images', 'video_submit', 'video_poll', 'code_render', 'media_qa', 'tail', 'vsr', 'interpolate', 'tts', 'bgm', 'asr',
+  'images', 'video_submit', 'video_poll', 'code_render', 'media_qa', 'tail', 'vsr', 'upscale_shot', 'interpolate', 'tts', 'bgm', 'asr',
   'master_render', 'upscale', 'interpolate_master', 'video_regeneration',
 ] as const;
 export const workerSchema = z.enum(workerStages);
@@ -42,15 +43,19 @@ export const workerSet: ReadonlySet<string> = new Set(workerStages);
 export const decisionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('approve_script') }).strict(),
   z.object({ type: z.literal('approve_references') }).strict(),
+  z.object({ type: z.literal('approve_style') }).strict(),
+  z.object({ type: z.literal('set_review_policy'), codeVideo: z.enum(['style_once', 'per_shot', 'full_auto']).optional(),
+    aiVideo: z.enum(['per_shot', 'auto_approve']).optional() }).strict(),
   z.object({ type: z.literal('approve_anchors') }).strict(),
   z.object({ type: z.literal('approve_shot'), shotId: id.optional(), in: z.number().finite().nonnegative(),
     out: z.number().finite().positive(), enableAutoApprove: z.boolean().optional() }).strict(),
   z.object({ type: z.literal('reject_shot'), shotId: id.optional(), feedback: nonempty }).strict(),
   z.object({ type: z.literal('set_auto_approve'), enabled: z.boolean() }).strict(),
   z.object({ type: z.literal('request_vsr'), shotIds: z.array(id).min(1) }).strict(),
-  z.object({ type: z.literal('request_upscale'), requested: z.literal(true).default(true), model: z.enum(['animevideo', 'seedvr2']).optional() }).strict(),
+  z.object({ type: z.literal('request_upscale'), shotIds: z.array(id).min(1).optional(), master: z.boolean().optional(), requested: z.literal(true).default(true), model: z.enum(['animevideo', 'seedvr2']).optional() }).strict(),
   z.object({ type: z.literal('request_interpolate'), shotIds: z.array(id).default([]), master: z.boolean().default(false),
-    multiplier: z.number().int().min(2).max(4).default(2) }).strict(),
+    multiplier: z.number().int().min(2).max(4).default(2),
+    shotMultipliers: z.record(id, z.number().int().min(2).max(4)).optional(), allowStacking: z.boolean().optional() }).strict(),
   z.object({ type: z.literal('request_regeneration'), shotId: id }).strict(),
   z.object({ type: z.literal('release') }).strict(),
   z.object({ type: z.literal('resolve_unknown'), jobId: nonempty, evidence: nonempty,
@@ -82,6 +87,61 @@ export interface ShotRuntime {
   vsr?: string;
   interpolated?: string;
   regenerated?: boolean;
+  styleKey?: string;
+  plannedRange?: { in: number; out: number };
+  autoApproved?: { reason: string; at: string };
+  codeFailures?: { at: string; stage: string; code: string; message: string }[];
+  codeFeedback?: string;
+  /** Set by a script restore so stage-flow skips a verified reusable shot after the director confirms the new draft. */
+  resumeReady?: boolean;
+}
+export interface ArtifactRecord {
+  status: 'completed' | 'failed' | 'unverified';
+  multiplier: number;
+  sourcePath: string;
+  sourceSha256?: string;
+  outputPath?: string;
+  outputSha256?: string;
+  model?: string;
+  version?: string;
+  inputFps?: number;
+  outputFps?: number;
+  createdAt: string;
+  error?: string;
+  stale?: boolean;
+  staleReason?: string;
+}
+export interface InterpolationTarget {
+  multiplier: number;
+  allowStacking?: boolean;
+  requestedAt: string;
+  completed?: ArtifactRecord;
+  previous?: ArtifactRecord[];
+  failed?: { multiplier: number; sourceSha256?: string; model?: string; error: string; at: string };
+}
+export interface UpscaleRecord {
+  model: string;
+  version: string;
+  sourcePath: string;
+  sourceSha256: string;
+  outputPath: string;
+  outputSha256: string;
+  assetId?: string;
+  spec?: Probe;
+  createdAt: string;
+  stale?: boolean;
+  staleReason?: string;
+}
+export interface StyleGroupRecord {
+  key: string;
+  styleBible: string;
+  specVersion: number;
+  confirmedRevision: number;
+  confirmedAt: string;
+  sampleShotId: string;
+  sampleVideo?: string;
+  sampleFrames?: string[];
+  approvedBy: 'director';
 }
 export interface WorkflowState {
   stage: Stage;
@@ -93,6 +153,12 @@ export interface WorkflowState {
   scriptSha256?: string;
   briefSha256?: string;
   autoApprove: boolean;
+  reviewPolicy?: ReviewPolicy;
+  styleGroups?: Record<string, StyleGroupRecord>;
+  interpolation?: { shots: Record<string, InterpolationTarget>; master?: InterpolationTarget };
+  upscale?: UpscaleRecord;
+  shotUpscales?: Record<string, { model: 'seedvr2' | 'animevideo'; completed?: UpscaleRecord; history: UpscaleRecord[] }>;
+  resumeAfterShots?: 'bgm' | 'asr' | 'master_composition';
   shots: Record<string, ShotRuntime>;
   anchors: Record<string, string>;
   voices: Record<string, string>;
@@ -112,6 +178,17 @@ export interface WorkflowState {
   };
   drainingVideo?: { shot: Shot; runtime: ShotRuntime; resumeStage: Stage };
   master?: string;
+  masterAssetId?: string;
   output?: string;
+  /** Set when the current draft was produced by restoring a historical script version. */
+  restoredFrom?: {
+    revision: number; commit: string; fromRevision: number; planId: string; note?: string; at: string;
+  };
+  /** Present while a restored draft still needs an explicit director confirmation at script_checkpoint. */
+  pendingRestoreConfirmation?: {
+    planId: string; targetCommit: string; targetRevision: number; fromRevision: number; newRevision: number;
+    note?: string; mode: 'anchors' | 'shots' | 'audio' | 'post' | 'notes';
+    resumeStage: Stage; resumeIndex: number; createdAt: string;
+  };
 }
 

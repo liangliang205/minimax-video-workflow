@@ -1,7 +1,7 @@
-import { mkdirSync, existsSync } from 'node:fs';
-import { dirname, extname, relative, sep } from 'node:path';
+import { mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { dirname, extname, relative, resolve, sep } from 'node:path';
 import type { Script, Shot } from '../schemas/script.js';
-import { H3_MODEL_MATRIX, validateVideoSpec, imageRequestSchema, type H3Model } from '../schemas/script.js';
+import { H3_MODEL_MATRIX, validateVideoSpec, imageRequestSchema, r2vaReferenceIssues, type H3Model } from '../schemas/script.js';
 import type { Project } from '../schemas/project.js';
 import type { Providers } from '../schemas/providers.js';
 import { registerAsset } from '../storage/asset-manifest.js';
@@ -12,7 +12,9 @@ import { fileSha256, record, requiredString, type VideoContent, type VideoPayloa
 import type { HybridProvider } from '../minimax/hybrid-provider.js';
 import type { MediaTools } from './media.js';
 import type { ProjectStore } from './project-store.js';
-import type { ShotRuntime, WorkflowState } from './workflow-state.js';
+import type { Probe, ShotRuntime, WorkflowState } from './workflow-state.js';
+import { adoptShot, styleKey } from './stage-flow.js';
+import { discardReviewFrames } from './review-frames.js';
 
 const videoStatus = ['pending', 'processing', 'submitted', 'preparing', 'queueing', 'running', 'queued', 'in_progress'];
 
@@ -159,9 +161,16 @@ export async function submitVideo(ctx: WorkerContext, shot: Shot, runtime: ShotR
     const spec = await ctx.media.validateReference(ref.path, ref.role);
     if (ref.role === 'reference_audio' || ref.role === 'reference_video') sums[ref.role] += spec.duration;
   }
-  if (refs.filter(ref => ref.role === 'reference_video').length > 3 || sums.reference_video > 15 || sums.reference_audio > 15) {
+  const refCounts = {
+    image: refs.filter(ref => ref.role === 'reference_image').length,
+    video: refs.filter(ref => ref.role === 'reference_video').length,
+    audio: refs.filter(ref => ref.role === 'reference_audio').length,
+  };
+  if (refCounts.video > 3 || sums.reference_video > 15 || sums.reference_audio > 15) {
     throw new WorkflowError('INVALID_MEDIA', 'Reference video and audio are each limited to 3 files and 15 seconds total');
   }
+  const refIssues = r2vaReferenceIssues(refCounts);
+  if (refIssues.length) throw new WorkflowError('INVALID_MEDIA', refIssues.join('; '));
   const base: Omit<VideoPayload, 'content'> = {
     model, resolution, ratio, duration: shot.timing.duration_sec,
     generate_audio: route.generate_audio ?? ['native_speech', 'ambient_only'].includes(shot.audio.mode),
@@ -181,7 +190,7 @@ export async function submitVideo(ctx: WorkerContext, shot: Shot, runtime: ShotR
     const result = await ctx.provider.http.contextIR({ model, content });
     const body = result.data ? record(result.data) : result;
     const text = requiredString(body.integrated_multimodal_description, 'integrated_multimodal_description');
-    validatePrompt(text, ctx.script, { shotId: shot.shot_id });
+    validatePrompt(text, ctx.script, { shotId: shot.shot_id, skipStructure: true });
     content[0] = { type: 'text', text };
   }
   const { result, jobId } = await paid(ctx, shot.shot_id, 'video', { ...base, prompt: prompt.prompt, refs: semanticRefs, enrich },
@@ -232,7 +241,127 @@ export async function renderCode(ctx: WorkerContext, shot: Shot, runtime: ShotRu
   ctx.state.stage = 'media_qa';
 }
 
+/** Consecutive code-shot failures accepted before pausing at the code_qa_failed checkpoint. */
+export const CODE_MAX_REPAIR_FAILURES = 2;
+
+/** Record a code render/QA failure, preserve history under the failed attempt, and retry or pause. */
+export function recordCodeFailure(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime, stage: string, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = error instanceof WorkflowError ? error.code : 'CODE_RENDER_FAILED';
+  const failures = runtime.codeFailures ?? (runtime.codeFailures = []);
+  failures.push({ at: new Date().toISOString(), stage, code, message });
+  runtime.codeFeedback = `[${stage}] ${code}: ${message}`;
+  runtime.review = undefined;
+  if (stage === 'code_render') {
+    runtime.file = undefined;
+    runtime.probe = undefined;
+    runtime.frames = undefined;
+    runtime.videoRef = undefined;
+  }
+  runtime.attempt++;
+  ctx.state.stage = failures.length >= CODE_MAX_REPAIR_FAILURES ? 'code_qa_failed' : 'code_video_author';
+}
+
+function isInsideRoot(root: string, target: string) {
+  const rel = relative(root, target);
+  return rel !== '' && !rel.startsWith('..') && !rel.startsWith('/') && !rel.startsWith('\\') && !/^[A-Za-z]:/u.test(rel);
+}
+
+/** Deterministic static checks for HyperFrames entry files: entry, local assets and fonts. */
+function codeEntryIssues(ctx: WorkerContext, runtime: ShotRuntime): string[] {
+  const entry = runtime.code?.entryHtml;
+  if (!entry) return ['code_video_author 尚未提交 entryHtml'];
+  const absolute = ctx.store.path(entry);
+  if (!existsSync(absolute)) return ['入口文件不存在: ' + entry];
+  const html = readFileSync(absolute, 'utf8');
+  if (!html.trim()) return ['入口文件为空: ' + entry];
+  const refs = new Set<string>();
+  for (const match of html.matchAll(/(?:src|href)\s*=\s*["']([^"']+)["']/giu)) refs.add(match[1]);
+  for (const match of html.matchAll(/url\(\s*['"]?([^'")]+?)['"]?\s*\)/giu)) refs.add(match[1]);
+  const baseDir = dirname(absolute);
+  const issues: string[] = [];
+  for (const raw of refs) {
+    const ref = raw.trim();
+    if (!ref || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#|data:|blob:|javascript:|about:)/iu.test(ref) || ref.includes('{{')) continue;
+    const clean = ref.split(/[?#]/u)[0];
+    if (!clean) continue;
+    const candidates = [resolve(baseDir, clean)];
+    if (clean.startsWith('/')) candidates.push(resolve(ctx.store.root, clean.slice(1)));
+    const found = candidates.some(candidate => isInsideRoot(ctx.store.root, candidate) && existsSync(candidate));
+    if (!found) issues.push('缺少本地素材或字体: ' + ref);
+  }
+  return issues;
+}
+
+function codeProbeIssues(ctx: WorkerContext, probe: Probe): string[] {
+  const issues: string[] = [];
+  const ratio = ctx.project.aspectRatio.split(':').map(Number);
+  if (ratio.length === 2 && ratio[0]! > 0 && ratio[1]! > 0 && probe.width > 0 && probe.height > 0) {
+    const expected = ratio[0]! / ratio[1]!;
+    const actual = probe.width / probe.height;
+    if (Math.abs(actual - expected) / expected > 0.03) {
+      issues.push(`画面比例不符: ${probe.width}x${probe.height} 与 ${ctx.project.aspectRatio} 不一致`);
+    }
+  }
+  return issues;
+}
+
+async function prepareCodeReview(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime) {
+  const input = ctx.store.path(runtime.file!);
+  const id = shotAssetId(shot, runtime);
+  let probe: Probe;
+  try {
+    ctx.media.assertOutput(input);
+    probe = await ctx.media.probe(input);
+    if (!probe.width || !probe.height || !Number.isFinite(probe.duration) || probe.duration <= 0 || !probe.fps) {
+      throw new WorkflowError('INVALID_MEDIA', 'Rendered shot does not contain a valid video stream');
+    }
+    if (Math.abs(probe.duration - shot.timing.duration_sec) > Math.max(0.15, 2 / probe.fps) ||
+        (shot.audio.mode === 'native_speech' && !probe.hasAudio)) {
+      throw new WorkflowError('INVALID_MEDIA', 'Rendered shot duration or audio does not match the approved script');
+    }
+  } catch (error) {
+    recordCodeFailure(ctx, shot, runtime, 'media_qa', error);
+    return;
+  }
+  const archived = ctx.store.path('assets/shots/history/' + id + '.mp4');
+  mkdirSync(dirname(archived), { recursive: true });
+  const { copyFileSync } = await import('node:fs');
+  if (!existsSync(archived)) copyFileSync(input, archived);
+  discardReviewFrames(ctx.store.root, ctx.state);
+  registerAsset(ctx.store.root, { id, localPath: archived, kind: 'shot', metadata: { ...probe } });
+  const frames = await ctx.media.extractReviewFrames(archived, ctx.store.path('assets/review/' + id));
+  runtime.frames = frames.map((frame, index) => registerAsset(ctx.store.root, {
+    id: id + '-frame-' + (index + 1), kind: 'keyframe', localPath: frame, derivedFrom: id,
+  }).localPath);
+  runtime.file = relativeFile(ctx.store, archived);
+  runtime.probe = probe;
+  const issues = [...codeEntryIssues(ctx, runtime), ...codeProbeIssues(ctx, probe)];
+  if (issues.length) {
+    recordCodeFailure(ctx, shot, runtime, 'media_qa', new WorkflowError('CODE_QA_FAILED', issues.join('; ')));
+    return;
+  }
+  runtime.codeFailures = undefined;
+  runtime.codeFeedback = undefined;
+  const policy = ctx.state.reviewPolicy?.codeVideo ?? 'style_once';
+  if (policy === 'per_shot') {
+    runtime.review = undefined;
+    ctx.state.stage = 'shot_review';
+    return;
+  }
+  const key = styleKey(ctx.script);
+  runtime.styleKey = key;
+  runtime.plannedRange = { in: 0, out: probe.duration };
+  if (policy === 'full_auto' || ctx.state.styleGroups?.[key]) {
+    adoptShot(ctx.state, ctx.script, runtime.plannedRange, policy === 'full_auto' ? 'full_auto' : 'style_approved');
+    discardReviewFrames(ctx.store.root, ctx.state);
+    return;
+  }
+  ctx.state.stage = 'style_checkpoint';
+}
+
 export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime) {
+  if (shot.engine === 'hyperframes_code') return prepareCodeReview(ctx, shot, runtime);
   const input = ctx.store.path(runtime.file!);
   ctx.media.assertOutput(input);
   const probe = await ctx.media.probe(input);
@@ -249,7 +378,8 @@ export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: Sho
   mkdirSync(dirname(archived), { recursive: true });
   const { copyFileSync } = await import('node:fs');
   if (!existsSync(archived)) copyFileSync(input, archived);
-  registerAsset(ctx.store.root, { id, localPath: archived, kind: 'shot', metadata: probe });
+  discardReviewFrames(ctx.store.root, ctx.state);
+  registerAsset(ctx.store.root, { id, localPath: archived, kind: 'shot', metadata: { ...probe } });
   const frames = await ctx.media.extractReviewFrames(archived, ctx.store.path('assets/review/' + id));
   runtime.frames = frames.map((frame, index) => registerAsset(ctx.store.root, {
     id: id + '-frame-' + (index + 1), kind: 'keyframe', localPath: frame, derivedFrom: id,
@@ -262,12 +392,34 @@ export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: Sho
   ctx.state.stage = 'shot_review';
 }
 
+type ImageRunResult = { urls: string[]; revisedPrompts: (string | undefined)[] };
+
+function revisedPromptOf(value: Record<string, unknown>): string | undefined {
+  for (const key of ['revised_prompt', 'expanded_prompt']) {
+    const candidate = value[key];
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
+}
+
+function imageResponseFailure(result: Record<string, unknown>, data: Record<string, unknown>): string | undefined {
+  const rawCount = data.failed_count ?? result.failed_count;
+  const failedCount = rawCount === undefined ? 0 : Number(rawCount);
+  const rawFailures = data.failures ?? result.failures;
+  const failures = Array.isArray(rawFailures) ? rawFailures : rawFailures === undefined || rawFailures === null ? [] : [rawFailures];
+  if ((Number.isFinite(failedCount) && failedCount > 0) || failures.length) {
+    const detail = failures.length ? ' failures=' + JSON.stringify(failures).slice(0, 300) : '';
+    return `MiniMax H3-Image reported failed_count=${Number.isFinite(failedCount) ? failedCount : String(rawCount)}${detail}; verify account history before retrying`;
+  }
+  return undefined;
+}
+
 export async function generateImage(ctx: WorkerContext) {
   const item = ctx.state.imageQueue[0];
   if (!item) throw new WorkflowError('WORKER_NOT_READY', 'No pending image');
   const request = imageRequestSchema.parse({ model: ctx.config.minimax.image.defaultModel, ...item.request });
-  validatePrompt(request.prompt, ctx.script, { asset: 'image' });
   const refs = request.reference_image ? [request.reference_image].flat().map(ref => refPath(ctx, ref)) : [];
+  validatePrompt(request.prompt, ctx.script, { asset: 'image', referenceCount: refs.length });
   const hashes: string[] = [];
   const uploaded: string[] = [];
   for (const file of refs) {
@@ -277,26 +429,46 @@ export async function generateImage(ctx: WorkerContext) {
   }
   const payload = { ...request, reference_image: refs.length ? uploaded : undefined };
   if (refs.length) delete payload.disable_prompt_enhanced;
+  else if (payload.disable_prompt_enhanced === undefined) payload.disable_prompt_enhanced = true;
+  const expected = Number(request.n ?? 1);
   const { result } = await paid(ctx, item.anchorId, 'image', { ...request, reference_image: hashes }, refs,
-    ctx.config.minimax.image.estimatedCost * Number(request.n ?? 1), async () => {
+    ctx.config.minimax.image.estimatedCost * expected, async () => {
       const result = await ctx.provider.image(payload);
       const data = result.data ? record(result.data) : result;
+      const failure = imageResponseFailure(result, data);
+      if (failure) throw new WorkflowError('IMAGE_GENERATION_FAILED', failure);
       const raw = data.image_urls ?? data.image_url ?? data.images;
-      const items: unknown[] = Array.isArray(raw) ? raw : [raw];
-      if (!items.length) throw new Error('MiniMax did not report any generated image');
-      return items.map(entry => {
-        const url = requiredString(typeof entry === 'object' && entry ? record(entry).url : entry, 'image_urls');
+      const entries: unknown[] = Array.isArray(raw) ? raw : [raw];
+      if (!entries.length || (entries.length === 1 && entries[0] === undefined)) {
+        throw new WorkflowError('IMAGE_GENERATION_FAILED', 'MiniMax did not report any generated image');
+      }
+      if (entries.length < expected) {
+        throw new WorkflowError('IMAGE_GENERATION_FAILED', `MiniMax returned ${entries.length} of ${expected} requested image(s) without failed_count; verify account history before retrying`);
+      }
+      const topRevised = revisedPromptOf(data) ?? revisedPromptOf(result);
+      const urls: string[] = [];
+      const revisedPrompts: (string | undefined)[] = [];
+      for (const entry of entries) {
+        const itemRecord = typeof entry === 'object' && entry ? record(entry) : undefined;
+        const url = requiredString(itemRecord ? itemRecord.url : entry, 'image_urls');
         if (!['https:', 'http:'].includes(new URL(url).protocol)) throw new Error('Invalid image URL');
-        return url;
-      });
+        urls.push(url);
+        revisedPrompts.push(itemRecord ? revisedPromptOf(itemRecord) : undefined);
+      }
+      if (entries.length === 1 && !revisedPrompts[0]) revisedPrompts[0] = topRevised;
+      return { urls, revisedPrompts } satisfies ImageRunResult;
     });
-  for (const [index, url] of result.entries()) {
+  const stored = result as unknown;
+  const urls = Array.isArray(stored) ? stored as string[] : (stored as ImageRunResult).urls;
+  const revisedPrompts = Array.isArray(stored) ? [] : (stored as ImageRunResult).revisedPrompts ?? [];
+  for (const [index, url] of urls.entries()) {
     const id = 'anchor-' + item.anchorId + '-r' + ctx.state.revision + '-' + (index + 1);
     const ext = extname(new URL(url).pathname).toLowerCase();
     const path = ctx.store.path('assets/anchors/' + id + (['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'].includes(ext) ? ext : '.png'));
     mkdirSync(dirname(path), { recursive: true });
     if (!existsSync(path)) await ctx.provider.http.download(url, path);
-    const registered = registerAsset(ctx.store.root, { id, localPath: path, kind: 'anchor' });
+    const revised = revisedPrompts[index];
+    const registered = registerAsset(ctx.store.root, { id, localPath: path, kind: 'anchor', ...(revised ? { metadata: { revised_prompt: revised } } : {}) });
     if (!index) ctx.state.anchors[item.anchorId] = registered.localPath;
   }
   ctx.state.imageQueue.shift();

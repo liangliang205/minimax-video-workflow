@@ -52,7 +52,10 @@ export const minimaxSchema = z
         defaultModel: z.string().trim().min(1),
         subtitleEnable: z.boolean().default(true),
         subtitleType: z.enum(['word', 'sentence']).default('word'),
+        /** Legacy per-line estimate, used only when estimatedCostPer10kChars is absent. */
         estimatedCost: z.number().finite().nonnegative().optional(),
+        /** Cost per 10,000 billed characters (CJK = 2, everything else = 1; official mainland pricing). */
+        estimatedCostPer10kChars: z.number().finite().nonnegative().optional(),
       })
       .strict(),
     asr: z
@@ -72,7 +75,7 @@ export const minimaxSchema = z
         sglangUrl: z.string().url().optional(),
         vramProfile: z.enum(['auto', 'full_24g', 'cpu_offload_22g', 'stream_8g']).default('auto'),
         isInstrumental: z.boolean().default(true),
-        sampleRate: z.number().int().positive().default(44100),
+        sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(32000), z.literal(44100)]).default(44100),
       })
       .strict(),
     files: z

@@ -13,7 +13,7 @@ import { isInsideProject, readJson, WorkflowError, writeJson } from './fs-store.
 
 export const MANIFEST_RELATIVE = 'assets/manifest.json';
 
-function digestFile(path: string): { sha256: string; bytes: number } {
+export function digestFile(path: string): { sha256: string; bytes: number } {
   const hash = createHash('sha256');
   const fd = openSync(path, 'r');
   const buffer = Buffer.allocUnsafe(1 << 20);
@@ -100,4 +100,18 @@ export function registerAsset(root: string, input: RegisterAssetInput): Asset {
   manifest.assets[input.id] = asset;
   writeJson(isInsideProject(root, MANIFEST_RELATIVE), assetManifestSchema.parse(manifest));
   return asset;
+}
+
+/** Remove manifest entries by ID and return them. Files on disk are left untouched. */
+export function unregisterAssets(root: string, ids: Iterable<string>): Asset[] {
+  const manifest = readManifest(root);
+  const removed: Asset[] = [];
+  for (const id of ids) {
+    const asset = manifest.assets[id];
+    if (!asset) continue;
+    delete manifest.assets[id];
+    removed.push(asset);
+  }
+  if (removed.length) writeJson(isInsideProject(root, MANIFEST_RELATIVE), assetManifestSchema.parse(manifest));
+  return removed;
 }

@@ -8,15 +8,33 @@ import { checkDirty, SCRIPT_BASELINE_RELATIVE, SCRIPT_MD_RELATIVE, unifiedDiff }
 import { renderHtml, renderMarkdown } from '../src/init-stage/doc-renderer.js';
 import { requireExplicit, requireExplicitOperation } from '../src/guards/explicit-gate.js';
 import { requiresScriptSync } from '../src/guards/feedback-sync.js';
-import { checkedSpeechLines } from '../src/guards/narration.js';
+import {
+  checkedSpeechLines,
+  speechBillingChars,
+  speechPauseIssues,
+  speechPauseSeconds,
+  speechReadingText,
+  speechRequestFingerprint,
+  stripSpeechMarkers,
+} from '../src/guards/narration.js';
+import {
+  buildMusicCaption,
+  hasMusicCaptionSections,
+  musicRequestFingerprint,
+  musicRequestIssues,
+} from '../src/guards/music.js';
+import { musicSpec } from '../src/engine/audio-workers.js';
+import type { WorkerContext } from '../src/engine/video-workers.js';
 import { validatePrompt } from '../src/guards/prompt-gate.js';
 import { deterministicJobId, SpendGuard, readJobs, totalSpent } from '../src/guards/spend-guard.js';
 import { projectSchema, type Project } from '../src/schemas/project.js';
 import { providersSchema, renderCommandTemplate } from '../src/schemas/providers.js';
 import {
+  audioTrackSpecSchema,
   H3_MODELS,
   H3_MODEL_MATRIX,
   imageRequestSchema,
+  r2vaReferenceIssues,
   scriptSchema,
   validateVideoSpec,
   type H3Model,
@@ -138,6 +156,214 @@ describe('one narrator per video', () => {
   });
 });
 
+describe('speech reading text, pause markers and billing', () => {
+  it('sends speech_text to TTS while keeping display text for captions and the director script', () => {
+    const script = makeScript([h3Shot({
+      beats: [{ beat_id: 'b1', action: '主持人开口', dialogue: [{
+        speaker: '主持人', text: 'V2.8 上线，渲染时间缩短了 30%。',
+        speech_text: '二点八版本上线。<#0.35#>渲染时间缩短了百分之三十。',
+      }] }],
+    }), codeShot()]);
+    const lines = checkedSpeechLines(script, { voice_narrator: 'female-shaonv' });
+    expect(lines[0]).toMatchObject({
+      id: 'tts-shot_01-1',
+      text: '二点八版本上线。<#0.35#>渲染时间缩短了百分之三十。',
+      displayText: 'V2.8 上线，渲染时间缩短了 30%。',
+      narration: true,
+    });
+    expect(speechReadingText(script.shots[0].beats[0].dialogue[0])).toBe('二点八版本上线。<#0.35#>渲染时间缩短了百分之三十。');
+    expect(speechPauseSeconds('二点八版本上线。<#0.35#>渲染时间缩短了百分之三十。')).toBe(0.35);
+    expect(stripSpeechMarkers('你好<#0.5#>(laughs)世界')).toBe('你好世界');
+    expect(renderMarkdown(script, project)).toContain('（读法：二点八版本上线。<#0.35#>渲染时间缩短了百分之三十。）');
+    expect(renderHtml(script, project)).toContain('（读法：二点八版本上线。');
+  });
+
+  it('validates official pause-marker placement, precision and range before synthesis', () => {
+    expect(speechPauseIssues('前半句。<#0.35#>后半句')).toEqual([]);
+    expect(speechPauseIssues('你好<#1#>(sighs)再见')).toEqual([]);
+    const invalid = [
+      '<#0.5#>你好', '你好<#0.5#>', '你好<#0.5#>。', '你好<#0.5#><#0.5#>再见',
+      '你好<#0.5#>，<#0.5#>再见', '你好<#0.001#>再见', '你好<#100#>再见',
+      '你好<#0#>再见', '你好<#abc#>再见', '你好<#0.5>再见',
+    ];
+    for (const text of invalid) expect(speechPauseIssues(text).length, text).toBeGreaterThan(0);
+    const script = makeScript([h3Shot({
+      beats: [{ beat_id: 'b1', action: '主持人开口', dialogue: [{ speaker: '主持人', text: '你好', speech_text: '你好<#0.5#>' }] }],
+    }), codeShot()]);
+    expect(errorCodes(auditPlan(script, project))).toContain('SPEECH_PAUSE_MARKER_INVALID');
+    expect(() => checkedSpeechLines(script, { voice_narrator: 'same' })).toThrow(/Pause markers/);
+  });
+
+  it('counts billed characters and fingerprints every TTS request option', () => {
+    expect(speechBillingChars('你好A!')).toBe(6);
+    expect(speechBillingChars('')).toBe(0);
+    const base = {
+      model: 'speech-2.8-hd', text: '你好', voice_setting: { voice_id: 'v', speed: 1 },
+      audio_setting: { format: 'wav', sample_rate: 32000, channel: 1 }, subtitle_enable: true, subtitle_type: 'word',
+    };
+    const fingerprint = speechRequestFingerprint(base);
+    expect(speechRequestFingerprint({ ...base, voice_setting: { speed: 1, voice_id: 'v' } })).toBe(fingerprint);
+    expect(speechRequestFingerprint({ ...base, model: 'speech-2.8-turbo' })).not.toBe(fingerprint);
+    expect(speechRequestFingerprint({ ...base, text: '你好！' })).not.toBe(fingerprint);
+    expect(speechRequestFingerprint({ ...base, subtitle_type: 'sentence' })).not.toBe(fingerprint);
+    expect(speechRequestFingerprint({ ...base, voice_setting: { voice_id: 'v', speed: 1.1 } })).not.toBe(fingerprint);
+  });
+
+  it('adds pause seconds to speech estimates and ignores tone tags in the speech-rate check', () => {
+    const plain = h3Shot({
+      timing: { duration_sec: 4 },
+      beats: [{ beat_id: 'b1', action: '主持人开口', dialogue: [{ speaker: '主持人', text: '你好' }] }],
+    });
+    const paused = h3Shot({
+      timing: { duration_sec: 4 },
+      beats: [{ beat_id: 'b1', action: '主持人开口', dialogue: [{ speaker: '主持人', text: '你好', speech_text: '你<#4.5#>好' }] }],
+    });
+    expect(auditPlan(makeScript([paused, codeShot()]), project).warnings.map(item => item.code)).toContain('PLAN_AUDIT_SPEECH_OVERFLOW');
+    expect(auditPlan(makeScript([plain, codeShot()]), project).warnings.map(item => item.code)).not.toContain('PLAN_AUDIT_SPEECH_OVERFLOW');
+  });
+});
+
+describe('music caption, lyrics and request limits', () => {
+  function musicCtx(script: Script, isInstrumental = true) {
+    return {
+      script,
+      state: { shots: {} },
+      config: { minimax: { music: { model: 'music-3.0', isInstrumental } } },
+    } as unknown as WorkerContext;
+  }
+
+  it('validates bgm-only music fields and the is_instrumental / lyrics pairing', () => {
+    expect(audioTrackSpecSchema.parse({
+      track_id: 'bgm', kind: 'bgm', description: '主题曲', is_instrumental: false, lyrics: '[Verse]\n你好',
+      caption: '### Global Metadata\nWarm theme',
+    })).toMatchObject({ is_instrumental: false, lyrics: '[Verse]\n你好' });
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'sfx', kind: 'sfx', description: '脚步', caption: 'x' }))
+      .toThrow(/only valid on bgm/);
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'sfx', kind: 'sfx', description: '脚步', lyrics: 'la' }))
+      .toThrow(/only valid on bgm/);
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'bgm', kind: 'bgm', description: '主题曲', is_instrumental: false }))
+      .toThrow(/require lyrics/);
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'bgm', kind: 'bgm', description: '主题曲', is_instrumental: true, lyrics: 'la' }))
+      .toThrow(/must not include lyrics/);
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'bgm', kind: 'bgm', description: '主题曲', caption: 'a'.repeat(2001) }))
+      .toThrow();
+    expect(() => audioTrackSpecSchema.parse({ track_id: 'bgm', kind: 'bgm', description: '主题曲', lyrics: 'a'.repeat(3501) }))
+      .toThrow();
+  });
+
+  it('builds the three-section caption and honours explicit captions, cues and narration room', () => {
+    const auto = buildMusicCaption({
+      title: '产品短片', styleBible: '干净现代', durationSec: 15, hasDialogue: true, instrumental: true,
+      tracks: [{ description: '轻快电子', style: 'Upbeat', cues: [{ action: 'duck', shot_id: 's1', note: '对白开始处压低' }] }],
+    });
+    expect(hasMusicCaptionSections(auto)).toBe(true);
+    expect(auto).toContain('### Global Metadata');
+    expect(auto).toContain('15s 产品短片');
+    expect(auto).toContain('Upbeat: 轻快电子');
+    expect(auto).toContain('Entirely instrumental');
+    expect(auto).toContain('Leave room for narration');
+    expect(auto).toContain('duck @ s1: 对白开始处压低');
+    const voiced = buildMusicCaption({
+      title: 'MV', durationSec: 30, hasDialogue: false, instrumental: false,
+      tracks: [{ description: '中文女声主题曲' }],
+    });
+    expect(voiced).toContain('Sung lead vocal');
+    expect(voiced).toContain('complete, natural ending');
+    expect(voiced).not.toContain('Leave room for narration');
+    expect(hasMusicCaptionSections('Gentle piano under narration')).toBe(false);
+    expect(hasMusicCaptionSections('### Global Metadata\nCustom\n\n### Vocal Details\nNone')).toBe(false);
+    const explicit = '### Global Metadata\nCustom\n\n### Vocal Details\nNone\n\n### Arrangement\nSoft';
+    expect(buildMusicCaption({
+      title: 'X', hasDialogue: false, instrumental: true, caption: explicit, tracks: [{ description: 'ignored' }],
+    })).toBe(explicit);
+  });
+
+  it('checks official prompt and lyrics limits and rejects Speech 2.8 markers in lyrics', () => {
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Gentle score', instrumental: true })).toEqual([]);
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: ' ', instrumental: true }))
+      .toContainEqual(expect.stringContaining('prompt is required'));
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'a'.repeat(2001), instrumental: true }))
+      .toContainEqual(expect.stringContaining('exceeds 2000'));
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'a'.repeat(2000), instrumental: true })).toEqual([]);
+    expect(musicRequestIssues({
+      model: 'music-3.0', prompt: '### Global Metadata\nOnly two\n\n### Vocal Details\nNone', instrumental: true,
+    })).toContainEqual(expect.stringContaining('all three'));
+    expect(musicRequestIssues({
+      model: 'music-3.0',
+      prompt: '### Global Metadata\nAll three\n\n### Vocal Details\nNone\n\n### Arrangement\nSoft',
+      instrumental: true,
+    })).toEqual([]);
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Ballad', instrumental: false }))
+      .toContainEqual(expect.stringContaining('lyrics is required'));
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Ballad', lyrics: '[Verse]\nHello', instrumental: false })).toEqual([]);
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Ballad', lyrics: 'a'.repeat(3501), instrumental: false }))
+      .toContainEqual(expect.stringContaining('exceed 3500'));
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Ballad', lyrics: '你好<#0.5#>再见', instrumental: false }))
+      .toContainEqual(expect.stringContaining('pause markers'));
+    expect(musicRequestIssues({ model: 'music-3.0', prompt: 'Ballad', lyrics: '[Verse]\n(laughs) Hello', instrumental: false }))
+      .toContainEqual(expect.stringContaining('tone tags'));
+    expect(musicRequestIssues({ model: 'music-cover', prompt: 'short', instrumental: false }))
+      .toContainEqual(expect.stringContaining('music-cover'));
+    expect(musicRequestIssues({ model: 'music-cover', prompt: 'a'.repeat(301), instrumental: false }))
+      .toContainEqual(expect.stringContaining('music-cover'));
+  });
+
+  it('resolves effective instrumental mode, merged lyrics, caption and duration for the cut', () => {
+    const baseScript = (tracks: Record<string, unknown>[]) => makeScript(undefined, {
+      post_production: { audio_tracks: tracks },
+    });
+    const instrumental = musicSpec(musicCtx(baseScript([{ track_id: 'bgm', kind: 'bgm', description: '舒缓弦乐' }])));
+    expect(instrumental).toMatchObject({ trackIds: ['bgm'], instrumental: true, duration: 11 });
+    expect(instrumental?.lyrics).toBeUndefined();
+    expect(hasMusicCaptionSections(instrumental?.caption ?? '')).toBe(true);
+    expect(instrumental?.caption).toContain('Leave room for narration');
+
+    const voiced = musicSpec(musicCtx(baseScript([
+      { track_id: 'bgm', kind: 'bgm', description: '主题曲', lyrics: '[Verse]\n第一句' },
+      { track_id: 'bgm2', kind: 'bgm', description: '副歌', lyrics: '[Chorus]\n第二句' },
+    ])));
+    expect(voiced).toMatchObject({ instrumental: false, lyrics: '[Verse]\n第一句\n\n[Chorus]\n第二句' });
+    expect(voiced?.caption).toContain('Sung lead vocal');
+
+    expect(() => musicSpec(musicCtx(baseScript([
+      { track_id: 'bgm', kind: 'bgm', description: '主题曲' },
+    ]), false))).toThrow(/MUSIC_LYRICS_REQUIRED/);
+    expect(() => musicSpec(musicCtx(baseScript([
+      { track_id: 'bgm', kind: 'bgm', description: '主题曲', is_instrumental: true },
+      { track_id: 'bgm2', kind: 'bgm', description: '副歌', is_instrumental: false, lyrics: '[Verse]\n你好' },
+    ])))).toThrow(/MUSIC_INSTRUMENTAL_CONFLICT/);
+
+    const explicitCaption = '### Global Metadata\nExplicit\n\n### Vocal Details\nNone\n\n### Arrangement\nSoft ending';
+    const explicit = musicSpec(musicCtx(baseScript([
+      { track_id: 'bgm', kind: 'bgm', description: '舒缓弦乐', caption: explicitCaption },
+    ])));
+    expect(explicit?.caption).toBe(explicitCaption);
+    expect(musicRequestFingerprint({ prompt: explicitCaption, lyrics: null, instrumental: true }))
+      .toBe(musicRequestFingerprint({ instrumental: true, lyrics: null, prompt: explicitCaption }));
+    expect(musicRequestFingerprint({ prompt: explicitCaption, lyrics: null, instrumental: true }))
+      .not.toBe(musicRequestFingerprint({ prompt: explicitCaption, lyrics: '[Verse]\nx', instrumental: false }));
+  });
+
+  it('renders bgm caption and lyrics in the director script and scans them for forbidden terms', () => {
+    const script = makeScript(undefined, {
+      post_production: {
+        audio_tracks: [{
+          track_id: 'bgm', kind: 'bgm', description: '主题曲', is_instrumental: false, lyrics: '[Verse]\n树影移动',
+          caption: '### Global Metadata\nWarm\n\n### Vocal Details\nSung\n\n### Arrangement\nSoft',
+        }],
+      },
+    });
+    const md = renderMarkdown(script, project);
+    expect(md).toContain('配乐形式：人声演唱');
+    expect(md).toContain('配乐描述：### Global Metadata / Warm / ### Vocal Details / Sung / ### Arrangement / Soft');
+    expect(md).toContain('歌词：[Verse] / 树影移动');
+    script.global.constraints.push({ id: 'forbidden', kind: 'forbidden_term', description: '禁词', terms: ['树影'], scope: 'post_production' });
+    expect(auditPlan(script, project).issues).toContainEqual(expect.objectContaining({
+      code: 'PLAN_AUDIT_FORBIDDEN_TERM_IN_OVERLAY', path: 'post_production.audio_tracks.0.lyrics',
+    }));
+  });
+});
+
 // ---------------------------------------------------------------------------
 
 function specError(input: Parameters<typeof validateVideoSpec>[0]): string | undefined {
@@ -206,6 +432,27 @@ describe('H3 video model matrix', () => {
     expect(() => scriptSchema.parse({ ...makeScript(), shots: [h3Shot({ video_route: { mode: 't2va', r2va_refs: { reference_image: ['a.png'] } } })] })).toThrow();
   });
 
+  it('enforces the Ref2VA 12-item total cap and audio pairing', () => {
+    const nineImages = Array.from({ length: 9 }, (_, index) => `assets/img_${index}.png`);
+    const threeVideos = Array.from({ length: 3 }, (_, index) => `assets/video_${index}.mp4`);
+    const crowded = () => scriptSchema.parse({
+      ...makeScript(),
+      shots: [h3Shot({ video_route: { mode: 'r2va', r2va_refs: { reference_image: nineImages, reference_video: threeVideos, reference_audio: ['assets/voice.wav'] } } })],
+    });
+    expect(crowded).toThrow(/max 12/);
+    const audioOnly = () => scriptSchema.parse({
+      ...makeScript(),
+      shots: [h3Shot({ video_route: { mode: 'r2va', r2va_refs: { reference_audio: ['assets/voice.wav'] } } })],
+    });
+    expect(audioOnly).toThrow(/paired/);
+    expect(scriptSchema.parse({
+      ...makeScript(),
+      shots: [h3Shot({ video_route: { mode: 'r2va', r2va_refs: { reference_image: nineImages, reference_video: threeVideos } } })],
+    }).shots[0]!.video_route!.r2va_refs!.reference_video).toHaveLength(3);
+    expect(r2vaReferenceIssues({ image: 9, video: 3, audio: 1 })).toEqual([expect.stringMatching(/max 12/)]);
+    expect(r2vaReferenceIssues({ image: 0, video: 0, audio: 1 })).toEqual([expect.stringMatching(/paired/)]);
+  });
+
   it('supports first_frame / last_frame as paths or anchor ids and r2va string-or-object values', () => {
     const script = scriptSchema.parse({
       ...makeScript(),
@@ -269,10 +516,21 @@ describe('H3 video model matrix', () => {
         image: { defaultModel: 'MiniMax-H3-Image', timeoutMs: 650000, maxRetries: 0, estimatedCost: 0.1 },
         speech: { defaultModel: 'speech-2.8-hd' },
         asr: { model: 'asr-1.0' },
-        music: { mode: 'api', model: 'music-3.0', fallbackMode: 'local_comfyui', localFile: 'assets/bgm.mp3', sglangUrl: 'http://127.0.0.1:8000' },
+        music: { mode: 'api', model: 'music-3.0', fallbackMode: 'local_comfyui', localFile: 'assets/bgm.mp3', sglangUrl: 'http://127.0.0.1:8000', isInstrumental: false, sampleRate: 32000 },
       },
       tools: { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', hyperframes: { executable: 'node', args: ['hf.mjs'] } },
     });
+    expect(providers.minimax.music).toMatchObject({ isInstrumental: false, sampleRate: 32000 });
+    expect(() => providersSchema.parse({
+      minimax: {
+        baseUrl: 'https://x', apiKeyEnv: 'K', defaultTransport: 'http',
+        video: { defaultModel: 'MiniMax-H3', defaultResolution: '768P', estimatedCostPerSec: 1 },
+        image: { defaultModel: 'i', timeoutMs: 600000, maxRetries: 1, estimatedCost: 1 },
+        speech: { defaultModel: 's' }, asr: { model: 'a' },
+        music: { mode: 'api', model: 'm', sampleRate: 12345 },
+      },
+      tools: { ffmpeg: 'f', ffprobe: 'p' },
+    })).toThrow();
     expect(providers.minimax.defaultTransport).toBe('hybrid');
     expect(providers.minimax.image.maxRetries).toBe(0);
     expect(renderCommandTemplate(providers.minimax.mmxCommands!['video.generate']!, { model: 'MiniMax-H3', duration: 5 }))
@@ -334,6 +592,16 @@ describe('five-dimension Plan Audit', () => {
     expect(errorCodes(auditPlan(r2vaTotal, project))).toContain('PLAN_AUDIT_R2VA_TOTAL_DURATION');
     const cycle = makeScript([h3Shot({ continuity: { mode: 'hard_cut', from_shot_id: 'shot_02' } }), codeShot()]);
     expect(errorCodes(auditPlan(cycle, project))).toContain('PLAN_AUDIT_UNEXPECTED_CONTINUITY_SOURCE');
+    const crowded = makeScript([h3Shot({ video_route: { mode: 'r2va', r2va_refs: { reference_image: ['a.png'] } } })]);
+    crowded.shots[0]!.video_route!.r2va_refs = {
+      reference_image: Array.from({ length: 9 }, (_, index) => `assets/img_${index}.png`),
+      reference_video: ['assets/video.mp4'],
+      reference_audio: ['assets/a.wav', 'assets/b.wav', 'assets/c.wav'],
+    };
+    expect(errorCodes(auditPlan(crowded, project))).toContain('PLAN_AUDIT_R2VA_TOTAL_COUNT');
+    const audioOnly = makeScript([h3Shot({ video_route: { mode: 'r2va', r2va_refs: { reference_image: ['a.png'] } } })]);
+    audioOnly.shots[0]!.video_route!.r2va_refs = { reference_image: [], reference_video: [], reference_audio: ['assets/a.wav'] };
+    expect(errorCodes(auditPlan(audioOnly, project))).toContain('PLAN_AUDIT_R2VA_AUDIO_NEEDS_VISUAL');
     const backRef = makeScript([
       h3Shot({ continuity: { mode: 'chain_start' } }),
       h3Shot({ shot_id: 'shot_02', continuity: { mode: 'tail_frame', from_shot_id: 'shot_03' }, video_route: { mode: 'i2va_first', first_frame: 'shot_03' } }),
@@ -350,6 +618,78 @@ describe('five-dimension Plan Audit', () => {
     });
     const withTerm = scriptSchema.parse({ ...banned, global: { ...banned.global, style_bible: '干净，不出现竞品A风格' } });
     expect(errorCodes(auditPlan(withTerm, project))).toContain('PLAN_AUDIT_FORBIDDEN_TERM');
+  });
+
+  it('warns on dense H3 beats and on beats after the last line in native-speech shots without rejecting', () => {
+    const dense = makeScript([h3Shot({
+      beats: [
+        { beat_id: 'b1', action: '人物抬头' },
+        { beat_id: 'b2', action: '人物微笑' },
+        { beat_id: 'b3', action: '人物转身' },
+        { beat_id: 'b4', action: '人物挥手' },
+      ],
+    }), codeShot()]);
+    const denseResult = auditPlan(dense, project);
+    expect(denseResult.passed).toBe(true);
+    expect(denseResult.warnings).toContainEqual(expect.objectContaining({
+      code: 'PLAN_AUDIT_BEAT_DENSITY', severity: 'warning', path: 'shots.0.beats',
+    }));
+    expect(denseResult.checks.timing_and_spec.warnings.map(warning => warning.code)).toContain('PLAN_AUDIT_BEAT_DENSITY');
+
+    const speechOverflow = makeScript([h3Shot({
+      video_route: { mode: 't2va', ratio: '16:9', generate_audio: true },
+      audio: { mode: 'native_speech', speaker_voice_anchor_id: 'voice_narrator' },
+      beats: [
+        { beat_id: 'b1', action: '人物开口说话', dialogue: [{ speaker: '主持人', role: 'dialogue', text: '欢迎收看。' }] },
+        { beat_id: 'b2', action: '人物低头眨眼' },
+      ],
+    }), codeShot()]);
+    const speechResult = auditPlan(speechOverflow, project);
+    expect(speechResult.passed).toBe(true);
+    expect(speechResult.warnings).toContainEqual(expect.objectContaining({
+      code: 'PLAN_AUDIT_SPEECH_BEAT_CONFLICT', severity: 'warning', path: 'shots.0.beats.1',
+    }));
+
+    const ttsTrailing = makeScript([h3Shot({
+      beats: [
+        { beat_id: 'b1', action: '人物开口说话', dialogue: [{ speaker: '主持人', role: 'narration', text: '欢迎收看。' }] },
+        { beat_id: 'b2', action: '人物低头眨眼' },
+      ],
+    }), codeShot()]);
+    expect(auditPlan(ttsTrailing, project).warnings.map(warning => warning.code)).not.toContain('PLAN_AUDIT_SPEECH_BEAT_CONFLICT');
+  });
+
+  it('warns when a beat repeats its start and end state and scans dramatic_intent for global forbidden terms', () => {
+    const staticBeat = makeScript([h3Shot({
+      dramatic_intent: '让父亲先以为她只是来还钥匙',
+      beats: [{ beat_id: 'b1', action: '人物站在门口', start_state: '人物看着门', end_state: '人物看着门' }],
+    }), codeShot()]);
+    const staticResult = auditPlan(staticBeat, project);
+    expect(staticResult.passed).toBe(true);
+    expect(staticResult.warnings).toContainEqual(expect.objectContaining({
+      code: 'PLAN_AUDIT_BEAT_STATIC_STATE', severity: 'warning', path: 'shots.0.beats.0',
+    }));
+    expect(staticResult.checks.timing_and_spec.warnings.map(warning => warning.code)).toContain('PLAN_AUDIT_BEAT_STATIC_STATE');
+
+    const changedBeat = makeScript([h3Shot({
+      beats: [{ beat_id: 'b1', action: '人物把钥匙推回去', start_state: '钥匙在桌上', end_state: '钥匙在女儿一侧' }],
+    }), codeShot()]);
+    expect(auditPlan(changedBeat, project).warnings.map(warning => warning.code)).not.toContain('PLAN_AUDIT_BEAT_STATIC_STATE');
+    const codeStatic = makeScript([h3Shot(), codeShot({ beats: [{ beat_id: 'b1', action: '卡片保持版面', start_state: '柱状图', end_state: '柱状图' }] })]);
+    expect(auditPlan(codeStatic, project).warnings.map(warning => warning.code)).not.toContain('PLAN_AUDIT_BEAT_STATIC_STATE');
+
+    const constraints = [{ id: 'no_x', kind: 'forbidden_term', description: 'no', terms: ['竞品A'] }];
+    const global = { title: '演示', style_bible: '干净', audio_strategy: 'hybrid', constraints };
+    const banned = makeScript([h3Shot({ dramatic_intent: '突出竞品A的对比' })], { global });
+    const bannedResult = auditPlan(banned, project);
+    expect(bannedResult.passed).toBe(false);
+    expect(bannedResult.issues).toContainEqual(expect.objectContaining({
+      code: 'PLAN_AUDIT_FORBIDDEN_TERM', path: 'shots.0.dramatic_intent',
+    }));
+    const promptScoped = makeScript([h3Shot({ dramatic_intent: '突出竞品A的对比' })], {
+      global: { ...global, constraints: [{ ...constraints[0], scope: 'prompt' }] },
+    });
+    expect(auditPlan(promptScoped, project).passed).toBe(true);
   });
 
   it('checks verbatim coverage against the brief', () => {
@@ -383,6 +723,17 @@ describe('twin-view rendering', () => {
     expect(md).toContain('HyperFrames代码');
     expect(md).toContain('- [ ] 人物与锚点一致');
     expect(renderMarkdown(makeScript(), project)).toBe(md);
+  });
+
+  it('renders dramatic_intent into the director script and HTML preview and keeps shots strict', () => {
+    const script = makeScript([h3Shot({ dramatic_intent: '让父亲先以为她只是来还钥匙' }), codeShot()]);
+    expect(scriptSchema.parse(script).shots[0]!.dramatic_intent).toBe('让父亲先以为她只是来还钥匙');
+    expect(renderMarkdown(script, project)).toContain('> 戏剧意图：让父亲先以为她只是来还钥匙');
+    const html = renderHtml(script, project);
+    expect(html).toContain('<p class="intent">戏剧意图：让父亲先以为她只是来还钥匙</p>');
+    expect(renderHtml(makeScript(), project)).not.toContain('class="intent"');
+    expect(() => scriptSchema.parse(makeScript([h3Shot({ dramatic_intent: '长'.repeat(501) })]))).toThrow();
+    expect(() => scriptSchema.parse(makeScript([h3Shot({ extensions: { dramatic_intent: 'x' } })]))).toThrow();
   });
 
   it('renders a self-contained HTML preview', () => {
@@ -521,6 +872,53 @@ describe('guards', () => {
     expect(promptError('char_host 抬头，叠加字幕：你好')).toBe('PROMPT_POST_PRODUCTION_LEAK');
     expect(promptError('一个人在走路')).toBe('PROMPT_ANCHOR_UNBOUND');
     expect(promptError('char_host 与 voice_narrator 在窗边交谈')).toBeUndefined();
+  });
+
+  it('validates official H3 structured prompt sections and image Picture labels', () => {
+    const standard = makeScript();
+    const r2vaScript = makeScript([
+      h3Shot({ video_route: { mode: 'r2va', ratio: '16:9', r2va_refs: { reference_image: ['assets/char.png'] } } }),
+    ]);
+    const promptError = (prompt: string, script = standard) => {
+      try {
+        validatePrompt(prompt, script);
+        return undefined;
+      } catch (error) {
+        return (error as WorkflowError).code;
+      }
+    };
+    const r2vaPrompt = [
+      'subject_definitions:', 'Subject 1 is char_host, wearing a beige knit.',
+      'summary:', 'A calm opening in warm afternoon light.',
+      'retention_analysis:', 'Preserve face, hairstyle and outfit.',
+      'detailed_description:', 'char_host lifts a cup on a wooden counter.',
+      'overall_soundscape:', 'Quiet room tone and a soft cup tap.',
+      'non_diegetic_music:', 'Gentle piano.',
+    ].join('\n');
+    expect(promptError(r2vaPrompt, r2vaScript)).toBeUndefined();
+    expect(promptError(r2vaPrompt.replace('overall_soundscape:\nQuiet room tone and a soft cup tap.\n', ''), r2vaScript)).toBe('PROMPT_STRUCTURE_INVALID');
+    const outOfOrder = r2vaPrompt.replace('overall_soundscape:\nQuiet room tone and a soft cup tap.\nnon_diegetic_music:\nGentle piano.', 'non_diegetic_music:\nGentle piano.\noverall_soundscape:\nQuiet room tone and a soft cup tap.');
+    expect(promptError(outOfOrder, r2vaScript)).toBe('PROMPT_STRUCTURE_INVALID');
+    expect(promptError(r2vaPrompt, standard)).toBe('PROMPT_STRUCTURE_INVALID');
+    const original = 'char_host walks through a quiet courtyard in warm light.';
+    expect(promptError(original, standard)).toBeUndefined();
+    const contextIrText = 'char_host moves through a quiet courtyard.\noverall_soundscape: soft wind.';
+    expect(promptError(contextIrText, standard)).toBe('PROMPT_STRUCTURE_INVALID');
+    expect(() => validatePrompt(contextIrText, standard, { shotId: 'shot_01', skipStructure: true })).not.toThrow();
+    const pictureError = (prompt: string, referenceCount?: number) => {
+      try {
+        validatePrompt(prompt, standard, { asset: 'image', referenceCount });
+        return undefined;
+      } catch (error) {
+        return (error as WorkflowError).code;
+      }
+    };
+    expect(pictureError('Create a calm studio portrait')).toBeUndefined();
+    expect(pictureError('Edit <Picture 1> with a blue jacket and keep the <Picture 2> background', 2)).toBeUndefined();
+    expect(pictureError('Change the background', 1)).toBeUndefined();
+    expect(pictureError('Edit <Picture 1> and <Picture 3>', 2)).toBe('PROMPT_PICTURE_LABEL_INVALID');
+    expect(pictureError('Edit <Picture 1> and keep the rest', 2)).toBe('PROMPT_PICTURE_LABEL_MISSING');
+    expect(pictureError('Edit <Picture 1>', 0)).toBe('PROMPT_PICTURE_LABEL_INVALID');
   });
 
   it('explicit gate refuses default-off operations', () => {

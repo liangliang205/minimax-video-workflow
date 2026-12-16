@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Orchestrator } from '../src/engine/orchestrator.js';
 import type { Executor } from '../src/cli/exec-runner.js';
 import { providersSchema } from '../src/schemas/providers.js';
+import { musicRequestFingerprint } from '../src/guards/music.js';
 import { readJson, readYaml } from '../src/storage/fs-store.js';
 import { runCli } from '../src/cli/mvw.js';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,11 @@ function put(root: string, path: string, value: string) {
   return file;
 }
 
-const project = { project_id: 'demo', resolution: '768P', aspectRatio: '16:9', budgetCap: 50 };
+const project = {
+  project_id: 'demo', resolution: '768P', aspectRatio: '16:9', budgetCap: 50,
+  // Legacy flows in this file exercise the per-shot code review path; style_once is covered separately.
+  reviewPolicy: { codeVideo: 'per_shot' },
+};
 const h3 = {
   shot_id: 'first', engine: 'h3_video', timing: { duration_sec: 4 },
   video_route: { mode: 't2va' }, continuity: { mode: 'chain_start' },
@@ -49,7 +54,11 @@ const script = (shots: Record<string, unknown>[] = [h3, code]) => ({
   global: { title: '演示', style_bible: '自然光', audio_strategy: 'hybrid' }, shots,
 });
 
-function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image'; host?: boolean } = {}) {
+function setup(opts: {
+  bgm?: string; ambiguous?: 'video' | 'image'; host?: boolean;
+  imageResponse?: 'failed_count' | 'failures' | 'revised_prompt';
+  music?: { isInstrumental?: boolean; sampleRate?: 16000 | 24000 | 32000 | 44100 };
+} = {}) {
   const root = newRoot();
   const calls: { path: string; body: unknown }[] = [];
   const commands: { name: string; argv: string[] }[] = [];
@@ -73,6 +82,15 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image'; host?: boole
     }
     if (path === '/v1/images/generations') {
       if (opts.ambiguous === 'image') throw new TypeError('mock disconnect');
+      if (opts.imageResponse === 'failed_count') {
+        return Response.json({ data: { image_urls: [], failed_count: 1, failures: [{ code: 'content_filter' }] } });
+      }
+      if (opts.imageResponse === 'failures') {
+        return Response.json({ data: { image_urls: ['https://mock.results.invalid/anchor.png'], failures: [{ reason: 'partial' }] } });
+      }
+      if (opts.imageResponse === 'revised_prompt') {
+        return Response.json({ data: { image_urls: ['https://mock.results.invalid/anchor.png'], revised_prompt: 'A calm studio portrait of the actor' } });
+      }
       return Response.json({ data: { image_urls: ['https://mock.results.invalid/anchor.png'] } });
     }
     if (path === '/v1/t2a_v2') return Response.json({ data: { audio: '0102', subtitle_file: [{ text: '树影', start_ms: 0, end_ms: 500 }] } });
@@ -121,7 +139,7 @@ function setup(opts: { bgm?: string; ambiguous?: 'video' | 'image'; host?: boole
       video: { defaultModel: 'MiniMax-H3', defaultResolution: '768P', estimatedCostPerSec: 1 },
       image: { defaultModel: 'MiniMax-H3-Image', timeoutMs: 600000, maxRetries: 0, estimatedCost: 1 },
       speech: { defaultModel: 'speech-2.8-hd' }, asr: { model: 'asr-1.0' },
-      music: { mode: 'api', model: 'music-3.0', ...(opts.bgm ? { fallbackMode: 'local_file', localFile: opts.bgm } : {}) },
+      music: { mode: 'api', model: 'music-3.0', ...(opts.music ?? {}), ...(opts.bgm ? { fallbackMode: 'local_file', localFile: opts.bgm } : {}) },
     },
     tools: {
       ffmpeg: 'mock-ffmpeg', ffprobe: 'mock-probe',
@@ -174,6 +192,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     put(root, 'script.md', human);
     const next = await engine.next(root);
     expect(next).toMatchObject({ code: 'HUMAN_DOC_EDIT_DETECTED', ticket: { role: 'script_sync_from_md' } });
+    expect(next.ticket?.context).toMatchObject({ scriptGuide: { review: expect.stringContaining('原句') } });
     expect(next.diff).toContain('+<!-- 修改意见：改成清晨 -->');
     expect(await engine.runWorkers(root)).toMatchObject({ code: 'HUMAN_DOC_EDIT_DETECTED' });
     await expect(engine.renderDoc(root)).rejects.toMatchObject({ code: 'HUMAN_DOC_EDIT_DETECTED' });
@@ -195,9 +214,21 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await videoToReview(engine, root);
     expect((await engine.next(root)).ticket?.context.video).toMatch(/^mm_file:\/\//);
     await ticket(engine, root, 'shot_review', review);
+    expect(readJson<{ shots: Record<string, { frames?: string[] }> }>(join(root, 'ledger/state.json')).shots.first.frames).toBeUndefined();
+    expect(existsSync(join(root, 'assets/review'))).toBe(false);
     expect((await engine.next(root)).ticket?.shotId).toBe('chart');
     expect(commands.some(x => x.argv.at(-1)?.endsWith('tail.png'))).toBe(false);
     put(root, 'shots/chart/code/index.html', '<html></html>');
+    const codeTicket = await engine.next(root);
+    expect(codeTicket.ticket?.role).toBe('code_video_author');
+    expect(codeTicket.ticket?.context).toMatchObject({
+      directory: 'shots/chart/code/',
+      hyperframesGuide: {
+        deterministicSeek: expect.stringContaining('seek'),
+        typography: expect.stringContaining('assets/fonts/'),
+        selfCheck: expect.stringContaining('check --json'),
+      },
+    });
     await ticket(engine, root, 'code_video_author', { entryHtml: 'shots/chart/code/index.html' });
     await engine.runWorkers(root, 'code_render');
     const callsBeforeQa = calls.length;
@@ -208,15 +239,28 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(localReview).toMatchObject({ reviewSource: 'local', localVideoPath: expect.stringMatching(/shot-chart-1\.mp4$/) });
     expect(localReview?.video).toBeUndefined();
     expect(localReview?.localFramePaths).toHaveLength(5);
+    const framePaths = localReview!.localFramePaths as string[];
+    expect(framePaths.every(file => existsSync(file))).toBe(true);
     setCredentialAvailable(true);
     await ticket(engine, root, 'shot_review', { ...review, issues: [{ severity: 'minor', description: '边缘模糊' }] });
+    expect(framePaths.every(file => !existsSync(file))).toBe(true);
+    expect(existsSync(join(root, 'assets/review'))).toBe(false);
+    const manifestAfterReview = readJson<{ assets: Record<string, { kind: string }> }>(join(root, 'assets/manifest.json'));
+    expect(Object.values(manifestAfterReview.assets).some(asset => asset.kind === 'keyframe')).toBe(false);
+    expect(readJson<{ shots: Record<string, { frames?: string[] }> }>(join(root, 'ledger/state.json')).shots.chart.frames).toBeUndefined();
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'human_checkpoint' });
     const shotFiles = (await engine.status(root)).reviewFiles;
-    expect(shotFiles[0]).toEqual({ label: '待审镜头 chart', localPath: 'assets/shots/history/shot-chart-1.mp4' });
-    expect(shotFiles.slice(1)).toHaveLength(5);
+    expect(shotFiles).toEqual([{ label: '待审镜头 chart', localPath: 'assets/shots/history/shot-chart-1.mp4' }]);
     await engine.humanDecide(root, { type: 'approve_shot', shotId: 'chart', in: 0, out: 4 });
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
     put(root, 'composition/master.html', '<html></html>');
+    const masterTicket = await engine.next(root);
+    expect(masterTicket.ticket?.role).toBe('master_composition');
+    expect(masterTicket.ticket?.context).toMatchObject({
+      hyperframesGuide: { safeArea: expect.stringContaining('80%') },
+      masterGuide: { audioRule: expect.stringContaining('loudness_target_lufs') },
+      musicGuide: { arrangement: expect.stringContaining('ducking'), timeline: expect.stringContaining('beats') },
+    });
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'release_checkpoint' });
@@ -257,7 +301,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
     expect((await engine.status(root)).stage).toBe('release_checkpoint');
-    await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2 });
+    await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2, allowStacking: true });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
     const status = await engine.status(root);
@@ -355,7 +399,9 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     const ownScript = {
       ...script([{
         ...h3, anchor_refs: ['voice'], audio: { mode: 'tts_voiceover', speaker_voice_anchor_id: 'voice' },
-        beats: [{ beat_id: 'beat', action: '树影移动', dialogue: [{ speaker: '旁白', text: '树影' }] }],
+        beats: [{ beat_id: 'beat', action: '树影移动', dialogue: [
+          { speaker: '旁白', text: '树影', speech_text: '树<#0.2#>影' }, { speaker: '旁白', text: '移动' },
+        ] }],
       }]),
       anchors: { entities: [{ anchor_id: 'voice', kind: 'voice', name: '旁白', description: '自然口吻', voice_spec: { voice_id: 'mock-voice' } }] },
       post_production: { audio_tracks: [{ kind: 'bgm', track_id: 'music', description: '舒缓弦乐' }] },
@@ -363,12 +409,141 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await plan(engine, root, ownScript, true);
     await videoToReview(engine, root);
     await ticket(engine, root, 'shot_review', review);
+    // Line 1: a stale request fingerprint must force re-synthesis and overwrite old audio/subtitles.
+    put(root, 'assets/audio/r1/tts-first-1.json', JSON.stringify({ audio: '0102', subtitle_file: [{ text: '旧稿', start_ms: 0, end_ms: 10 }] }));
+    put(root, 'assets/audio/r1/tts-first-1.wav', 'stale audio');
+    put(root, 'assets/audio/r1/tts-first-1.subtitles.json', JSON.stringify([{ text: '旧稿' }]));
+    put(root, 'assets/audio/r1/tts-first-1.request.json', JSON.stringify({ fingerprint: 'stale', model: 'speech-2.6-hd' }));
+    // Line 2: a legacy receipt without a sidecar is reused and its fingerprint is backfilled.
+    put(root, 'assets/audio/r1/tts-first-2.json', JSON.stringify({ audio: '0102', subtitle_file: [{ text: '移动', start_ms: 0, end_ms: 100 }] }));
+    put(root, 'assets/audio/r1/tts-first-2.wav', 'legacy audio');
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
     const audioCalls = calls.filter(call => ['/v1/t2a_v2', '/v1/music_generation', '/v1/speech_to_text'].includes(call.path));
     expect(audioCalls.map(call => call.path)).toEqual(['/v1/t2a_v2', '/v1/music_generation', '/v1/speech_to_text']);
-    expect(audioCalls[0].body).toMatchObject({ subtitle_enable: true, subtitle_type: 'word', voice_setting: { voice_id: 'mock-voice' } });
+    expect(audioCalls[0].body).toMatchObject({
+      text: '树<#0.2#>影', subtitle_enable: true, subtitle_type: 'word', voice_setting: { voice_id: 'mock-voice' },
+    });
+    expect(readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/tts-first-1.request.json'))).toMatchObject({
+      model: 'speech-2.8-hd', subtitle_enable: true, subtitle_type: 'word', billingCharacters: 11,
+    });
+    expect(String(readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/tts-first-1.request.json')).fingerprint)).toMatch(/^[a-f0-9]{64}$/);
+    expect(readFileSync(join(root, 'assets/audio/r1/tts-first-1.wav')).toString('hex')).toBe('0102');
+    expect(readJson(join(root, 'assets/audio/r1/tts-first-1.subtitles.json'))).toEqual([{ text: '树影', start_ms: 0, end_ms: 500 }]);
+    expect(readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/tts-first-2.request.json'))).toMatchObject({ billingCharacters: 4 });
+    expect(readFileSync(join(root, 'assets/audio/r1/tts-first-2.wav'), 'utf8')).toBe('legacy audio');
+    expect(readJson<{ shotId: string; lineId: string; text: string; speechText: string }[]>(join(root, 'assets/audio/r1/tts-timeline.json')))
+      .toContainEqual(expect.objectContaining({ shotId: 'first', lineId: 'tts-first-1', text: '树影', speechText: '树<#0.2#>影' }));
     expect((audioCalls[2].body as FormData).get('timestamp_level')).toBe('word');
     expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav'), 'utf8')).toBe('synthetic local audio');
+  });
+
+  it('sends Music 3 caption and lyrics, then regenerates a stale BGM fingerprint', async () => {
+    const { root, engine, calls } = setup({ music: { sampleRate: 32000 } });
+    const caption = '### Global Metadata\nWarm vocal theme\n\n### Vocal Details\nSung lead vocal\n\n### Arrangement\nGentle ending';
+    const ownScript = {
+      ...script([{ ...h3, beats: [{ beat_id: 'beat', action: '树影移动' }] }]),
+      post_production: { audio_tracks: [{
+        kind: 'bgm', track_id: 'music', description: '温暖女声主题曲',
+        caption, lyrics: '[Verse]\n树影移动', is_instrumental: false,
+      }] },
+    };
+    await plan(engine, root, ownScript, true);
+    await videoToReview(engine, root);
+    await ticket(engine, root, 'shot_review', review);
+    // A stale fingerprint must re-request the API and overwrite old audio, receipt and metadata.
+    put(root, 'assets/audio/r1/bgm.wav', 'stale music');
+    put(root, 'assets/audio/r1/bgm-receipt.json', JSON.stringify({ data: { audio: 'ff' } }));
+    put(root, 'assets/audio/r1/bgm-request.json', JSON.stringify({ fingerprint: 'stale', model: 'old-model' }));
+    for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+    const musicCalls = calls.filter(call => call.path === '/v1/music_generation');
+    expect(musicCalls).toHaveLength(1);
+    expect(musicCalls[0].body).toMatchObject({
+      model: 'music-3.0', prompt: caption, lyrics: '[Verse]\n树影移动', is_instrumental: false,
+      audio_setting: { sample_rate: 32000, bitrate: 256000, format: 'wav' },
+    });
+    expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav')).toString('hex')).toBe('0102');
+    expect(readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/bgm-receipt.json'))).toMatchObject({ data: { audio: '0102' } });
+    const meta = readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/bgm-request.json'));
+    expect(meta).toMatchObject({
+      mode: 'api', model: 'music-3.0', prompt: caption, lyrics: '[Verse]\n树影移动',
+      instrumental: false, durationSec: 4, audioSetting: { sample_rate: 32000, bitrate: 256000, format: 'wav' },
+    });
+    expect(String(meta.fingerprint)).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('reuses legacy bgm audio and a matching receipt without re-requesting music', async () => {
+    const caption = '### Global Metadata\nWarm strings\n\n### Vocal Details\nEntirely instrumental\n\n### Arrangement\nGentle ending';
+    const ownScript = () => ({
+      ...script([{ ...h3, beats: [{ beat_id: 'beat', action: '树影移动' }] }]),
+      post_production: { audio_tracks: [{ kind: 'bgm', track_id: 'music', description: '舒缓弦乐', caption }] },
+    });
+    // Legacy bgm.wav without a request sidecar is reused and backfilled.
+    {
+      const { root, engine, calls } = setup({ music: { sampleRate: 32000 } });
+      await plan(engine, root, ownScript(), true);
+      await videoToReview(engine, root);
+      await ticket(engine, root, 'shot_review', review);
+      put(root, 'assets/audio/r1/bgm.wav', 'legacy music');
+      for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+      expect(calls.filter(call => call.path === '/v1/music_generation')).toHaveLength(0);
+      expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav'), 'utf8')).toBe('legacy music');
+      expect(readJson<Record<string, unknown>>(join(root, 'assets/audio/r1/bgm-request.json')).fingerprint)
+        .toMatch(/^[a-f0-9]{64}$/);
+    }
+    // A matching sidecar with a saved receipt reuses the receipt without another API call.
+    {
+      const { root, engine, calls } = setup({ music: { sampleRate: 32000 } });
+      await plan(engine, root, ownScript(), true);
+      await videoToReview(engine, root);
+      await ticket(engine, root, 'shot_review', review);
+      const fingerprint = musicRequestFingerprint({
+        mode: 'api', fallbackMode: null, model: 'music-3.0', localModel: null, vramProfile: 'auto', sampleRate: 32000,
+        localFile: null, localFileStamp: null, prompt: caption, lyrics: null, instrumental: true, durationSec: 4,
+      });
+      put(root, 'assets/audio/r1/bgm-receipt.json', JSON.stringify({ data: { audio: '0102' } }));
+      put(root, 'assets/audio/r1/bgm-request.json', JSON.stringify({ fingerprint }));
+      for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+      expect(calls.filter(call => call.path === '/v1/music_generation')).toHaveLength(0);
+      expect(readFileSync(join(root, 'assets/audio/r1/bgm.wav')).toString('hex')).toBe('0102');
+    }
+  });
+
+  it('exposes storyboardGuide, promptCraft and tailMarginSec in ticket context', async () => {
+    const scripted = setup();
+    await scripted.engine.projectInit(scripted.root, { project_id: 'demo', aspectRatio: '16:9', brief: '树影在庭院里移动' });
+    const scriptTicket = await scripted.engine.next(scripted.root);
+    expect(scriptTicket.code).toBe('TICKET_READY');
+    expect(scriptTicket.ticket?.role).toBe('script_author');
+    expect(scriptTicket.ticket?.context).toMatchObject({
+      storyboardGuide: { beatBudget: expect.stringContaining('3'), verification: expect.stringContaining('1.5') },
+      musicGuide: {
+        captionSections: expect.stringContaining('Global Metadata'),
+        lyrics: expect.stringContaining('3500'),
+        channels: expect.stringContaining('2026-08-20'),
+      },
+      scriptGuide: {
+        premise: expect.stringContaining('失败'),
+        conflict: expect.stringContaining('互相妨碍'),
+        dialogue: expect.stringContaining('遮住角色名'),
+        shotHandoff: expect.stringContaining('dramatic_intent'),
+        review: expect.stringContaining('原句'),
+        boundaries: expect.stringContaining('不预测播放量'),
+      },
+    });
+
+    const { root, engine } = setup();
+    await engine.projectInit(root, { ...project, autoApprove: true }, undefined, script());
+    await ticket(engine, root, 'references_author', {});
+    const promptTicket = await engine.next(root);
+    expect(promptTicket.ticket?.role).toBe('video_prompt');
+    expect(promptTicket.ticket?.context).toMatchObject({
+      promptCraft: { cameraStatic: expect.stringContaining('static, on a tripod') },
+    });
+    await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' });
+    for (const worker of ['video_submit', 'video_poll', 'media_qa'] as const) await engine.runWorkers(root, worker);
+    const reviewTicket = await engine.next(root);
+    expect(reviewTicket.ticket?.role).toBe('shot_review');
+    expect(reviewTicket.ticket?.context).toMatchObject({ tailMarginSec: 1.5 });
   });
 
   it('defers resolution to the AI video prompt stage and lets projects omit budgetCap', async () => {
@@ -379,7 +554,9 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(promptTicket.ticket?.role).toBe('video_prompt');
     expect(promptTicket.ticket?.context).toMatchObject({
       model: 'MiniMax-H3', allowedResolutions: ['480P', '768P', '2K'], resolutionRequired: true,
+      promptStructure: ['integrated_multimodal_description', 'overall_soundscape', 'non_diegetic_music'],
     });
+    expect(promptTicket.ticket?.context.promptLanguageRule).toBeTruthy();
     await expect(ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' }))
       .rejects.toMatchObject({ code: 'RESOLUTION_REQUIRED' });
     await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。', resolution: '480P' });
@@ -425,7 +602,11 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
         { anchor_id: 'voice', kind: 'voice', name: '旁白', description: '自然口吻', voice_spec: { voice_id: 'mock-voice' } },
         { anchor_id: 'portrait', kind: 'character', name: '演员', description: '浅灰外套' },
       ] },
-      post_production: { audio_tracks: [{ kind: 'bgm', track_id: 'music', description: '舒缓弦乐' }] },
+      post_production: { audio_tracks: [{
+        kind: 'bgm', track_id: 'music', description: '舒缓弦乐',
+        caption: '### Global Metadata\nWarm strings\n\n### Vocal Details\nSung lead vocal\n\n### Arrangement\nGentle ending',
+        lyrics: '[Verse]\n树影移动', is_instrumental: false,
+      }] },
     };
     await engine.projectInit(root, { ...project, autoApprove: true }, undefined, ownScript);
     await ticket(engine, root, 'references_author', {
@@ -448,7 +629,16 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await ticket(engine, root, 'shot_review', review);
     expect((await engine.next(root)).ticket?.context).toMatchObject({
       kind: 'speech', outputs: ['tts-first-1', 'tts-first-2'],
-      request: { lines: [1, 2].map(() => ({ narration: true, voice_setting: { voice_id: 'mock-voice' } })) },
+      speechGuide: {
+        chineseVoice: expect.stringContaining('English_expressive_narrator'),
+        readingText: expect.stringContaining('displayText'),
+        markers: expect.stringContaining('<#x#>'),
+        modelChoice: expect.stringContaining('speech-2.8-turbo'),
+      },
+      request: {
+        speechChars: 8, subtitle: { enable: true, type: 'word' },
+        lines: [1, 2].map(() => ({ narration: true, voice_setting: { voice_id: 'mock-voice' } })),
+      },
     });
     const first = { id: 'tts-first-1', localPath: put(root, 'imports/voice.wav', 'mock voice'), voiceId: 'mock-voice' };
     const last = { id: 'tts-first-2', localPath: put(root, 'imports/end.wav', 'mock end') };
@@ -458,7 +648,22 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
       .rejects.toMatchObject({ code: 'NARRATION_VOICE_MISMATCH' });
     expect(existsSync(join(root, 'assets/audio/r1/tts-first-1.wav'))).toBe(false);
     await ticket(engine, root, 'host_media', { assets: [first, { ...last, voiceId: 'mock-voice' }] });
-    expect((await engine.runWorkers(root)).ticket?.context).toMatchObject({ kind: 'music', outputs: ['bgm'], localWorker: 'bgm' });
+    expect((await engine.runWorkers(root)).ticket?.context).toMatchObject({
+      kind: 'music', outputs: ['bgm'], localWorker: 'bgm',
+      musicGuide: {
+        captionSections: expect.stringContaining('Global Metadata'),
+        lyrics: expect.stringContaining('is_instrumental'),
+        local: expect.stringContaining('VAEDecodeAudioTiled'),
+        delivery: expect.stringContaining('结尾'),
+      },
+      request: {
+        model: 'music-3.0',
+        prompt: expect.stringContaining('Warm strings'),
+        lyrics: '[Verse]\n树影移动',
+        instrumental: false,
+        duration: 4,
+      },
+    });
     expect(existsSync(join(root, 'assets/audio/r1/bgm.wav'))).toBe(false);
     await ticket(engine, root, 'host_media', { assets: [{ id: 'bgm', localPath: put(root, 'imports/bgm.wav', 'mock music') }] });
     const subtitle = put(root, 'imports/transcript.json', JSON.stringify({ segments: [{ start_sec: 0, end_sec: 1, text: '树影' }] }));
@@ -490,6 +695,45 @@ it('keeps ambiguous image generation locked until the director records verified 
   });
   expect((await engine.next(root)).ticket?.role).toBe('video_prompt');
   expect(calls.filter(call => call.path === '/v1/images/generations')).toHaveLength(1);
+});
+
+it('checks H3-Image failed_count and failures and hard-locks instead of retrying', async () => {
+  for (const imageResponse of ['failed_count', 'failures'] as const) {
+    const { root, engine, calls } = setup({ imageResponse });
+    const withAnchor = {
+      ...script(),
+      anchors: { entities: [{ anchor_id: 'portrait', kind: 'character', name: '演员', description: '身穿浅灰外套' }] },
+    };
+    await engine.projectInit(root, { ...project, autoApprove: true }, undefined, withAnchor);
+    const refTicket = await engine.next(root);
+    expect(refTicket.ticket?.context).toMatchObject({
+      imageGuide: { maxReferenceImages: 16, recommendedAreaPx: 16_000_000, maxAreaPx: 20_000_000 },
+    });
+    await ticket(engine, root, 'references_author', {
+      images: [{ anchorId: 'portrait', request: { prompt: '浅灰外套角色的自然光肖像', area: '2K' } }],
+    });
+    await expect(engine.runWorkers(root, 'images')).rejects.toMatchObject({ code: 'UNKNOWN' });
+    expect(await engine.runWorkers(root)).toMatchObject({ code: 'UNKNOWN_JOB_LOCKED' });
+    expect(calls.filter(call => call.path === '/v1/images/generations')).toHaveLength(1);
+    expect((await engine.status(root)).unknownJobs).toHaveLength(1);
+  }
+});
+
+it('records H3-Image revised prompt metadata and defaults text-to-image expansion off', async () => {
+  const { root, engine, calls } = setup({ imageResponse: 'revised_prompt' });
+  const withAnchor = {
+    ...script(),
+    anchors: { entities: [{ anchor_id: 'portrait', kind: 'character', name: '演员', description: '身穿浅灰外套' }] },
+  };
+  await engine.projectInit(root, { ...project, autoApprove: true }, undefined, withAnchor);
+  await ticket(engine, root, 'references_author', {
+    images: [{ anchorId: 'portrait', request: { prompt: '浅灰外套角色的自然光肖像', area: '2K' } }],
+  });
+  await engine.runWorkers(root, 'images');
+  const call = calls.find(entry => entry.path === '/v1/images/generations');
+  expect(call?.body).toMatchObject({ disable_prompt_enhanced: true });
+  const manifest = readJson<{ assets: Record<string, { metadata?: Record<string, unknown> }> }>(join(root, 'assets/manifest.json'));
+  expect(manifest.assets['anchor-portrait-r1-1']?.metadata).toMatchObject({ revised_prompt: 'A calm studio portrait of the actor' });
 });
 
 it('syncs a dirty director draft while an accepted video remains recoverable', async () => {

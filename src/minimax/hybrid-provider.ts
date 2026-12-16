@@ -41,7 +41,11 @@ export class HybridProvider {
   }
 
   speech(payload: Record<string, unknown>) {
-    const request = { model: this.config.speech.defaultModel, ...payload, subtitle_enable: true, subtitle_type: 'word' };
+    const subtitleEnable = typeof payload.subtitle_enable === 'boolean' ? payload.subtitle_enable : this.config.speech.subtitleEnable;
+    const subtitleType = typeof payload.subtitle_type === 'string' ? payload.subtitle_type : this.config.speech.subtitleType;
+    const request: Record<string, unknown> = { model: this.config.speech.defaultModel, ...payload, subtitle_enable: subtitleEnable };
+    if (subtitleEnable) request.subtitle_type = subtitleType;
+    else delete request.subtitle_type;
     return this.transport('speech') === 'http' ? this.http.speech(request) : this.mmx.run('speech', request);
   }
 }

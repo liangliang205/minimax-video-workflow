@@ -1,4 +1,4 @@
-import type { Script, Shot } from '../schemas/script.js';
+import { h3PromptSections, type Script, type Shot, type VideoMode } from '../schemas/script.js';
 import { WorkflowError } from '../storage/fs-store.js';
 
 /**
@@ -25,6 +25,52 @@ export interface ValidatePromptOptions {
   /** Shot the prompt is for; defaults to the first `h3_video` shot. */
   shotId?: string;
   asset?: 'image';
+  /** Number of input reference images, used to validate `<Picture N>` labels. */
+  referenceCount?: number;
+  /** Skip official structured-section validation (e.g. provider-produced Context-IR text). */
+  skipStructure?: boolean;
+}
+
+const pictureLabelPattern = /<\s*Picture\s+(\d+)\s*>/giu;
+const structureLinePattern = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:#{1,6}\s*)?(?:\*\*|__)?\s*(integrated_multimodal_description|subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)\s*(?:\*\*|__)?\s*(?:[:：]|\s*$)/giu;
+
+function validatePictureLabels(prompt: string, referenceCount: number | undefined): void {
+  if (referenceCount === undefined) return;
+  const labels = [...prompt.matchAll(pictureLabelPattern)].map(match => Number(match[1]));
+  if (labels.some(index => !Number.isSafeInteger(index) || index < 1 || index > referenceCount)) {
+    throw new WorkflowError('PROMPT_PICTURE_LABEL_INVALID', `Use <Picture 1>..<Picture ${referenceCount}> in input order`);
+  }
+  if (!labels.length || referenceCount === 0) return;
+  const missing = Array.from({ length: referenceCount }, (_, index) => index + 1).filter(index => !labels.includes(index));
+  if (missing.length) {
+    throw new WorkflowError('PROMPT_PICTURE_LABEL_MISSING', `Describe every input image with <Picture N>; missing ${missing.map(index => '<Picture ' + index + '>').join(', ')}`);
+  }
+}
+
+function validateStructuredSections(prompt: string, mode: VideoMode): void {
+  const found: string[] = [];
+  for (const line of prompt.split(/\r?\n/u)) {
+    structureLinePattern.lastIndex = 0;
+    const match = structureLinePattern.exec(line);
+    if (match) found.push(match[1]!.toLowerCase());
+  }
+  // Only treat a prompt as structured when it uses an unambiguous official section key.
+  if (!found.some(key => key !== 'summary')) return;
+  const expected = [...h3PromptSections(mode)];
+  const foreign = found.find(key => !expected.includes(key));
+  if (foreign) {
+    throw new WorkflowError('PROMPT_STRUCTURE_INVALID', `Prompt section "${foreign}" does not match video mode ${mode}; use ${expected.join(', ')}`);
+  }
+  const duplicate = found.find((key, index) => found.indexOf(key) !== index);
+  if (duplicate) throw new WorkflowError('PROMPT_STRUCTURE_INVALID', `Prompt section "${duplicate}" appears more than once`);
+  const missing = expected.filter(key => !found.includes(key));
+  if (missing.length) {
+    throw new WorkflowError('PROMPT_STRUCTURE_INVALID', `Missing prompt section(s): ${missing.join(', ')}; require ${expected.join(' → ')}`);
+  }
+  const positions = found.map(key => expected.indexOf(key));
+  if (positions.some((position, index) => index > 0 && position < positions[index - 1]!)) {
+    throw new WorkflowError('PROMPT_STRUCTURE_INVALID', `Prompt sections must follow the official order: ${expected.join(' → ')}`);
+  }
 }
 
 /**
@@ -51,12 +97,14 @@ export function validatePrompt(prompt: string, script: Script, options: Validate
   if (options.shotId !== undefined && !script.shots.some(candidate => candidate.shot_id === options.shotId)) {
     throw new WorkflowError('PROMPT_UNKNOWN_SHOT', options.shotId);
   }
+  validatePictureLabels(value, options.referenceCount);
   const shot: Shot | undefined = options.shotId
     ? script.shots.find(candidate => candidate.shot_id === options.shotId)
     : script.shots.find(candidate => candidate.engine === 'h3_video');
   if (!shot) return;
   const anchors = new Map(script.anchors.entities.map(entity => [entity.anchor_id, entity]));
   if (options.asset === 'image') return;
+  if (!options.skipStructure) validateStructuredSections(value, shot.video_route?.mode ?? 't2va');
   for (const constraint of shot.constraints) {
     if (constraint.kind !== 'forbidden_term' || !['all', 'prompt'].includes(constraint.scope)) continue;
     for (const term of constraint.terms ?? []) {

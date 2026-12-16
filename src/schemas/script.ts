@@ -40,6 +40,16 @@ export const VIDEO_MODES = ['t2va', 'i2va_first', 'i2va_last', 'i2va_first_last'
 export const videoModeSchema = z.enum(VIDEO_MODES);
 export type VideoMode = z.infer<typeof videoModeSchema>;
 
+/** Official H3 prompt-writing section order (prompt text structure, never API parameters). */
+export const H3_PROMPT_SECTIONS = {
+  standard: ['integrated_multimodal_description', 'overall_soundscape', 'non_diegetic_music'],
+  r2va: ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music'],
+} as const;
+
+export function h3PromptSections(mode: VideoMode): readonly string[] {
+  return mode === 'r2va' ? H3_PROMPT_SECTIONS.r2va : H3_PROMPT_SECTIONS.standard;
+}
+
 export interface H3ModelCapabilities {
   resolutions: readonly H3Resolution[];
   minDurationSec: number;
@@ -133,6 +143,10 @@ export function minDurationFor(model: H3Model): number {
 // ---------------------------------------------------------------------------
 
 export const IMAGE_AREAS = ['1K', '2K', '4K'] as const;
+export const IMAGE_MAX_REFERENCE_IMAGES = 16;
+/** Recommended working point for H3 Image (~16 MP); the API accepts up to 20 MP. */
+export const IMAGE_RECOMMENDED_AREA_PX = 16_000_000;
+export const IMAGE_MAX_AREA_PX = 20_000_000;
 export const imageAreaSchema = z.enum(IMAGE_AREAS);
 export type ImageArea = z.infer<typeof imageAreaSchema>;
 
@@ -149,7 +163,7 @@ export const imageRequestSchema = z
     aspect_ratio: z.string().regex(/^[1-9]\d*:[1-9]\d*$/u, 'aspect_ratio must look like W:H').optional(),
     area: imageAreaSchema.optional(),
     /** Single reference image for edits (string path / mm_file:// id, or array). */
-    reference_image: z.union([text, z.array(text).min(1).max(16)]).optional(),
+    reference_image: z.union([text, z.array(text).min(1).max(IMAGE_MAX_REFERENCE_IMAGES)]).optional(),
     disable_prompt_enhanced: z.boolean().optional(),
   })
   .strict()
@@ -162,7 +176,7 @@ export const imageRequestSchema = z
     if (request.size && request.size !== 'auto') {
       const [width, height] = request.size.split('x').map(Number) as [number, number];
       if (width < 128 || height < 128 || width > 8192 || height > 8192) issue(['size'], 'size must be within 128..8192 px per side');
-      if (width * height < 655_360 || width * height > 20_000_000) issue(['size'], 'size area must be within 655,360..20,000,000 px');
+      if (width * height < 655_360 || width * height > IMAGE_MAX_AREA_PX) issue(['size'], 'size area must be within 655,360..' + IMAGE_MAX_AREA_PX + ' px');
       const ratio = width / height;
       if (ratio < 1 / 3 || ratio > 3) issue(['size'], 'size aspect ratio must be within 1:3..3:1');
     }
@@ -280,7 +294,10 @@ export const dialogueTimingSchema = z.union([
 export const dialogueLineSchema = z
   .object({
     speaker: text,
+    /** Display text: captions, on-screen copy and the director script. */
     text: text,
+    /** Optional reading text sent to TTS (pauses, pronunciation marks, tone tags); display stays in text. */
+    speech_text: optionalText,
     role: z.enum(['narration', 'dialogue']).optional(),
     /** Optional: voice anchor ID, delivery note, and/or start–end timing. */
     speaker_anchor_id: identifier.optional(),
@@ -346,13 +363,50 @@ export const r2vaRefValueSchema = z.union([
 ]);
 export type R2vaRefValue = z.infer<typeof r2vaRefValueSchema>;
 
+export const R2VA_REF_LIMITS = { image: 9, video: 3, audio: 3, total: 12 } as const;
+
+export interface R2vaRefCounts {
+  image: number;
+  video: number;
+  audio: number;
+}
+
+/**
+ * Cloud H3 Ref2VA limits: at most 9 images, 3 videos and 3 audio clips, 12 items
+ * in total, and audio must accompany at least one image or video reference.
+ * Shared by script validation, HTTP payload checks, workers, host tickets and audit.
+ */
+export function r2vaReferenceIssues(counts: R2vaRefCounts): string[] {
+  const issues: string[] = [];
+  if (counts.image > R2VA_REF_LIMITS.image) issues.push(`reference_image has ${counts.image} entries; max ${R2VA_REF_LIMITS.image}`);
+  if (counts.video > R2VA_REF_LIMITS.video) issues.push(`reference_video has ${counts.video} entries; max ${R2VA_REF_LIMITS.video}`);
+  if (counts.audio > R2VA_REF_LIMITS.audio) issues.push(`reference_audio has ${counts.audio} entries; max ${R2VA_REF_LIMITS.audio}`);
+  const total = counts.image + counts.video + counts.audio;
+  if (total > R2VA_REF_LIMITS.total) {
+    issues.push(`r2va references total ${total}; max ${R2VA_REF_LIMITS.total} (images ${R2VA_REF_LIMITS.image}, videos ${R2VA_REF_LIMITS.video}, audio ${R2VA_REF_LIMITS.audio})`);
+  }
+  if (counts.audio > 0 && counts.image + counts.video === 0) {
+    issues.push('reference_audio must be paired with at least one reference_image or reference_video');
+  }
+  return issues;
+}
+
 export const r2vaRefsSchema = z
   .object({
     reference_image: z.array(r2vaRefValueSchema).max(9).default([]),
     reference_video: z.array(r2vaRefValueSchema).max(3).default([]),
     reference_audio: z.array(r2vaRefValueSchema).max(3).default([]),
   })
-  .strict();
+  .strict()
+  .superRefine((refs, context) => {
+    const total = refs.reference_image.length + refs.reference_video.length + refs.reference_audio.length;
+    if (total > R2VA_REF_LIMITS.total) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: [], message: `r2va references total ${total}; max ${R2VA_REF_LIMITS.total}` });
+    }
+    if (refs.reference_audio.length > 0 && refs.reference_image.length === 0 && refs.reference_video.length === 0) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['reference_audio'], message: 'reference_audio must be paired with at least one reference_image or reference_video' });
+    }
+  });
 export type R2vaRefs = z.infer<typeof r2vaRefsSchema>;
 
 export const videoRouteSchema = z
@@ -387,6 +441,8 @@ export const shotSchema = z
     title: optionalText,
     scene_group: optionalText,
     source_excerpt: optionalText,
+    /** Director/reviewer intent for this shot (<= 500 chars); not sent as an H3 API parameter. */
+    dramatic_intent: z.string().trim().min(1).max(500).optional(),
     engine: z.enum(['h3_video', 'hyperframes_code']),
     video_route: videoRouteSchema.optional(),
     code_video_spec: codeVideoSpecSchema.optional(),
@@ -471,9 +527,31 @@ export const audioTrackSpecSchema = z
     kind: z.enum(['voiceover', 'bgm', 'sfx']),
     description: text,
     style: optionalText,
+    /** Explicit three-section Music 3 caption (<= 2000 chars); overrides the generated caption. */
+    caption: z.string().trim().min(1).max(2000).optional(),
+    /** Sung lyrics (<= 3500 chars), required when is_instrumental is false. */
+    lyrics: z.string().trim().min(1).max(3500).optional(),
+    /** Explicit Music 3 mode; omitted means instrumental unless lyrics are present. */
+    is_instrumental: z.boolean().optional(),
     cues: z.array(audioCueSchema).default([]),
   })
-  .strict();
+  .strict()
+  .superRefine((track, context) => {
+    const issue = (path: (string | number)[], message: string) =>
+      context.addIssue({ code: z.ZodIssueCode.custom, path, message });
+    if (track.kind !== 'bgm') {
+      for (const field of ['caption', 'lyrics', 'is_instrumental'] as const) {
+        if (track[field] !== undefined) issue([field], field + ' is only valid on bgm tracks');
+      }
+      return;
+    }
+    if (track.is_instrumental === false && !track.lyrics) {
+      issue(['lyrics'], 'non-instrumental bgm tracks require lyrics');
+    }
+    if (track.is_instrumental === true && track.lyrics) {
+      issue(['lyrics'], 'instrumental bgm tracks must not include lyrics');
+    }
+  });
 
 export const subtitlesSchema = z
   .object({

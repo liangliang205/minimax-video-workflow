@@ -1,21 +1,47 @@
 import { existsSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
-import { validateVideoSpec, type Shot } from '../schemas/script.js';
+import { r2vaReferenceIssues, validateVideoSpec, type Shot } from '../schemas/script.js';
 import { registerAsset } from '../storage/asset-manifest.js';
 import { WorkflowError } from '../storage/fs-store.js';
+import { speechBillingChars } from '../guards/narration.js';
 import { SpendGuard } from '../guards/spend-guard.js';
 import { validatePrompt } from '../guards/prompt-gate.js';
-import { buildDialogue, buildMusic, dialogueRequests, alignSubtitles, canRunLocalMusic, musicPrompt, needsTranscription } from './audio-workers.js';
+import { buildDialogue, buildMusic, dialogueRequests, alignSubtitles, canRunLocalMusic, musicSpec, needsTranscription } from './audio-workers.js';
 import { relativeFile, shotResolution, shotVideoModel, shotVideoRatio, videoPromptFrames, type WorkerContext } from './video-workers.js';
 import type { ShotRuntime } from './workflow-state.js';
 
 type HostKind = 'image' | 'video' | 'speech' | 'music' | 'transcription' | 'recover_video';
+/** Speech authoring rules from the MiniMax Speech skills research (docs/speech-generation-guide.md). */
+const speechGuide = {
+  chineseVoice: '中文项目必须显式指定中文音色（mmx 默认 English_expressive_narrator 是英文）。系列片固定 voice_id、模型、语速、情绪、发音表版本，并保留一段已批准的试听样本。',
+  readingText: 'request.lines[].text 是送读稿，displayText 是屏幕显示稿：数字、品牌、缩写按显示稿展示，送读稿可写中文读法并加停顿/纠音标记；不要把导演指令写进送读文本。',
+  markers: '停顿标记 <#x#> 只能放在两段可发音文字之间，0.01–99.99 秒，最多两位小数，不能连续叠加或放在首尾；行内纠音用 (拼音) 或 (IPA)；2.8 支持 (laughs)/(breath)/(sighs) 等 19 种语气标签；fluent/whisper 仅 2.6。',
+  modelChoice: '先用 speech-2.8-turbo 试读、speech-2.8-hd 定稿；改模型、改送读文本或改字幕配置后必须重新生成音频并重算字幕与卡点（引擎 receipt 指纹会使其失效）。反复改词时固定同一模型减少返工。',
+  subtitles: '按 request.subtitle 决定 subtitle_enable/subtitle_type（word 用于逐词动效，sentence 用于整句字幕），回传的 subtitlesPath 必须是 JSON。词级时间缺失时先定位问题段，必要时用 ASR 对齐或退回句级，不能用平分整句时长冒充逐词时间。',
+  nativeAudio: 'H3 原生开口镜头先审原声，只给画外音另行生成 TTS，避免同一句被念两遍。',
+  verification: '先单听干声，再与 H3 原声和 BGM 合听，检查重复对白、吞字、片尾截断；用 FFprobe/FFmpeg 核对音轨与响度，记录模型、音色、计费字符与重做次数。',
+};
+
+/** Music 3 authoring rules from the Music Skills research and official music-generation docs (docs/music-generation-guide.md). */
+export const musicGuide = {
+  captionSections: '配乐描述分三段：Global Metadata（场合/拍感/节奏/情绪与时长）、Vocal Details（纯音乐写清全程无演唱；人声写清谁唱与演唱要求）、Arrangement（各段乐器进入/撤出/变化，旁白段留空间）。引擎会按 bgm 轨自动拼装；需要精确控制时写 bgm 轨 caption（≤2000 字符），三段标题用英文。',
+  lyrics: '非纯音乐必须在 bgm 轨提供 lyrics（1–3500 字符），只放真正要唱的歌词与段落标签（[Intro]/[Verse]/[Pre Chorus]/[Chorus]/[Interlude]/[Bridge]/[Outro]/[Post Chorus]/[Transition]/[Break]/[Hook]/[Build Up]/[Inst]/[Solo]）；纯音乐不填歌词并把 is_instrumental 设为 true。不要把 Speech 2.8 的 <#x#> 停顿、(laughs)/(breath) 等语气标签或导演指令写进歌词；演唱要求放 Vocal Details。',
+  arrangement: '配旁白时用稀疏、不抢中频的编曲并给旁白留空，混音阶段按 cues 在对白区间 ducking；主歌/副歌分工清楚，换气留空隙，2–4 音动机重复时可只换音色，高潮前先撤低音再加一层。',
+  iteration: '每次只改一个变量（caption、歌词、seed 或时长），保留已批准的候选与 seed；本地 ComfyUI 工作流内 KSampler/TextEncode 的 seed 固定或单改，并记录每次参数。',
+  channels: '中国大陆开放平台音乐模型自 2026-08-20 起不再向新用户开放（历史付费用户可继续），免费接口已停服。先检查宿主当前是否有官方音乐工具；不要调用 mmx music generate（mmx 1.0.31 无 music 命令）或 music-2.6-free。宿主无音乐能力时再用本地 MiniMax-Music3（32kHz 立体声、最长约 5 分钟）或导入现成音乐。',
+  local: '8GB 显存可试 ComfyUI 官方低显存组合（INT8 扩散 + INT8 文本编码器 + 分块 VAE 解码）；本仓库示例工作流已用 VAEDecodeAudioTiled，低显存仍可能在其他阶段爆显存，分块解码也可能出现拼接杂音，需试听检查。',
+  timeline: '解说/旁白片先锁定语音时间再安排配乐；MV 或品牌动效可先锁音乐，再用 npx hyperframes beats --json 从实际音轨取拍点。30fps 下 3.75s 落在两帧之间，按绝对时间换算最近帧（round(t*fps)），避免逐段累计误差。',
+  delivery: '交付前先单听音乐检查结尾是否被截断，再与旁白/音效合听；耳机与小音箱各听一遍，听不清对白时先减少配器或压低音乐频段，再考虑整体音量自动化。母带优先保留无损 WAV，响度由 FFmpeg 按 post_production.master 目标归一化。',
+};
+
 type HostWork = {
   kind: HostKind;
   outputs: string[];
   request: unknown;
   estimate: number;
   localWorker?: 'bgm';
+  speechGuide?: typeof speechGuide;
+  musicGuide?: typeof musicGuide;
 };
 type HostAsset = { id: string; localPath: string; subtitlesPath?: string; voiceId?: string };
 
@@ -30,12 +56,14 @@ export function hostWork(ctx: WorkerContext): HostWork | undefined {
       const item = ctx.state.imageQueue[0];
       if (!item) return;
       const { reference_image, ...params } = item.request;
-      validatePrompt(String(params.prompt), ctx.script, { asset: 'image' });
       const references = typeof reference_image === 'string' ? [reference_image] : Array.isArray(reference_image) ? reference_image : [];
-      return {
-        kind: 'image', outputs: [item.anchorId], estimate: ctx.config.minimax.image.estimatedCost,
-        request: { ...params, model: params.model ?? ctx.config.minimax.image.defaultModel, referenceImages: references.map(pathFor) },
+      validatePrompt(String(params.prompt), ctx.script, { asset: 'image', referenceCount: references.length });
+      const request: Record<string, unknown> = {
+        ...params, model: params.model ?? ctx.config.minimax.image.defaultModel, referenceImages: references.map(pathFor),
       };
+      if (references.length) delete request.disable_prompt_enhanced;
+      else if (request.disable_prompt_enhanced === undefined) request.disable_prompt_enhanced = true;
+      return { kind: 'image', outputs: [item.anchorId], estimate: ctx.config.minimax.image.estimatedCost, request };
     }
     case 'video_submit': {
       if (!runtime?.prompt || runtime.revision !== ctx.state.revision) {
@@ -51,11 +79,20 @@ export function hostWork(ctx: WorkerContext): HostWork | undefined {
       validateVideoSpec({ model, resolution, ratio, duration, mode: route.mode });
       const frames = videoPromptFrames(ctx, shot, runtime.prompt);
       const prior = shot.continuity.from_shot_id ? ctx.state.shots[shot.continuity.from_shot_id] : undefined;
+      if (shot.continuity.mode === 'video_extend' && route.mode !== 'r2va') {
+        throw new WorkflowError('VIDEO_MODE_MISMATCH', 'video_extend requires r2va');
+      }
       if (shot.continuity.mode === 'video_extend' && (!prior?.file || !prior.range)) {
         throw new WorkflowError('PREVIOUS_SHOT_REQUIRED', shot.shot_id);
       }
       const references = (['reference_image', 'reference_video', 'reference_audio'] as const).flatMap(role =>
         (route.r2va_refs?.[role] ?? []).map(ref => ({ role, path: pathFor(typeof ref === 'string' ? ref : ref.path) })));
+      const refIssues = r2vaReferenceIssues({
+        image: references.filter(reference => reference.role === 'reference_image').length,
+        video: references.filter(reference => reference.role === 'reference_video').length + (shot.continuity.mode === 'video_extend' ? 1 : 0),
+        audio: references.filter(reference => reference.role === 'reference_audio').length,
+      });
+      if (refIssues.length) throw new WorkflowError('INVALID_MEDIA', refIssues.join('; '));
       return {
         kind: 'video', outputs: [shot.shot_id], estimate: duration * ctx.config.minimax.video.estimatedCostPerSec,
         request: {
@@ -82,23 +119,36 @@ export function hostWork(ctx: WorkerContext): HostWork | undefined {
     }
     case 'tts': {
       const lines = dialogueRequests(ctx);
-      if (lines.length) return {
-        kind: 'speech', outputs: lines.map(line => line.id), request: {
-          model: ctx.config.minimax.speech.defaultModel, lines,
-          narrationRule: '全片旁白使用同一 voice_setting.voice_id。多句旁白须为每个 narration=true 的音频回传实际 voiceId。',
-        },
-        estimate: lines.length * (ctx.config.minimax.speech.estimatedCost ?? 0),
-      };
+      if (lines.length) {
+        const speech = ctx.config.minimax.speech;
+        const speechChars = lines.reduce((sum, line) => sum + speechBillingChars(line.text), 0);
+        const price = speech.estimatedCostPer10kChars;
+        const estimate = price === undefined
+          ? lines.length * (speech.estimatedCost ?? 0)
+          : (speechChars / 10_000) * price;
+        return {
+          kind: 'speech', outputs: lines.map(line => line.id), speechGuide,
+          request: {
+            model: speech.defaultModel, lines, speechChars,
+            subtitle: { enable: speech.subtitleEnable, type: speech.subtitleEnable ? speech.subtitleType : undefined },
+            narrationRule: '全片旁白使用同一 voice_setting.voice_id。多句旁白须为每个 narration=true 的音频回传实际 voiceId。',
+          },
+          estimate,
+        };
+      }
       return;
     }
     case 'bgm': {
-      const prompt = musicPrompt(ctx);
-      if (prompt) return {
-        kind: 'music', outputs: ['bgm'], estimate: 0,
-        request: { model: ctx.config.minimax.music.model, prompt, instrumental: true, duration: ctx.script.shots.reduce((sum, item) => {
-          const range = ctx.state.shots[item.shot_id].range!;
-          return sum + range.out - range.in;
-        }, 0) },
+      const spec = musicSpec(ctx);
+      if (spec) return {
+        kind: 'music', outputs: ['bgm'], estimate: 0, musicGuide,
+        request: {
+          model: ctx.config.minimax.music.model,
+          prompt: spec.caption,
+          ...(spec.instrumental ? {} : { lyrics: spec.lyrics }),
+          instrumental: spec.instrumental,
+          duration: spec.duration,
+        },
         localWorker: canRunLocalMusic(ctx) ? 'bgm' : undefined,
       };
       return;

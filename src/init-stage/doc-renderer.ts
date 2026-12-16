@@ -214,6 +214,7 @@ function shotLines(shot: Shot, index: number, script: Script): string[] {
     lines.push('', `**代码视频**：${VISUAL_TYPE_LABEL[shot.code_video_spec.visual_type] ?? shot.code_video_spec.visual_type} · 数据载荷：\`${payload.length > 120 ? `${payload.slice(0, 117)}...` : payload}\``);
   }
   if (shot.source_excerpt) lines.push('', `> 原稿：${shot.source_excerpt}`);
+  if (shot.dramatic_intent) lines.push('', `> 戏剧意图：${shot.dramatic_intent}`);
   lines.push('', '#### 镜内节拍', '', beats, '|---|---|---|---|');
   for (const beat of shot.beats) {
     const start = beat.start_sec ?? 0;
@@ -222,7 +223,8 @@ function shotLines(shot: Shot, index: number, script: Script): string[] {
       ? beat.dialogue.map(line => {
         const timing = dialogueTimingText(line.timing);
         const speaker = line.speaker_anchor_id && line.speaker_anchor_id !== line.speaker ? `${line.speaker}（${line.speaker_anchor_id}）` : line.speaker;
-        return `${escapeCell(`**${speaker}**${line.delivery ? `（${line.delivery}）` : ''}：${line.text}${timing ? ` [${timing}]` : ''}`)}`;
+        const reading = line.speech_text && line.speech_text !== line.text ? `（读法：${line.speech_text}）` : '';
+        return `${escapeCell(`**${speaker}**${line.delivery ? `（${line.delivery}）` : ''}：${line.text}${reading}${timing ? ` [${timing}]` : ''}`)}`;
       }).join('<br>')
       : '—';
     const camera = [beat.camera, beat.start_state && `起：${beat.start_state}`, beat.end_state && `止：${beat.end_state}`].filter(Boolean).join('；');
@@ -248,6 +250,12 @@ function postLines(script: Script): string[] {
   for (const track of tracks) {
     const kindLabel: Record<string, string> = { voiceover: '旁白', bgm: '配乐', sfx: '音效' };
     lines.push(`- **${kindLabel[track.kind] ?? track.kind}**（\`${track.track_id}\`）${track.description}${track.style ? ` · ${track.style}` : ''}`);
+    if (track.kind === 'bgm') {
+      if (track.is_instrumental !== undefined) lines.push(`  - 配乐形式：${track.is_instrumental ? '纯音乐' : '人声演唱'}`);
+      const sectionText = (value: string) => value.split(/\r?\n/gu).map(item => item.trim()).filter(Boolean).join(' / ');
+      if (track.caption) lines.push(`  - 配乐描述：${sectionText(track.caption)}`);
+      if (track.lyrics) lines.push(`  - 歌词：${sectionText(track.lyrics)}`);
+    }
     for (const cue of track.cues) lines.push(`  - ${cue.action} @ ${cue.shot_id}${cue.beat_id ? `/${cue.beat_id}` : ''}${cue.offset_sec !== undefined ? ` +${formatSeconds(cue.offset_sec)}s` : ''}${cue.duration_sec !== undefined ? ` 持续 ${formatSeconds(cue.duration_sec)}s` : ''}${cue.note ? ` — ${cue.note}` : ''}`);
   }
   lines.push('', '### 字幕', '');
@@ -320,13 +328,18 @@ export function renderHtml(input: Script | [Script], project: Project): string {
   const total = totalDurationSec(script);
   const shotCards = script.shots.map((shot, index) => {
     const beats = shot.beats.map(beat => {
-      const dialogue = beat.dialogue.map(line => `<div class="line"><b>${escapeHtml(line.speaker)}</b>${line.delivery ? ` <i>(${escapeHtml(line.delivery)})</i>` : ''}：${inlineHtml(line.text)}${line.timing ? ` <span class="t">[${escapeHtml(dialogueTimingText(line.timing))}]</span>` : ''}</div>`).join('');
+      const dialogue = beat.dialogue.map(line => {
+        const reading = line.speech_text && line.speech_text !== line.text
+          ? ` <span class="read">（读法：${inlineHtml(line.speech_text)}）</span>` : '';
+        return `<div class="line"><b>${escapeHtml(line.speaker)}</b>${line.delivery ? ` <i>(${escapeHtml(line.delivery)})</i>` : ''}：${inlineHtml(line.text)}${reading}${line.timing ? ` <span class="t">[${escapeHtml(dialogueTimingText(line.timing))}]</span>` : ''}</div>`;
+      }).join('');
       return `<tr><td class="t">${formatSeconds(beat.start_sec ?? 0)}–${formatSeconds(beat.end_sec ?? shot.timing.duration_sec)}s</td><td>${inlineHtml(beat.camera ?? '—')}</td><td>${inlineHtml(beat.action)}</td><td>${dialogue || '—'}</td></tr>`;
     }).join('');
     const acceptance = shot.acceptance.map(item => `<li>${inlineHtml(item)}</li>`).join('');
     return `<section class="shot" id="${escapeHtml(shot.shot_id)}">
   <h3>镜 ${index + 1} · ${escapeHtml(shot.shot_id)}${shot.title ? ` · ${escapeHtml(shot.title)}` : ''}</h3>
   <p class="tags"><span class="badge ${shot.engine}">${ENGINE_LABEL[shot.engine]}</span><span class="badge">${escapeHtml(routeLabel(shot))}</span><span class="badge">${formatSeconds(shot.timing.duration_sec)}s</span><span class="badge">${escapeHtml(continuityLabel(shot))}</span>${shot.anchor_refs.map(id => `<span class="badge anchor">${escapeHtml(id)}</span>`).join('')}</p>
+  ${shot.dramatic_intent ? `<p class="intent">戏剧意图：${inlineHtml(shot.dramatic_intent)}</p>` : ''}
   <table><thead><tr><th>时间段</th><th>景别/运镜</th><th>画面动作</th><th>台词/旁白</th></tr></thead><tbody>${beats}</tbody></table>
   <p class="audio">音频：${AUDIO_MODE_LABEL[shot.audio.mode]}</p>
   <details><summary>验收清单</summary><ul>${acceptance || '<li>（未提供）</li>'}</ul></details>
@@ -352,7 +365,7 @@ h1{margin:0 0 4px;font-size:28px}h2{border-bottom:2px solid var(--line);padding-
 .tags{display:flex;flex-wrap:wrap;gap:6px}.badge{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:1px 9px;color:var(--muted)}
 .badge.h3_video{border-color:var(--accent);color:var(--accent)}.badge.anchor{color:var(--fg)}
 table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px}th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
-th{background:rgba(127,127,127,.08)}td.t{white-space:nowrap;color:var(--muted)}.line{margin:2px 0}.audio{color:var(--muted);font-size:13px}
+th{background:rgba(127,127,127,.08)}td.t{white-space:nowrap;color:var(--muted)}.line{margin:2px 0}.read{color:var(--muted);font-size:13px}.intent{color:var(--muted);font-size:13px;margin:8px 0 0}.audio{color:var(--muted);font-size:13px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 </style>
 </head>

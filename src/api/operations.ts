@@ -42,6 +42,43 @@ export const operations = [
     }
     return engine.importScript(a.projectDir, a.script, a.scriptPath);
   }),
+  op('script-versions', 'List read-only script version history from this project own Git repository (never reads the workflow source repo, never writes).', base.extend({
+    query: z.string().trim().max(120).optional(),
+    cursor: z.string().trim().max(32).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }), (engine, a) => engine.scriptVersions(a.projectDir, {
+    ...(a.query === undefined ? {} : { query: a.query }),
+    ...(a.cursor === undefined ? {} : { cursor: a.cursor }),
+    ...(a.limit === undefined ? {} : { limit: a.limit }),
+  })),
+  op('script-version', 'Read one historical script version with its director markdown (read-only).', base.extend({
+    commit: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/),
+  }), (engine, a) => engine.scriptVersion(a.projectDir, a.commit)),
+  op('script-diff', 'Compare two historical script versions structurally and as line text (read-only).', base.extend({
+    from: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/),
+    to: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/),
+  }), (engine, a) => engine.scriptDiff(a.projectDir, a.from, a.to)),
+  op('script-restore-preview', 'Prepare a read-only restore preview and short-lived plan for restoring a historical script version as the next revision. Never writes the project; present the preview to the user and obtain explicit confirmation through the workbench approval flow.', base.extend({
+    targetCommit: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/),
+    note: z.string().trim().max(500).optional(),
+  }), (engine, a) => engine.scriptRestorePreview(a.projectDir, {
+    targetCommit: a.targetCommit, ...(a.note === undefined ? {} : { note: a.note }),
+  })),
+  op('script-restore', 'Apply a script restore plan prepared by a fresh preview. Only the workbench approval flow may call this after the user explicitly confirms; never expose it as a direct agent tool.', base.extend({
+    planId: z.string().trim().min(1).max(80),
+    planHash: z.string().trim().regex(/^[a-f0-9]{64}$/i),
+    targetCommit: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/),
+    note: z.string().trim().max(500).optional(),
+    expiresAt: z.number().int().positive(),
+    expectedSerial: z.number().int().nonnegative(),
+    expectedRevision: z.number().int().nonnegative(),
+    expectedHead: z.string().trim().regex(/^[0-9a-fA-F]{40}$/).nullable(),
+  }), (engine, a) => engine.scriptRestore(a.projectDir, {
+    planId: a.planId, planHash: a.planHash, targetCommit: a.targetCommit,
+    ...(a.note === undefined ? {} : { note: a.note }),
+    expiresAtMs: a.expiresAt, expectedSerial: a.expectedSerial, expectedRevision: a.expectedRevision,
+    expectedHead: a.expectedHead ? a.expectedHead.toLowerCase() : null,
+  })),
 ];
 
 export function toolDefinitions() {

@@ -6,7 +6,8 @@ import { stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { readJson, writeJson, WorkflowError } from '../storage/fs-store.js';
 import type { Providers } from '../schemas/providers.js';
-import { imageRequestSchema, validateVideoSpec } from '../schemas/script.js';
+import { imageRequestSchema, r2vaReferenceIssues, validateVideoSpec } from '../schemas/script.js';
+import { musicRequestIssues } from '../guards/music.js';
 
 export type FilePurpose = 'video_generation_input' | 'image_generation_input' | 'video_understanding' | 'voice_clone' | 'prompt_audio';
 type Json = Record<string, unknown>;
@@ -152,11 +153,18 @@ export class MiniMaxHttp {
     const last = counts.get('last_frame') ?? 0;
     const hasFrames = first > 0 || last > 0;
     const hasRefs = [...counts.keys()].some(role => role.startsWith('reference_'));
-    if (texts !== 1 || first > 1 || last > 1 || (hasFrames && hasRefs) ||
-        (counts.get('reference_image') ?? 0) > 9 || (counts.get('reference_video') ?? 0) > 3 ||
-        (counts.get('reference_audio') ?? 0) > 3 || (input.generate_audio !== undefined && typeof input.generate_audio !== 'boolean')) {
-      throw invalid('Invalid text, frame, reference count or audio switch');
-    }
+    const refIssues = r2vaReferenceIssues({
+      image: counts.get('reference_image') ?? 0,
+      video: counts.get('reference_video') ?? 0,
+      audio: counts.get('reference_audio') ?? 0,
+    });
+    const issues: string[] = [];
+    if (texts !== 1) issues.push('exactly one non-empty text item is required');
+    if (first > 1 || last > 1) issues.push('at most one first_frame and one last_frame are allowed');
+    if (hasFrames && hasRefs) issues.push('first/last frames must never be mixed with reference_* media');
+    if (input.generate_audio !== undefined && typeof input.generate_audio !== 'boolean') issues.push('generate_audio must be a boolean');
+    issues.push(...refIssues);
+    if (issues.length) throw invalid(issues.join('; '));
     const mode = hasRefs ? 'r2va' : first && last ? 'i2va_first_last' : first ? 'i2va_first' : last ? 'i2va_last' : 't2va';
     const ratio = input.ratio ?? (mode === 't2va' ? undefined : 'adaptive');
     if (!ratio || (hasFrames && ratio !== 'adaptive')) throw invalid('Select an explicit t2va ratio or adaptive for first/last frames');
@@ -189,7 +197,11 @@ export class MiniMaxHttp {
   image(input: Json) {
     const parsed = imageRequestSchema.parse(input);
     const references = parsed.reference_image ? [parsed.reference_image].flat() : [];
-    if (!references.length) return this.request('/v1/images/generations', parsed, this.config.image.timeoutMs);
+    if (!references.length) {
+      // Official H3 Image text-to-image runs with prompt expansion disabled unless explicitly enabled.
+      return this.request('/v1/images/generations', { ...parsed, disable_prompt_enhanced: parsed.disable_prompt_enhanced ?? true }, this.config.image.timeoutMs);
+    }
+    // Cloud image edits always expand prompts; the switch is not sent.
     const { disable_prompt_enhanced: _enhancement, ...edit } = parsed;
     return this.request('/v1/images/edits', { ...edit, reference_image: references }, this.config.image.timeoutMs);
   }
@@ -199,24 +211,46 @@ export class MiniMaxHttp {
   }
 
   speech(input: Json) {
-    return this.request('/v1/t2a_v2', {
+    const subtitleEnable = typeof input.subtitle_enable === 'boolean' ? input.subtitle_enable : this.config.speech.subtitleEnable;
+    const subtitleType = typeof input.subtitle_type === 'string' ? input.subtitle_type : this.config.speech.subtitleType;
+    const payload: Json = {
       model: this.config.speech.defaultModel,
       stream: false,
       output_format: 'hex',
       ...input,
-      subtitle_enable: true,
-      subtitle_type: 'word',
-    });
+      subtitle_enable: subtitleEnable,
+    };
+    if (subtitleEnable) payload.subtitle_type = subtitleType;
+    else delete payload.subtitle_type;
+    return this.request('/v1/t2a_v2', payload);
   }
 
   music(input: Json) {
-    return this.request('/v1/music_generation', {
+    const instrumental = typeof input.is_instrumental === 'boolean' ? input.is_instrumental : this.config.music.isInstrumental;
+    const overrides = input.audio_setting && typeof input.audio_setting === 'object' && !Array.isArray(input.audio_setting)
+      ? input.audio_setting as Json : {};
+    const payload: Json = {
       model: this.config.music.model,
       output_format: 'hex',
       ...input,
-      is_instrumental: true,
-      audio_setting: { sample_rate: 44100, bitrate: 256000, format: 'wav' },
+      is_instrumental: instrumental,
+      audio_setting: {
+        sample_rate: this.config.music.sampleRate,
+        bitrate: 256000,
+        format: 'wav',
+        ...overrides,
+      },
+    };
+    // Official default is false; this workflow defaults to instrumental and always sends the effective flag.
+    if (instrumental) delete payload.lyrics;
+    const issues = musicRequestIssues({
+      model: typeof payload.model === 'string' ? payload.model : undefined,
+      prompt: typeof payload.prompt === 'string' ? payload.prompt : undefined,
+      lyrics: typeof payload.lyrics === 'string' ? payload.lyrics : undefined,
+      instrumental,
     });
+    if (issues.length) throw new WorkflowError('INVALID_MUSIC_REQUEST', issues.join('; '));
+    return this.request('/v1/music_generation', payload);
   }
 
   async asr(path: string) {

@@ -6,6 +6,7 @@ import {
   h3ModelSchema,
   h3RatioSchema,
   h3ResolutionSchema,
+  R2VA_REF_LIMITS,
   validateVideoSpec,
   type H3Model,
   type Script,
@@ -14,7 +15,7 @@ import {
 import type { Project } from '../schemas/project.js';
 import { sourceBriefMetadataSchema, type SourceBriefMetadata } from '../schemas/ledger.js';
 import { SOURCE_BRIEF_METADATA_RELATIVE } from './dirty-check.js';
-import { speechPlan } from '../guards/narration.js';
+import { speechPauseSeconds, speechPlan, speechReadingText, stripSpeechMarkers } from '../guards/narration.js';
 import { isInsideProject, readJson, sha256, WorkflowError } from '../storage/fs-store.js';
 
 export const PLAN_AUDIT_RELATIVE = 'ledger/plan-audit.json';
@@ -190,9 +191,13 @@ function checkShotH3(shot: Shot, context: Context, path: string, record: AuditRe
   let speechEstimate = shot.timing.speech_sec ?? 0;
   let dialogueChars = 0;
   for (const beat of shot.beats) {
-    const lines = beat.dialogue.map(line => line.text);
-    dialogueChars += lines.reduce((sum, line) => sum + [...line].length, 0);
-    speechEstimate = Math.max(speechEstimate, lines.reduce((sum, line) => sum + countSpeech(line), 0));
+    // Estimate from the reading text: strip pause/tone markers for rate, then add explicit pause seconds.
+    const lines = beat.dialogue.map(line => {
+      const reading = speechReadingText(line);
+      return { clean: stripSpeechMarkers(reading), pause: speechPauseSeconds(reading) };
+    });
+    dialogueChars += lines.reduce((sum, line) => sum + [...line.clean].length, 0);
+    speechEstimate = Math.max(speechEstimate, lines.reduce((sum, line) => sum + countSpeech(line.clean) + line.pause, 0));
   }
   if (speechEstimate + pause > shot.timing.duration_sec + 0.5) {
     warn({ severity: 'warning', code: 'PLAN_AUDIT_SPEECH_OVERFLOW', message: `Speech/pauses need ~${(speechEstimate + pause).toFixed(1)}s inside a ${shot.timing.duration_sec}s shot`, path: `${path}.timing` });
@@ -200,6 +205,17 @@ function checkShotH3(shot: Shot, context: Context, path: string, record: AuditRe
   const speakingSec = shot.timing.speech_sec && dialogueChars ? shot.timing.speech_sec : shot.timing.duration_sec;
   if (dialogueChars > 0 && dialogueChars / speakingSec >= 8) {
     warn({ severity: 'warning', code: 'PLAN_AUDIT_SPEECH_RATE_TOO_HIGH', message: `${dialogueChars} dialogue chars over ${speakingSec}s (${(dialogueChars / speakingSec).toFixed(1)}/s) risks rushed delivery`, path: `${path}.beats` });
+  }
+  // h3-storyboard (docs/h3-storyboard-guide.md): dense expression beats get averaged out, and a post-speech beat
+  // inside the same native-speech clip makes lip movement fill the frame. Warnings only — they never reject a plan.
+  if (shot.beats.length > 3) {
+    warn({ severity: 'warning', code: 'PLAN_AUDIT_BEAT_DENSITY', message: `H3 shot has ${shot.beats.length} beats; more than 3 expression beats in one clip are usually averaged out — split the shot, keep one main beat, or use larger body actions`, path: `${path}.beats` });
+  }
+  let lastDialogueBeat = -1;
+  shot.beats.forEach((beat, index) => { if (beat.dialogue.length > 0) lastDialogueBeat = index; });
+  if (shot.audio.mode === 'native_speech' && lastDialogueBeat >= 0 && lastDialogueBeat < shot.beats.length - 1) {
+    const trailing = shot.beats.slice(lastDialogueBeat + 1).map(beat => beat.beat_id).join(', ');
+    warn({ severity: 'warning', code: 'PLAN_AUDIT_SPEECH_BEAT_CONFLICT', message: `Dialogue ends at ${shot.beats[lastDialogueBeat]!.beat_id} but beat(s) ${trailing} follow in the same clip; move post-speech beats to the next shot`, path: `${path}.beats.${lastDialogueBeat + 1}` });
   }
 }
 
@@ -245,6 +261,10 @@ function checkTiming(context: Context, record: AuditRecorder, warn: AuditRecorde
       previousEnd = Math.max(previousEnd, start, beat.end_sec ?? start);
       if (previousEnd > shot.timing.duration_sec + 1e-9) {
         record({ severity: 'error', code: 'PLAN_AUDIT_BEAT_EXCEEDS_SHOT', message: `Beat ${beat.beat_id} ends at ${previousEnd}s beyond the ${shot.timing.duration_sec}s shot`, path: `${path}.beats.${beatIndex}` });
+      }
+      // Script-craft nudge (docs/script-craft-guide.md): a beat that starts and ends in the same state shows no change.
+      if (shot.engine === 'h3_video' && beat.start_state && beat.end_state && stripWhitespace(beat.start_state) === stripWhitespace(beat.end_state)) {
+        warn({ severity: 'warning', code: 'PLAN_AUDIT_BEAT_STATIC_STATE', message: `Beat ${beat.beat_id} repeats the same start_state and end_state; describe the visible change or keep only one`, path: `${path}.beats.${beatIndex}` });
       }
     });
   });
@@ -319,6 +339,7 @@ function checkAnchors(context: Context, record: AuditRecorder, warn: AuditRecord
       record({ severity: 'error', code: 'PLAN_AUDIT_MODE_CONFLICT', message: `r2va_refs are not allowed in ${route.mode}`, path: `${path}.video_route.r2va_refs` });
     }
     if (route.mode === 'r2va' && refs) {
+      const extensionClip = shot.continuity.mode === 'video_extend' ? 1 : 0;
       const media: [keyof typeof refs, number, number, number][] = [
         ['reference_image', 9, 1, Infinity],
         ['reference_video', 3, 2, 15],
@@ -326,8 +347,12 @@ function checkAnchors(context: Context, record: AuditRecorder, warn: AuditRecord
       ];
       for (const [key, cap, perMin, totalMax] of media) {
         const values = refs[key];
-        if (values.length > cap) {
-          record({ severity: 'error', code: 'PLAN_AUDIT_R2VA_CAPACITY', message: `${key} has ${values.length} entries; max ${cap}`, path: `${path}.video_route.r2va_refs.${key}` });
+        const effectiveCount = values.length + (key === 'reference_video' ? extensionClip : 0);
+        if (effectiveCount > cap) {
+          const detail = key === 'reference_video' && extensionClip
+            ? `${key} has ${values.length} entries plus ${extensionClip} extension clip; max ${cap}`
+            : `${key} has ${values.length} entries; max ${cap}`;
+          record({ severity: 'error', code: 'PLAN_AUDIT_R2VA_CAPACITY', message: detail, path: `${path}.video_route.r2va_refs.${key}` });
         }
         let total = 0;
         let unknown = 0;
@@ -347,6 +372,14 @@ function checkAnchors(context: Context, record: AuditRecorder, warn: AuditRecord
         } else if (totalMax !== Infinity && unknown > 0) {
           warn({ severity: 'warning', code: 'PLAN_AUDIT_R2VA_DURATION_UNVERIFIED', message: `${key} entries without duration_sec cannot be probed at plan time; total must stay ≤ ${totalMax}s`, path: `${path}.video_route.r2va_refs.${key}` });
         }
+      }
+      const totalRefs = refs.reference_image.length + refs.reference_video.length + refs.reference_audio.length + extensionClip;
+      if (totalRefs > R2VA_REF_LIMITS.total) {
+        record({ severity: 'error', code: 'PLAN_AUDIT_R2VA_TOTAL_COUNT', message: `r2va references total ${totalRefs}${extensionClip ? ' including 1 extension clip' : ''}; max ${R2VA_REF_LIMITS.total}`, path: `${path}.video_route.r2va_refs` });
+      }
+      const visualRefs = refs.reference_image.length + refs.reference_video.length + extensionClip;
+      if (refs.reference_audio.length > 0 && visualRefs === 0) {
+        record({ severity: 'error', code: 'PLAN_AUDIT_R2VA_AUDIO_NEEDS_VISUAL', message: 'reference_audio must be paired with at least one reference_image or reference_video', path: `${path}.video_route.r2va_refs.reference_audio` });
       }
       for (const frame of [['first_frame', route.first_frame], ['last_frame', route.last_frame]] as const) {
         if (frame[1] && entities.has(frame[1])) {
@@ -436,6 +469,7 @@ function checkBoundaries(context: Context, record: AuditRecorder) {
       beat.dialogue.forEach((line, lineIndex) => scan(line.text, dialogueTerms, 'PLAN_AUDIT_FORBIDDEN_TERM_IN_DIALOGUE', `${beatPath}.dialogue.${lineIndex}.text`));
     });
     scan(shot.title, globalTerms, 'PLAN_AUDIT_FORBIDDEN_TERM', `${path}.title`);
+    scan(shot.dramatic_intent, globalTerms, 'PLAN_AUDIT_FORBIDDEN_TERM', `${path}.dramatic_intent`);
   });
 
   const requireShot = (shotId: string, beatId: string | undefined, path: string) => {
@@ -446,8 +480,12 @@ function checkBoundaries(context: Context, record: AuditRecorder) {
     return shot;
   };
   script.post_production.audio_tracks.forEach((track, trackIndex) => {
-    scan(track.description, terms('post_production'), 'PLAN_AUDIT_FORBIDDEN_TERM_IN_OVERLAY', `post_production.audio_tracks.${trackIndex}.description`);
-    track.cues.forEach((cue, cueIndex) => requireShot(cue.shot_id, cue.beat_id, `post_production.audio_tracks.${trackIndex}.cues.${cueIndex}`));
+    const trackPath = `post_production.audio_tracks.${trackIndex}`;
+    const postTerms = terms('post_production');
+    scan(track.description, postTerms, 'PLAN_AUDIT_FORBIDDEN_TERM_IN_OVERLAY', `${trackPath}.description`);
+    if (track.caption) scan(track.caption, postTerms, 'PLAN_AUDIT_FORBIDDEN_TERM_IN_OVERLAY', `${trackPath}.caption`);
+    if (track.lyrics) scan(track.lyrics, postTerms, 'PLAN_AUDIT_FORBIDDEN_TERM_IN_OVERLAY', `${trackPath}.lyrics`);
+    track.cues.forEach((cue, cueIndex) => requireShot(cue.shot_id, cue.beat_id, `${trackPath}.cues.${cueIndex}`));
   });
   script.post_production.overlays.forEach((overlay, index) => {
     const path = `post_production.overlays.${index}`;

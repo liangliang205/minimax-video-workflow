@@ -47,6 +47,11 @@ function findNode(graph, type) {
   return nodes[0];
 }
 
+function hasCaptionSections(text) {
+  return ['Global Metadata', 'Vocal Details', 'Arrangement'].every(label =>
+    new RegExp('(?:^|\\r?\\n)\\s*(?:#{1,6}\\s*)?' + label.replace(/\s+/gu, '\\s+') + '\\b', 'u').test(text));
+}
+
 async function renderWithServer(server, values, workflow, output, description) {
   const graph = JSON.parse(await readFile(workflow, 'utf8'));
   const [, textEncoder] = findNode(graph, 'MiniMaxMusic3TextEncode');
@@ -55,9 +60,12 @@ async function renderWithServer(server, values, workflow, output, description) {
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('--duration must be positive seconds');
   const maxDuration = Math.min(300, Math.max(0.04, duration));
   textEncoder.inputs.max_duration = maxDuration;
-  textEncoder.inputs.caption = [
+  const instrumental = !values.lyrics || values.lyrics.trim() === '[Instrumental]';
+  textEncoder.inputs.caption = hasCaptionSections(description) ? description : [
     'Global Metadata: Music for a video soundtrack. ' + description,
-    'Vocal Details: Entirely instrumental. No vocals, spoken words, humming, or vocal samples.',
+    instrumental
+      ? 'Vocal Details: Entirely instrumental. No vocals, spoken words, humming, or vocal samples.'
+      : 'Vocal Details: Sung lead vocal following the provided lyrics; section tags mark the song structure.',
     'Arrangement: Keep room for narration, with an unobtrusive lead and a smooth opening and ending.',
   ].join('\n\n');
   if (values.lyrics) textEncoder.inputs.lyrics = values.lyrics;

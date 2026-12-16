@@ -1,10 +1,13 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { extname, relative, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, copyFileSync } from 'node:fs';
+import { dirname, extname, relative, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { zodJson } from '../schemas/json-schema.js';
 import { projectSchema } from '../schemas/project.js';
-import { H3_MODEL_MATRIX, imageRequestSchema, validateVideoSpec, type Script, type Shot } from '../schemas/script.js';
+import {
+  H3_MODEL_MATRIX, h3PromptSections, imageRequestSchema, IMAGE_MAX_AREA_PX, IMAGE_MAX_REFERENCE_IMAGES, IMAGE_RECOMMENDED_AREA_PX,
+  R2VA_REF_LIMITS, validateVideoSpec, type Script, type Shot,
+} from '../schemas/script.js';
 import type { Providers } from '../schemas/providers.js';
 import { renderHtml, renderMarkdown } from '../init-stage/doc-renderer.js';
 import { gitCommit } from '../storage/git.js';
@@ -19,40 +22,109 @@ import { validatePrompt } from '../guards/prompt-gate.js';
 import { HybridProvider } from '../minimax/hybrid-provider.js';
 import { MediaTools } from './media.js';
 import { ProjectStore } from './project-store.js';
+import { fileSha256 } from '../minimax/http-client.js';
 import {
   decisionSchema, humanStages, submitSchemas, workerSet,
-  type Decision, type Stage, type TicketStage, type WorkerStage, type WorkflowState, type ShotRuntime,
+  type UpscaleRecord, type ArtifactRecord, type Decision, type InterpolationTarget, type Stage, type TicketStage, type WorkerStage, type WorkflowState, type ShotRuntime,
 } from './workflow-state.js';
 import {
-  generateImage, pollVideo, prepareReview, regenerateVideo, renderCode, renderResolution, shotAssetId, shotResolution, shotVideoModel, shotVideoRatio, submitVideo, videoPromptFrames, type WorkerContext,
+  adoptShot, advance, approveShot, autoAdvance, invalidateMasterDerived, invalidateShotDerived, pendingMasterInterpolation,
+  pendingShotInterpolationIds, pendingUpscale, postShotStage, pushPrevious, runtimeFor, shotInterpolationSatisfied, startShot, styleKey,
+} from './stage-flow.js';
+import {
+  generateImage, pollVideo, prepareReview, recordCodeFailure, regenerateVideo, renderCode, renderResolution, shotAssetId, shotResolution, shotVideoModel, shotVideoRatio, submitVideo, videoPromptFrames, type WorkerContext,
 } from './video-workers.js';
 import { alignSubtitles, buildDialogue, buildMusic } from './audio-workers.js';
-import { hostWork, importHostWork } from './host-work.js';
+import { hostWork, importHostWork, musicGuide } from './host-work.js';
+import {
+  diffScriptVersions, ensurePublishedRelease, getScriptVersion, latestReleaseSummary, listScriptVersions,
+  RELEASE_LOG, serializeReleaseRecords,
+} from './script-history.js';
+import { applyScriptRestore, buildRestorePreview, type RestoreApplyInput, type RestoreInput } from './script-restore.js';
+import { discardReviewFrames } from './review-frames.js';
+
+/** Storyboard rules adapted from h3-storyboard (docs/h3-storyboard-guide.md); sized to this repo's 4–15s cloud H3 shots. */
+const storyboardGuide = {
+  goalFirst: '先确定这一镜要让观众感受到什么，再定机位、景别、人物位置、前景和视线方向，最后写表演、光、对白与道具。',
+  beatBudget: '每个 H3 镜头聚焦 1 个主节拍，最多 3 个表情/动作节拍；更多节拍会被平均抹平，应拆镜、只留主节拍，或改用大肢体动作（武打等大动作可容纳更多拍）。',
+  dialogue: '对白受语速约束（中文约每秒 4–5 字）。原生对白镜头不要在镜内追加「说完之后」的拍子，嘴型会占满整镜；把停顿和反应留给下一镜或剪接。',
+  silentAction: '沉默角色用呼吸、眨眼、重心变化等可拍动作；不写「什么都不变 / 完全静止」，静止物件用正面状态描述。',
+  framing: '表情节拍需要脸占画面约 1/3 以上；远景用画面左右位置、剪影、服装品类或可数特征识别，不承载身份和表情。',
+  physics: 'H3 不擅长碰撞接触因果与液体体积：拍结果不拍碰撞瞬间；动作以执行部位为主语并写明接触或距离恒定；尺寸用裁切关系或画面内参照物，不写带单位距离。',
+  continuity: '跨镜每镜独立生成：逐字重述 6–8 个具体外观特征；共用描述只写每镜都成立的可见内容，不写本镜不入镜的物件，避免幻影物件。',
+  reference: '人数、站位与环境强度优先由参考图或场景板决定；多张人物图需写清人数和同一角色关系，空场景文字只改高度与氛围。',
+  verification: '完整视频才能判断动作，静帧只看构图与姿势；H3 成片末段约 1.2–1.7 秒易崩解，剪接时预留约 1.5 秒余量。',
+};
+
+/** Script craft rules from the screenwriting-skills research (docs/script-craft-guide.md); content only, never shot parameters. */
+const scriptGuide = {
+  premise: '一句话写清：谁、眼下要做什么、失败会失去什么；先说出他做了与没做两个版本的结局，再写场景。',
+  sceneChange: '每场用一个可表演、可被镜头和声音捕捉的变化开场和收场：谁改变了什么决定、关系或筹码。只靠解释心情或剧情的是大纲不是场景；拍不出来的信息留给字幕或删掉。',
+  conflict: '冲突双方都要有理由，下一步行动互相妨碍（我要留下 / 他要走）；不必硬塞反派或反转。',
+  dialogue: '写每句台词前先问「他希望通过这句话让对方做什么」；把直接解释心情、重复已交代信息的句子换成试探、回避、讨价还价或不说话的动作。遮住角色名，读者仍应能分辨谁在说话。',
+  infoReveal: '决定观众何时知道哪件事：同一句台词可以开场给线索特写，也可以第三镜才揭晓；转折要提前埋可见线索，不靠巧合、突然降智或临时证据。',
+  hookPromise: '开头抛出的问题或承诺必须在结尾兑现；结尾回到开头并回答它。',
+  authorIntent: '保留作者意图与已确认事实：固定事实、关键台词、结局和逐字原稿（source.canonical_text 配合 verbatim_coverage，逐镜 source_excerpt）不改；需要改写时单列改动理由与可能失去的信息，作者版与建议版分开保留。',
+  shotHandoff: '定稿后再转分镜：可区分对白、动作、画外音、音效与画面文字；人物和道具交给 anchors.entities；本镜要让观众看懂什么写进 shots[].dramatic_intent（只供导演与审稿，不直接写入 H3 Prompt）；H3 节拍的 start_state / action / end_state 必须写出可见变化。',
+  soundAndTime: '决定声音与时长：原生对白保留对手反应，画外音用 speech_text 试读后回填 timing.speech_sec，动作与停顿各留时间；画面文字与字幕交给 HyperFrames 或 post_production，由后期叠加。',
+  genres: '题材路由：有设定没戏→先补冲突（双方下一步互相妨碍且各有理由）；大纲完整但正文像简介→每场补一个可表演的关键变化；人物直说心情或解释剧情→改写台词；节奏拖、删一场不影响后文→删场并收窄进场已知信息；连载重复→先固定人物与规则；知识口播像读文章→开头可回答的问题、中段证据、结尾给可做的判断；产品片功能罗列→用户困境、真实操作、可验证结果（效果必须有依据）。',
+  review: '审稿顺序：遮住角色名读台词→静音看动作→检查结尾是否兑现开头承诺；每条意见交出原句、问题、最小修改和可能损失的效果，审读意见与结构检查分别记录，未经确认不替作者大改。',
+  boundaries: '本指南只管剧本与分镜内容，不添加镜头参数，也不提前生成视频；不预测播放量、完播率；平台与投放合规风险需另行核验。',
+};
+
+/** Prompt-writing rules for video_prompt tickets (same source; adapted to this repo's prompt sections and modes). */
+const promptCraft = {
+  cameraStatic: '固定机位只写一句 static, on a tripod, with no camera movement whatsoever；不要堆叠多条否定运镜句。',
+  noNegation: '不写「什么都不变」「完全静止」；静止物件用正面状态描述。',
+  dialogue: '对白用原语言原样写入提示词；避免 continuing、And 开头等续接暗示，避免「只讲一次」式的元说明，台词外不要写 say/sentence/word/line 之类的评论，也不要追加说完后的动作拍子。',
+  actionSubject: '动作以执行部位当主语（如 hand reaches for the cup），写清接触或恒定距离；拍结果不拍碰撞瞬间与液体体积。',
+  scale: '尺寸用裁切关系或画面内参照物表达，不写分数或带单位距离。',
+  faceAndDistance: '表情节拍让脸占画面约 1/3 以上；远景用画面位置、剪影、服装品类与可数特征保持人物一致，不写远景表情。',
+  continuity: '逐字重述 6–8 个具体外观特征；只写本镜可见的物件名称，避免幻影物件。',
+  referenceGrounding: '人数、站位与环境强度服从参考图或场景板；多张同一角色图需声明为同一人，多张脸对应多人时写明人数；Ref2VA 的参考职责与 retention_analysis 对齐。',
+  pacing: '镜内节拍不超过 3 个表情拍，大肢体动作可更多；对白镜头不追加说完后的拍子。',
+};
+
+const TAIL_MARGIN_SEC = 1.5;
+const STYLE_SPEC_VERSION = 1;
+
+/** HyperFrames authoring rules from the HyperFrames skills research (docs/hyperframes-authoring-guide.md). */
+const hyperframesGuide = {
+  deterministicSeek: 'HyperFrames 逐帧 seek：直接跳到 t 与从 0 播到 t 必须看到同一帧，动画只能是时间的函数；不能用 requestAnimationFrame 循环或定时器当时钟。',
+  timeline: 'GSAP 用 paused 时间线，tween 写绝对秒，起始态用 fromTo；构建完成后再注册 window.__timelines["<data-composition-id>"] = tl（异步构建则在回调末尾注册）；布局只测一次，不放进 onUpdate；只做有限重复；场景时间线不能操作其他文件里的元素。',
+  runtimes: 'CSS @keyframes 用有限循环 + animation-fill-mode: both + data-start；WAAPI 用 fill: "both" 后 pause() 并以 delay 定位；Lottie/dotLottie autoplay: false 且显式 loop 并推入 window.__hfLottie；anime.js v4 推入 window.__hfAnime；Canvas/p5/Three.js/WebGPU 监听 hf-seek，用 e.detail.time 计算当帧状态、e.detail.waitUntil(promise) 登记异步、根节点设 data-duration，随机数用固定种子 PRNG。',
+  charts: '图表与地图由 GSAP tween 的 onUpdate 驱动，禁用图表库自带时钟；核对起点、中点与最终数值。',
+  typography: '只有官方打包字体能按名解析；其余字体把文件放进 assets/fonts/ 并写 @font-face（src: url(assets/fonts/x.woff2)），否则 lint 报 font_family_without_font_face；只用 local() 会告警且云端渲染无字体。长标题、数字和中英文混排都要截帧检查换行与缺字。',
+  safeArea: '内容留在 90% 动作安全区，字幕和关键文字留在 80% 标题安全区（横幅字幕距底 80–120px；9:16 字幕底边距底至少 672px）；不要画安全辅助线。',
+  audio: '每个音频元素单独 id；字幕跟随最终配音/混音；素材用工程内相对路径，缺失会导致无声或渲染失败。',
+  registry: '先用英文需求查 npx hyperframes catalog --query "<English>" --json（可加 --type block|component 或 --tag），再 npx hyperframes add <name> --json 取源码与挂载片段；Block 挂 data-composition-src + 匹配的 data-composition-id + data-start + data-duration，Component 复制进场景并保留原 id 前缀；变量用 data-variable-values 或 add --vars；节拍用 npx hyperframes beats --json；--on-device 需约 33MB 下载，须先征得用户同意。',
+  motion: '画面拆成背景、可独立运动的前景和文字/数据层，避免整张海报只做推拉；节拍以实际音乐/配音为准，不硬套 120BPM 或 60fps；同一主体连接前后镜，不每镜更换转场。',
+  selfCheck: '写完后跑 npx hyperframes lint，提交前跑 npx hyperframes check --json：browserSkipped: true 或 0 采样表示没有检查到，不能当作通过；修复全部 error，必要时 --snapshots 或 snapshot --at/--range 抽帧。3 秒以上无可见变化会报 sweep_static；文字对比度 4.5:1（大字 3:1）。本机没有 CLI 时说明未运行 check，并按本指南静态核对。',
+  boundary: '数字、品牌字标、中文排版、UI 操作、图表和字幕留在代码镜头；人物、真实场景和实拍感素材交给 H3。不要套用 H3 视频提示词规则。',
+};
+
+/** Master-composition specifics layered on top of hyperframesGuide. */
+const masterGuide = {
+  timelineRule: '按 context.timeline 的镜头顺序、offset 与各自的 [in, out] 摆放素材，总时长等于各段 out - in 之和；时间计算方式与单镜一致。',
+  audioRule: '音频取 context.audio（混音轨、字幕等）；每个音频元素单独 id，字幕时间跟随最终音轨；不要自行改响度，母版渲染后由 FFmpeg 按 post_production.master.loudness_target_lufs（默认 -14 LUFS）归一化。',
+  overlayRule: '标题、角标、免责声明等浮层和转场来自 context.postProduction；关键文字留在 80% 标题安全区，字幕不盖住人物主体。',
+};
 
 const aims: Record<TicketStage, string> = {
   host_media: '使用 MiniMax Code 已授权的宿主工具，或提交本地现成素材。完成后将文件登记到当前工单。',
-  script_author: '按创意简报编写可通过五维核对的唯一剧本。全片旁白使用同一个 TTS 音色，角色对白单独标记。',
-  script_sync: '将导演意见回写剧本并递增版本。',
-  script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。',
-  references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。',
-  video_prompt: '按照分镜验收条件编写 H3 提示词；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
-  code_video_author: '在指定目录编写独立 HyperFrames 镜头。',
-  shot_review: '观看完整视频与关键帧，逐项核对验收条件。',
-  master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑。',
+  script_author: '按创意简报编写可通过五维核对的唯一剧本。剧本内容遵守 context.scriptGuide：一句话前提、每场可表演的改变、双方有理由的冲突、遮名仍可分辨的台词、信息揭晓时机与结尾兑现；保留作者已确认事实与逐字原稿，本镜意图写入 shots[].dramatic_intent。全片旁白使用同一个 TTS 音色，角色对白单独标记。分镜遵守 context.storyboardGuide：先定观众感受再定机位，单镜聚焦 1 个主节拍（最多 3 个），原生对白镜头不追加说完后的拍子。配乐遵守 context.musicGuide：bgm 轨可用 caption/lyrics/is_instrumental，非纯音乐必须写 lyrics，演唱要求写进 caption，不要把 Speech 停顿/语气标签写进歌词。',
+  script_sync: '将导演意见回写剧本并递增版本。内容修改遵守 context.scriptGuide，保留未涉及的原意与已完成事实，单列改动理由；分镜修改遵守 context.storyboardGuide。',
+  script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。内容修改遵守 context.scriptGuide；分镜修改遵守 context.storyboardGuide。',
+  references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。图像用英文描述最终整张画面并保留画内原文，参考图编辑按输入顺序使用 <Picture N>（最多 16 张）。',
+  video_prompt: '按照分镜验收条件编写 H3 提示词：按官方结构字段组织（英文描述，保留原语言对白、歌词和画内文字）；遵守 context.promptCraft；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
+  code_video_author: '在指定目录编写独立 HyperFrames 镜头，遵守 context.hyperframesGuide：确定性 seek、中文字体与安全区、组件库检索，并在提交前自检（check/snapshot，或在无 CLI 时说明并静态核对）。',
+  shot_review: '观看完整视频与关键帧，逐项核对验收条件。完整视频判断动作，静帧只看构图与姿势；H3 镜头片尾约 1.5 秒易崩解，检查并收紧剪接区间（仅 H3 镜头 context 含 tailMarginSec）。',
+  master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑，遵守 context.hyperframesGuide、context.masterGuide 与 context.musicGuide（时间线对齐、音频独立 id、配乐旁白避让、浮层来自 postProduction，响度由渲染后 FFmpeg 处理）。',
 };
-
-const startShot = (shot: Shot): Stage => shot.engine === 'h3_video' ? 'video_prompt' : 'code_video_author';
-
-function runtimeFor(state: WorkflowState, id: string): ShotRuntime {
-  if (!Object.hasOwn(state.shots, id)) Object.defineProperty(state.shots, id, {
-    value: { attempt: 1 }, enumerable: true, writable: true, configurable: true,
-  });
-  return state.shots[id];
-}
 
 function snapshot(state: WorkflowState, script?: Script, blocked = false) {
   const pre = /^(script|references|images)/.test(state.stage);
-  const audio = ['vsr', 'interpolate', 'tts', 'bgm', 'asr'].includes(state.stage);
+  const audio = ['upscale_shot', 'vsr', 'interpolate', 'tts', 'bgm', 'asr'].includes(state.stage);
   const master = ['master_composition', 'master_render', 'upscale', 'interpolate_master'].includes(state.stage);
   const step = (title: string, stage: string, active: boolean, done: boolean, shotId?: string) => ({
     title, stage, status: active ? blocked ? 'blocked' : 'in_progress' : done ? 'done' : 'pending',
@@ -75,10 +147,13 @@ function checkpointReviewFiles(state: WorkflowState, shotId?: string) {
       return [directorScript];
     case 'references_checkpoint':
       return [directorScript, ...Object.entries(state.anchors).map(([id, localPath]) => ({ label: '定妆参考 ' + id, localPath }))];
-    case 'human_checkpoint': {
+    case 'human_checkpoint':
+    case 'style_checkpoint':
+    case 'code_qa_failed': {
       const shot = shotId ? state.shots[shotId] : undefined;
+      const label = state.stage === 'style_checkpoint' ? '风格确认镜头 ' : state.stage === 'code_qa_failed' ? '待检查镜头 ' : '待审镜头 ';
       return [
-        ...(shot?.file ? [{ label: '待审镜头 ' + shotId, localPath: shot.file }] : []),
+        ...(shot?.file ? [{ label: label + shotId, localPath: shot.file }] : []),
         ...(shot?.frames ?? []).map((localPath, index) => ({ label: '质检帧 ' + (index + 1), localPath })),
       ];
     }
@@ -113,82 +188,78 @@ function existingFile(store: ProjectStore, path: string, prefix?: string) {
   return file;
 }
 
-/** Stage after every shot is approved: pending explicit post-processors first, then audio. */
-function postShotStage(state: WorkflowState): Stage {
-  if (state.explicitRequests.vsrShots.some(id => !state.shots[id]?.vsr)) return 'vsr';
-  if (state.explicitRequests.interpolateShots.some(id => !state.shots[id]?.interpolated)) return 'interpolate';
-  return 'tts';
-}
-
-function advance(state: WorkflowState, script: Script) {
-  const next = script.shots[++state.index];
-  state.stage = next ? startShot(next) : postShotStage(state);
-}
-
-function approveShot(state: WorkflowState, script: Script, range: { in: number; out: number }) {
-  const shot = script.shots[state.index];
-  const runtime = runtimeFor(state, shot.shot_id);
-  if (!runtime.review?.videoReviewed || !runtime.review.framesReviewed || !runtime.probe) {
-    throw new WorkflowError('REVIEW_INCOMPLETE', 'Both video and frames need review');
+/** Resolve a unique project-relative artifact path and manifest asset id without overwriting history. */
+function uniqueArtifact(store: ProjectStore, baseRel: string, baseId: string) {
+  let rel = baseRel;
+  let id = baseId;
+  let n = 1;
+  const manifest = readManifest(store.root);
+  while (existsSync(store.path(rel)) || manifest.assets[id]) {
+    n++;
+    const ext = extname(baseRel);
+    rel = baseRel.slice(0, -ext.length) + '-' + n + ext;
+    id = baseId + '-' + n;
   }
-  if (!(range.in >= 0 && range.in < range.out && range.out <= runtime.probe.duration)) {
-    throw new WorkflowError('INVALID_TRIM', 'Require 0 <= in < out <= measured duration');
-  }
-  runtime.range = { in: range.in, out: range.out };
-  if (script.shots.slice(state.index + 1).some(next => next.continuity.mode === 'tail_frame' &&
-      next.continuity.from_shot_id === shot.shot_id)) state.stage = 'tail';
-  else advance(state, script);
-}
-
-function autoAdvance(state: WorkflowState, script?: Script) {
-  if (!state.autoApprove || !script) return;
-  if (state.stage === 'script_checkpoint') state.stage = 'references_author';
-  else if (state.stage === 'references_checkpoint') state.stage = startShot(script.shots[0]);
-  else if (state.stage === 'human_checkpoint') {
-    const candidate = runtimeFor(state, script.shots[state.index].shot_id);
-    if (candidate.review?.videoReviewed && candidate.review.framesReviewed && !candidate.review.issues.length) {
-      approveShot(state, script, { in: 0, out: candidate.probe!.duration });
-    }
-  }
+  return { rel, id };
 }
 
 export class Orchestrator {
   readonly provider: HybridProvider;
   readonly media: MediaTools;
+  private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(readonly config: Providers, dependencies: ConstructorParameters<typeof HybridProvider>[1] = {}) {
     this.provider = new HybridProvider(config.minimax, dependencies);
     this.media = new MediaTools(config.tools, dependencies.exec);
   }
 
-  async projectInit(root: string, rawProject: unknown, sourceBrief?: string, script?: unknown, mode?: WorkflowState['initMode']) {
-    const project = projectSchema.parse({
-      initMode: script === undefined ? 'm4_default' : 'external_script', ...(rawProject as object),
-      ...(mode === undefined ? {} : { initMode: mode }),
+  /** Serialize concurrent operations on the same project inside this process so duplicate requests reuse results. */
+  private enqueue<T>(root: string, operation: () => Promise<T> | T): Promise<T> {
+    const key = resolve(root);
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    const run = previous.then(operation, operation);
+    const settled = run.then(() => undefined, () => undefined);
+    this.queues.set(key, settled);
+    void settled.then(() => {
+      if (this.queues.get(key) === settled) this.queues.delete(key);
     });
-    if (script !== undefined && project.initMode !== 'external_script') {
-      throw new WorkflowError('SCRIPT_INIT_MODE_MISMATCH', 'Use external_script for an initial imported script');
-    }
-    const brief = sourceBrief ?? project.brief;
-    const state: WorkflowState = {
-      stage: script !== undefined ? 'script_checkpoint' : 'script_author',
-      initMode: project.initMode, index: 0, revision: 0, serial: 0, autoApprove: project.autoApprove,
-      ...(brief === undefined ? {} : { briefSha256: sha256(brief) }),
-      shots: {}, anchors: {}, voices: {}, imageQueue: [], audio: {},
-      explicitRequests: { vsrShots: [], upscale2k: false, interpolateShots: [], interpolateMaster: false, interpolateMultiplier: 2 },
-    };
-    const store = new ProjectStore(root, this.config);
-    store.init(project, state, brief, script);
-    if (script !== undefined && state.autoApprove) {
-      autoAdvance(state, store.script(state));
-      store.save(state, 'Record initial script checkpoint');
-    }
-    return this.status(root);
+    return run;
+  }
+
+  async projectInit(root: string, rawProject: unknown, sourceBrief?: string, script?: unknown, mode?: WorkflowState['initMode']) {
+    return this.enqueue(root, async () => {
+      const project = projectSchema.parse({
+        initMode: script === undefined ? 'm4_default' : 'external_script', ...(rawProject as object),
+        ...(mode === undefined ? {} : { initMode: mode }),
+      });
+      if (script !== undefined && project.initMode !== 'external_script') {
+        throw new WorkflowError('SCRIPT_INIT_MODE_MISMATCH', 'Use external_script for an initial imported script');
+      }
+      const brief = sourceBrief ?? project.brief;
+      const state: WorkflowState = {
+        stage: script !== undefined ? 'script_checkpoint' : 'script_author',
+        initMode: project.initMode, index: 0, revision: 0, serial: 0, autoApprove: project.autoApprove,
+        reviewPolicy: project.reviewPolicy ?? { codeVideo: 'style_once', aiVideo: 'per_shot' },
+        styleGroups: {}, interpolation: { shots: {} },
+        ...(brief === undefined ? {} : { briefSha256: sha256(brief) }),
+        shots: {}, anchors: {}, voices: {}, imageQueue: [], audio: {},
+        explicitRequests: { vsrShots: [], upscale2k: false, interpolateShots: [], interpolateMaster: false, interpolateMultiplier: 2 },
+      };
+      const store = new ProjectStore(root, this.config);
+      store.init(project, state, brief, script);
+      if (script !== undefined && state.autoApprove) {
+        autoAdvance(state, store.script(state));
+        store.save(state, 'Record initial script checkpoint');
+      }
+      return store.lock(() => this.describe(store, store.state()));
+    });
   }
 
   status(root: string) {
-    const store = new ProjectStore(root, this.config);
-    return store.lock(() => this.describe(store, store.state()));
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(() => this.describe(store, store.state()));
+    });
   }
 
   private describe(store: ProjectStore, state: WorkflowState) {
@@ -206,6 +277,15 @@ export class Orchestrator {
       generationMode: this.config.generationMode,
       assetCount: Object.keys(readManifest(store.root).assets).length,
       autoApprove: state.autoApprove, master: state.master, output: state.output, explicitRequests: state.explicitRequests,
+      reviewPolicy: state.reviewPolicy,
+      styleGroups: state.styleGroups ?? {},
+      interpolation: state.interpolation ?? { shots: {} },
+      upscale: state.upscale ?? null,
+      aiShotIds: script?.shots.filter(s => s.engine === 'h3_video').map(s => s.shot_id) ?? [],
+      shotUpscales: state.shotUpscales ?? {},
+      restoredFrom: state.restoredFrom ?? null,
+      pendingRestoreConfirmation: state.pendingRestoreConfirmation ?? null,
+      publishedRelease: latestReleaseSummary(store, state),
     };
   }
 
@@ -215,9 +295,28 @@ export class Orchestrator {
     const runtime = shot && state.shots[shot.shot_id];
     const project = store.project();
     const context: Record<string, unknown> = { scriptRevision: state.revision };
-    if (stage.startsWith('script')) Object.assign(context, { project, brief: store.brief(state), script, feedback: state.feedback });
+    if (stage.startsWith('script')) Object.assign(context, {
+      project, brief: store.brief(state), script, feedback: state.feedback, storyboardGuide, musicGuide, scriptGuide,
+      restore: state.pendingRestoreConfirmation ?? null,
+      restoredFrom: state.restoredFrom ?? null,
+      restoreRule: state.pendingRestoreConfirmation
+        ? '当前剧本由历史版本恢复而来，必须由导演明确确认（approve_script）后才能继续制作；不得自动确认或跳过。'
+        : undefined,
+    });
     if (edit) Object.assign(context, { diff: edit.diff, markdown: edit.markdown, currentSha256: edit.sha256 });
-    if (stage === 'references_author') Object.assign(context, { anchors: script?.anchors, styleBible: script?.global.style_bible });
+    if (stage === 'references_author') Object.assign(context, {
+      anchors: script?.anchors, styleBible: script?.global.style_bible,
+      imageGuide: {
+        languageRule: '用英文描述最终整张画面；画中文字保留原语言。',
+        referenceLabels: '参考图编辑按输入顺序使用 <Picture 1>、<Picture 2>…，最多 ' + IMAGE_MAX_REFERENCE_IMAGES + ' 张。',
+        editRule: '分别说明每张图贡献的内容、要修改的区域和必须保留的细节。',
+        maxReferenceImages: IMAGE_MAX_REFERENCE_IMAGES,
+        recommendedAreaPx: IMAGE_RECOMMENDED_AREA_PX,
+        maxAreaPx: IMAGE_MAX_AREA_PX,
+        aspectRatioRange: '1:3..3:1',
+        promptEnhancement: '平台文生图默认关闭扩写（disable_prompt_enhanced: true），云端编辑恒开启扩写；记录返回的扩写文本并检查 failed_count/failures。',
+      },
+    });
     if (shot && ['video_prompt', 'code_video_author', 'shot_review'].includes(stage)) {
       const model = shotVideoModel(shot, project, this.config);
       const chosen = shot.engine === 'h3_video' ? shotResolution(shot, runtime, project) : undefined;
@@ -232,11 +331,22 @@ export class Orchestrator {
         if (stage === 'video_prompt') Object.assign(context, {
           allowedResolutions: H3_MODEL_MATRIX[model].resolutions,
           resolutionRequired: chosen === undefined,
+          promptStructure: [...h3PromptSections(shot.video_route!.mode)],
+          promptLanguageRule: '画面与声音描述用英文撰写；对白、歌词和画内文字保留原语言原样。',
+          promptStructureNote: '这些分节名属于提示词内部结构，不是 API 参数，不要逐项作为请求字段提交。',
+          promptCraft,
+          ...(shot.video_route!.mode === 'r2va' ? { r2vaReferenceLimit: { ...R2VA_REF_LIMITS, audioRequiresImageOrVideo: true } } : {}),
         });
       }
-      if (stage === 'code_video_author') context.directory = 'shots/' + shot.shot_id + '/code/';
+      if (stage === 'code_video_author') Object.assign(context, {
+        directory: 'shots/' + shot.shot_id + '/code/', hyperframesGuide, reviewPolicy: state.reviewPolicy,
+        codeFeedback: runtime?.codeFeedback, codeFailures: runtime?.codeFailures ?? [], feedback: state.feedback,
+        styleKey: script ? styleKey(script) : undefined,
+        styleApproved: script ? Boolean(state.styleGroups?.[styleKey(script)]) : false,
+      });
       if (stage === 'shot_review') Object.assign(context, {
         video: runtime?.videoRef, localVideo: runtime?.file, frames: runtime?.frames, probe: runtime?.probe,
+        ...(shot.engine === 'h3_video' ? { tailMarginSec: TAIL_MARGIN_SEC } : {}),
       });
       if (stage === 'shot_review' && runtime?.file) Object.assign(context, {
         reviewSource: runtime.videoRef ? 'minimax_file' : 'local',
@@ -247,6 +357,7 @@ export class Orchestrator {
     if (stage === 'master_composition' && script) Object.assign(context, {
       entryHtml: 'composition/master.html', timeline: this.timeline(state, script), audio: state.audio, postProduction: script.post_production,
       aspectRatio: project.aspectRatio, resolution: project.resolution ?? this.config.minimax.video.defaultResolution,
+      hyperframesGuide, masterGuide, musicGuide,
     });
     return {
       ticketId: ticketId(state, stage, edit?.sha256), role: stage, aim: aims[stage],
@@ -265,10 +376,15 @@ export class Orchestrator {
     const status = this.describe(store, state);
     if (status.unknownJobs.length) return { code: 'UNKNOWN_JOB_LOCKED', ...status };
     if (state.stage === 'script_author' && state.initMode === 'external_script') return { code: 'EXTERNAL_SCRIPT_REQUIRED', ...status };
-    if (humanStages.has(state.stage)) return {
-      code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status,
-      review: script ? state.shots[script.shots[state.index]?.shot_id]?.review : undefined,
-    };
+    if (humanStages.has(state.stage)) {
+      const runtime = script?.shots[state.index] ? state.shots[script.shots[state.index].shot_id] : undefined;
+      return {
+        code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status,
+        review: runtime?.review,
+        ...(state.stage === 'code_qa_failed' ? { codeFailures: runtime?.codeFailures ?? [], codeFeedback: runtime?.codeFeedback } : {}),
+        ...(state.stage === 'style_checkpoint' ? { style: { key: runtime?.styleKey ?? (script ? styleKey(script) : undefined), approved: false, plannedRange: runtime?.plannedRange } } : {}),
+      };
+    }
     const work = script && hostWork(this.context(store, state, script));
     if (work) {
       const ticket = this.ticket(store, state, 'host_media', script);
@@ -281,19 +397,67 @@ export class Orchestrator {
       return { code: 'TICKET_READY', ticket, stepsSnapshot: ticket.stepsSnapshot };
     }
     if (workerSet.has(state.stage)) return { code: 'WORKER_REQUIRED', operation: state.stage, ...status };
+    if (state.stage === 'released' && pendingUpscale(state))
+      return { code: 'WORKER_REQUIRED', operation: 'upscale_shot', ...status };
     if (state.stage === 'released') return { code: 'RELEASED', ...status };
     const ticket = this.ticket(store, state, state.stage as TicketStage, script);
     return { code: 'TICKET_READY', ticket, stepsSnapshot: ticket.stepsSnapshot };
   }
 
   next(root: string) {
-    const store = new ProjectStore(root, this.config);
-    return store.lock(() => this.nextResult(store, store.state()));
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(() => this.nextResult(store, store.state()));
+    });
+  }
+
+  /** Read-only version history: unlike next/status it never acquires the lock or repairs the journal. */
+  scriptVersions(root: string, options: { query?: string; cursor?: string; limit?: number } = {}) {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return listScriptVersions(store, options);
+    });
+  }
+
+  scriptVersion(root: string, commit: string) {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return getScriptVersion(store, commit);
+    });
+  }
+
+  scriptDiff(root: string, from: string, to: string) {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return diffScriptVersions(store, from, to);
+    });
+  }
+
+  /** Read-only restore preview: computes impact and a short-lived plan, never writes the project. */
+  scriptRestorePreview(root: string, input: RestoreInput) {
+    return this.enqueue(root, async () => {
+      const store = new ProjectStore(root, this.config);
+      let state: WorkflowState;
+      try { state = store.state(); }
+      catch (error) {
+        throw new WorkflowError('STATE_UNAVAILABLE', '当前项目没有可读取的账本状态：' + (error instanceof Error ? error.message : String(error)));
+      }
+      return buildRestorePreview(store, state, input);
+    });
+  }
+
+  /** Apply a prepared restore plan after explicit human confirmation. */
+  scriptRestore(root: string, input: RestoreApplyInput) {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(() => applyScriptRestore(store, input));
+    });
   }
 
   importScript(root: string, raw?: unknown, inputPath?: string) {
-    const store = new ProjectStore(root, this.config);
-    return store.lock(() => {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(() => {
       const state = store.state();
       if (!['script_author', 'script_checkpoint'].includes(state.stage)) throw new WorkflowError('INIT_STAGE_CLOSED', 'Import is limited to the initial stage');
       const dirty = store.dirty(state);
@@ -307,12 +471,14 @@ export class Orchestrator {
       autoAdvance(state, validated.script);
       store.writeScript(project, state, validated, dirty.exists ? dirty.sha256 : undefined);
       return this.nextResult(store, state);
+      });
     });
   }
 
   submit(root: string, id: string, result: unknown) {
-    const store = new ProjectStore(root, this.config);
-    return store.lock(async () => {
+    return this.enqueue(root, async () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(async () => {
       const state = store.state();
       const script = store.script(state);
       const dirty = store.dirty(state);
@@ -353,6 +519,7 @@ export class Orchestrator {
           const project = store.project();
           const validated = store.validate(revised, project, state, store.brief(state));
           this.revise(state, script, validated.script, stage);
+          discardReviewFrames(store.root, state);
           state.serial++;
           autoAdvance(state, validated.script);
           store.writeScript(project, state, validated, dirty.exists ? dirty.sha256 : undefined);
@@ -383,6 +550,13 @@ export class Orchestrator {
           code.entryHtml = existingFile(store, code.entryHtml, 'shots/' + shot!.shot_id + '/code/');
           if (extname(code.entryHtml) !== '.html') throw new WorkflowError('INVALID_INPUT_FILE', code.entryHtml);
           runtime!.code = code;
+          runtime!.codeFeedback = undefined;
+          runtime!.review = undefined;
+          runtime!.file = undefined;
+          runtime!.probe = undefined;
+          if (runtime!.frames?.length) discardReviewFrames(store.root, state, runtime!.frames);
+          runtime!.frames = undefined;
+          runtime!.videoRef = undefined;
           state.stage = 'code_render';
           break;
         }
@@ -391,6 +565,7 @@ export class Orchestrator {
           if (!review.videoReviewed || !review.framesReviewed) throw new WorkflowError('REVIEW_INCOMPLETE', 'Review video and screenshots first');
           runtime!.review = review;
           state.stage = 'human_checkpoint';
+          if (runtime!.frames?.length) discardReviewFrames(store.root, state, runtime!.frames);
           break;
         }
         case 'master_composition': {
@@ -407,6 +582,7 @@ export class Orchestrator {
       autoAdvance(state, script);
       store.save(state, 'Accept ' + stage + ' ticket');
       return this.nextResult(store, state);
+      });
     });
   }
 
@@ -429,7 +605,9 @@ export class Orchestrator {
     });
     const images = submission.images.map(item => {
       validate(item.anchorId, false);
-      imageRequestSchema.parse({ model: ctx.config.minimax.image.defaultModel, ...item.request });
+      const request = imageRequestSchema.parse({ model: ctx.config.minimax.image.defaultModel, ...item.request });
+      const referenceCount = request.reference_image ? [request.reference_image].flat().length : 0;
+      validatePrompt(request.prompt, ctx.script, { asset: 'image', referenceCount });
       return item;
     });
     for (const entity of entities.values()) {
@@ -480,8 +658,18 @@ export class Orchestrator {
       state.stage = state.index < revised.shots.length ? startShot(revised.shots[state.index]) : postShotStage(state);
     }
     for (const shot of revised.shots.slice(state.index)) {
+      invalidateShotDerived(state, shot.shot_id, 'script_revised', { vsr: true, keepMaster: true });
       const previous = runtimeFor(state, shot.shot_id);
       state.shots[shot.shot_id] = { attempt: previous.attempt + 1 };
+    }
+    invalidateMasterDerived(state, 'script_revised', { keepMaster: true });
+    delete state.resumeAfterShots;
+    for (const id of Object.keys(state.shotUpscales ?? {})) {
+      if (!revised.shots.some(s => s.shot_id === id && s.engine === 'h3_video')) delete state.shotUpscales![id];
+    }
+    const remaining = new Set(revised.shots.map(shot => shot.shot_id));
+    for (const id of Object.keys(state.interpolation?.shots ?? {})) {
+      if (!remaining.has(id)) delete state.interpolation!.shots[id];
     }
     if (oldPending?.runtime.taskId) {
       state.drainingVideo = { ...oldPending, resumeStage: state.stage };
@@ -493,7 +681,9 @@ export class Orchestrator {
     state.audio = {};
     state.composition = undefined;
     state.master = undefined;
+    state.masterAssetId = undefined;
     state.output = undefined;
+    state.upscale = undefined;
   }
 
   private context(store: ProjectStore, state: WorkflowState, script: Script): WorkerContext {
@@ -501,14 +691,22 @@ export class Orchestrator {
   }
 
   runWorkers(root: string, operation?: WorkerStage) {
-    const store = new ProjectStore(root, this.config);
-    return store.lock(async () => {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(async () => {
       const state = store.state();
       if (store.dirty(state).dirty || unknownJobs(store).length) return this.nextResult(store, state);
       if (operation === 'vsr') requireExplicit(state.explicitRequests.vsrShots.length > 0);
       if (operation === 'upscale') requireExplicit(state.explicitRequests.upscale2k);
       if (operation === 'interpolate') requireExplicit(state.explicitRequests.interpolateShots.length > 0);
       if (operation === 'interpolate_master') requireExplicit(state.explicitRequests.interpolateMaster);
+      if (operation === 'upscale_shot') requireExplicit(Boolean(state.shotUpscales && Object.keys(state.shotUpscales).length));
+      if (state.stage === 'released' && pendingUpscale(state) && (!operation || operation === 'upscale_shot')) {
+        await this.upscaleShot(this.context(store, state, store.script(state)!));
+        state.serial++;
+        store.save(state, 'Add reusable 2K shot without changing the release');
+        return this.nextResult(store, state);
+      }
       if (!workerSet.has(state.stage)) return this.nextResult(store, state);
       if (operation && operation !== state.stage) throw new WorkflowError('WORKER_NOT_READY', 'Current worker is ' + state.stage);
       const script = store.script(state)!;
@@ -539,7 +737,11 @@ export class Orchestrator {
           }
           break;
         }
-        case 'code_render': await renderCode(ctx, shot, runtime); break;
+        case 'code_render':
+          if (shot.engine === 'hyperframes_code') {
+            try { await renderCode(ctx, shot, runtime); } catch (error) { recordCodeFailure(ctx, shot, runtime, 'code_render', error); }
+          } else await renderCode(ctx, shot, runtime);
+          break;
         case 'media_qa': await prepareReview(ctx, shot, runtime); break;
         case 'video_regeneration': await regenerateVideo(ctx, shot, runtime); break;
         case 'tail': {
@@ -550,86 +752,227 @@ export class Orchestrator {
           advance(state, script);
           break;
         }
+        case 'upscale_shot': await this.upscaleShot(ctx); break;
         case 'vsr': await this.vsr(ctx); break;
-        case 'interpolate': await this.interpolate(ctx); break;
+        case 'interpolate':
+          try { await this.interpolate(ctx); } catch (error) {
+            state.serial++;
+            store.save(state, 'Record interpolation failure');
+            throw error;
+          }
+          break;
         case 'tts': await buildDialogue(ctx); break;
         case 'bgm': await buildMusic(ctx); break;
         case 'asr': await alignSubtitles(ctx); break;
         case 'master_render': await this.renderMaster(ctx); break;
         case 'upscale': await this.upscale(ctx); break;
-        case 'interpolate_master': await this.interpolateMaster(ctx); break;
+        case 'interpolate_master':
+          try { await this.interpolateMaster(ctx); } catch (error) {
+            state.serial++;
+            store.save(state, 'Record interpolation failure');
+            throw error;
+          }
+          break;
       }
       state.serial++;
       if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
       store.save(state, 'Complete worker ' + stage);
       return this.nextResult(store, state);
+      });
     });
   }
 
   humanDecide(root: string, raw: unknown, expectedSerial?: number) {
-    const store = new ProjectStore(root, this.config);
     const decision = decisionSchema.parse(raw);
-    return store.lock(() => {
-      const state = store.state();
-      if (expectedSerial !== undefined && state.serial !== expectedSerial) {
-        throw new WorkflowError('APPROVAL_STALE', 'Project changed after the approval request');
-      }
-      const script = store.script(state);
-      if (decision.type === 'resolve_unknown') this.resolveUnknown(store, state, decision);
-      else {
-        if (store.dirty(state).dirty || unknownJobs(store).length) {
-          if (expectedSerial !== undefined) throw new WorkflowError('APPROVAL_STALE', 'Project is blocked and needs review again');
-          return this.nextResult(store, state);
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      return store.lock(async () => {
+        const state = store.state();
+        if (expectedSerial !== undefined && state.serial !== expectedSerial) {
+          throw new WorkflowError('APPROVAL_STALE', 'Project changed after the approval request');
         }
-        this.applyDecision(store, state, decision, script);
-      }
-      state.serial++;
-      if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
-      store.save(state, 'Record human decision ' + decision.type);
-      return this.nextResult(store, state);
+        const script = store.script(state);
+        if (decision.type === 'resolve_unknown') this.resolveUnknown(store, state, decision);
+        else {
+          if (store.dirty(state).dirty || unknownJobs(store).length) {
+            if (expectedSerial !== undefined) throw new WorkflowError('APPROVAL_STALE', 'Project is blocked and needs review again');
+            return this.nextResult(store, state);
+          }
+          await this.applyDecision(store, state, decision, script);
+        }
+        state.serial++;
+        if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
+        store.save(state, 'Record human decision ' + decision.type);
+        return this.nextResult(store, state);
+      });
     });
   }
 
-  private applyDecision(store: ProjectStore, state: WorkflowState, decision: Exclude<Decision, { type: 'resolve_unknown' }>, script?: Script) {
+  private async applyDecision(store: ProjectStore, state: WorkflowState, decision: Exclude<Decision, { type: 'resolve_unknown' }>, script?: Script) {
     const shot = script?.shots[state.index];
     switch (decision.type) {
-      case 'approve_script': expectStage(state, 'script_checkpoint'); state.stage = 'references_author'; break;
+      case 'approve_script': {
+        expectStage(state, 'script_checkpoint');
+        const pending = state.pendingRestoreConfirmation;
+        if (pending) {
+          // Restored drafts resume from the first stage that needs work; reusable shots were flagged for advance() to skip.
+          delete state.pendingRestoreConfirmation;
+          state.stage = pending.resumeStage;
+          state.index = pending.resumeIndex;
+        } else {
+          state.stage = 'references_author';
+        }
+        break;
+      }
       case 'approve_anchors':
       case 'approve_references': expectStage(state, 'references_checkpoint'); state.stage = startShot(script!.shots[0]); break;
-      case 'approve_shot':
+      case 'approve_style': {
+        expectStage(state, 'style_checkpoint');
+        if (!shot || !script || shot.engine !== 'hyperframes_code') {
+          throw new WorkflowError('STAGE_MISMATCH', 'Style confirmation applies to the current code video shot');
+        }
+        const runtime = runtimeFor(state, shot.shot_id);
+        const key = runtime.styleKey ?? styleKey(script);
+        state.styleGroups ??= {};
+        state.styleGroups[key] = {
+          key, styleBible: script.global.style_bible, specVersion: STYLE_SPEC_VERSION,
+          confirmedRevision: state.revision, confirmedAt: new Date().toISOString(),
+          sampleShotId: shot.shot_id, ...(runtime.file ? { sampleVideo: runtime.file } : {}),
+          approvedBy: 'director',
+        };
+        runtime.styleKey = key;
+        const range = runtime.plannedRange ?? (runtime.probe ? { in: 0, out: runtime.probe.duration } : undefined);
+        if (!range) throw new WorkflowError('REVIEW_INCOMPLETE', 'The style sample has no measured media');
+        adoptShot(state, script, range, 'style_approved');
+        discardReviewFrames(store.root, state);
+        break;
+      }
+      case 'set_review_policy': {
+        if (state.stage === 'released') throw new WorkflowError('STAGE_MISMATCH', 'The project was already released');
+        if (decision.codeVideo === undefined && decision.aiVideo === undefined) {
+          throw new WorkflowError('INVALID_INPUT', 'Specify codeVideo or aiVideo');
+        }
+        state.reviewPolicy = {
+          codeVideo: decision.codeVideo ?? state.reviewPolicy?.codeVideo ?? 'style_once',
+          aiVideo: decision.aiVideo ?? state.reviewPolicy?.aiVideo ?? 'per_shot',
+        };
+        if (state.stage === 'style_checkpoint' && state.reviewPolicy.codeVideo === 'full_auto' && shot && script) {
+          const runtime = runtimeFor(state, shot.shot_id);
+          if (runtime.probe && runtime.plannedRange) {
+            adoptShot(state, script, runtime.plannedRange, 'full_auto');
+            discardReviewFrames(store.root, state);
+          }
+        }
+        break;
+      }
+      case 'approve_shot': {
+        if (state.stage === 'code_qa_failed') {
+          if (!shot || !script || shot.engine !== 'hyperframes_code') {
+            throw new WorkflowError('STAGE_MISMATCH', 'code_qa_failed applies to the current code video shot');
+          }
+          if (decision.shotId && decision.shotId !== shot.shot_id) throw new WorkflowError('SHOT_MISMATCH', decision.shotId);
+          const runtime = runtimeFor(state, shot.shot_id);
+          if (!runtime.probe) throw new WorkflowError('REVIEW_INCOMPLETE', 'No rendered media is available to accept');
+          adoptShot(state, script, { in: decision.in, out: decision.out }, 'manual_accept_after_qa_failure');
+          discardReviewFrames(store.root, state);
+          if (decision.enableAutoApprove !== undefined) state.autoApprove = decision.enableAutoApprove;
+          break;
+        }
         expectStage(state, 'human_checkpoint');
         if (decision.shotId && decision.shotId !== shot?.shot_id) throw new WorkflowError('SHOT_MISMATCH', decision.shotId);
         approveShot(state, script!, decision);
+        discardReviewFrames(store.root, state);
         if (decision.enableAutoApprove !== undefined) state.autoApprove = decision.enableAutoApprove;
         break;
+      }
       case 'reject_shot': {
-        expectStage(state, 'human_checkpoint');
+        if (!['human_checkpoint', 'style_checkpoint', 'code_qa_failed'].includes(state.stage)) {
+          throw new WorkflowError('STAGE_MISMATCH', 'Expected human_checkpoint, style_checkpoint or code_qa_failed, current stage is ' + state.stage);
+        }
         if (decision.shotId && decision.shotId !== shot?.shot_id) throw new WorkflowError('SHOT_MISMATCH', decision.shotId);
+        discardReviewFrames(store.root, state);
         state.feedback = decision.feedback;
         appendLesson(store.root, { shotId: shot!.shot_id, feedback: { text: decision.feedback } });
         if (requiresScriptSync(decision.feedback)) state.stage = 'script_sync';
         else {
           const runtime = runtimeFor(state, shot!.shot_id);
-          state.shots[shot!.shot_id] = { attempt: runtime.attempt + 1 };
+          invalidateShotDerived(state, shot!.shot_id, 'shot_rejected', { vsr: true });
+          state.shots[shot!.shot_id] = {
+            attempt: runtime.attempt + 1,
+            ...(shot!.engine === 'hyperframes_code' ? { codeFeedback: decision.feedback } : {}),
+          };
           state.stage = startShot(shot!);
         }
         break;
       }
       case 'set_auto_approve': state.autoApprove = decision.enabled; break;
-      case 'request_vsr':
+      case 'request_vsr': {
         if (!script || decision.shotIds.some(id => !script.shots.some(item => item.shot_id === id))) throw new WorkflowError('SHOT_MISMATCH', 'VSR requires known shots');
-        if (['bgm', 'asr', 'master_composition', 'master_render', 'upscale', 'release_checkpoint', 'released'].includes(state.stage)) {
-          throw new WorkflowError('STAGE_MISMATCH', 'Request VSR before audio post-production');
+        if (state.stage === 'released') throw new WorkflowError('STAGE_MISMATCH', 'The project was already released');
+        delete state.resumeAfterShots;
+        const postStages = ['upscale_shot', 'vsr', 'interpolate', 'tts', 'bgm', 'asr', 'master_composition', 'master_render', 'upscale', 'interpolate_master', 'release_checkpoint'];
+        for (const id of decision.shotIds) {
+          invalidateShotDerived(state, id, 'vsr_requested', { vsr: true });
         }
-        if (state.stage === 'tts') state.stage = 'vsr';
         state.explicitRequests.vsrShots = [...new Set([...state.explicitRequests.vsrShots, ...decision.shotIds])];
+        if (postStages.includes(state.stage)) state.stage = 'vsr';
         break;
-      case 'request_upscale':
+      }
+      case 'request_upscale': {
+        if (decision.master && decision.shotIds) throw new WorkflowError('INVALID_INPUT', 'Choose master or AI shots separately');
+        if (!decision.master) {
+          const ids = [...new Set(decision.shotIds ?? script?.shots.filter(s => s.engine === 'h3_video').map(s => s.shot_id))];
+          if (!ids.length || ids.some(id => !script?.shots.some(s => s.shot_id === id && s.engine === 'h3_video')))
+            throw new WorkflowError('SHOT_MISMATCH', '请选择有效 AI 视频镜头。整片超分需要明确指定 master: true');
+          if (state.stage !== 'released' && state.explicitRequests.upscale2k)
+            throw new WorkflowError('UPSCALE_STACK_RISK', '已安排母版超分，请勿重复增强');
+          const plans = state.shotUpscales ??= {};
+          for (const id of ids) {
+            const runtime = state.shots[id];
+            const source = runtime?.vsr ?? runtime?.file;
+            const plan = plans[id] ??= { model: decision.model ?? 'seedvr2', history: [] };
+            plan.model = decision.model ?? plan.model;
+            if (plan.completed && source && await this.matchesUpscale(store, plan.completed, plan.model, source)) continue;
+            if (plan.completed && !plan.history.some(rec => rec.outputPath === plan.completed?.outputPath)) plan.history.push(plan.completed);
+            delete plan.completed;
+            if (state.stage !== 'released') invalidateShotDerived(state, id, 'shot_upscale_changed');
+          }
+          if (pendingUpscale(state) && ['interpolate', 'tts', 'bgm', 'asr', 'master_composition', 'master_render', 'interpolate_master', 'release_checkpoint'].includes(state.stage)) {
+            if (state.stage === 'bgm' || state.stage === 'asr') state.resumeAfterShots = state.stage;
+            if (['master_composition', 'master_render', 'interpolate_master', 'release_checkpoint'].includes(state.stage)) {
+              state.resumeAfterShots = 'master_composition';
+              delete state.composition;
+            }
+            state.stage = postShotStage(state);
+          }
+          break;
+        }
+        if (Object.keys(state.shotUpscales ?? {}).length) throw new WorkflowError('UPSCALE_STACK_RISK', '已安排逐镜超分，请勿重复增强');
         if (state.stage === 'released') throw new WorkflowError('STAGE_MISMATCH', 'The master was already released');
+        const model = decision.model ?? state.explicitRequests.upscaleModel ?? 'seedvr2';
+        const previousRequested = state.explicitRequests.upscale2k;
+        const previousModel = state.explicitRequests.upscaleModel;
         state.explicitRequests.upscale2k = true;
-        state.explicitRequests.upscaleModel = decision.model ?? 'seedvr2';
-        if (state.stage === 'release_checkpoint') state.stage = 'upscale';
+        state.explicitRequests.upscaleModel = model;
+        const existing = state.upscale;
+        const satisfied = Boolean(existing && !existing.stale && existing.model === model &&
+          existing.sourcePath === state.master && state.output === 'exports/master.2k.mp4');
+        const changed = !previousRequested || previousModel !== model || !satisfied;
+        if (changed) {
+          state.upscale = undefined;
+          const masterTarget = state.interpolation?.master;
+          if (masterTarget?.completed) {
+            pushPrevious(masterTarget, masterTarget.completed, 'upscale_params_changed');
+            masterTarget.completed = undefined;
+          }
+          if (masterTarget) masterTarget.failed = undefined;
+          if (state.output && state.output !== state.master) state.output = undefined;
+          if (state.master && ['release_checkpoint', 'interpolate_master', 'upscale'].includes(state.stage)) state.stage = 'upscale';
+        } else if (state.stage === 'release_checkpoint' && pendingMasterInterpolation(state)) {
+          state.stage = 'interpolate_master';
+        }
         break;
+      }
       case 'request_interpolate': {
         if (state.stage === 'released') throw new WorkflowError('STAGE_MISMATCH', 'The project was already released');
         if (!decision.shotIds.length && !decision.master) {
@@ -643,11 +986,86 @@ export class Orchestrator {
             throw new WorkflowError('STAGE_MISMATCH', 'Request shot interpolation before audio post-production');
           }
         }
+        const now = new Date().toISOString();
+        const interpolation = state.interpolation ?? (state.interpolation = { shots: {} });
+        interpolation.shots ??= {};
+        const masterTarget = interpolation.master;
+        const allowStacking = decision.allowStacking ?? masterTarget?.allowStacking ?? false;
+        if ((decision.master || masterTarget) && (decision.shotIds.length || Object.keys(interpolation.shots).length) && !allowStacking) {
+          throw new WorkflowError('INTERPOLATION_STACK_RISK', 'Shots and the master both request interpolation; confirm allowStacking explicitly');
+        }
+        if (masterTarget) masterTarget.allowStacking = allowStacking;
+        for (const id of decision.shotIds) {
+          const multiplier = decision.shotMultipliers?.[id] ?? decision.multiplier;
+          const runtime = runtimeFor(state, id);
+          const existing = interpolation.shots[id];
+          if (!existing) {
+            interpolation.shots[id] = { multiplier, requestedAt: now };
+            continue;
+          }
+          if (existing.multiplier !== multiplier) {
+            if (existing.completed) {
+              pushPrevious(existing, existing.completed);
+              existing.completed = undefined;
+            }
+            existing.multiplier = multiplier;
+            existing.requestedAt = now;
+            existing.failed = undefined;
+            runtime.interpolated = undefined;
+            const masterTarget = interpolation.master;
+            if (masterTarget?.completed) {
+              pushPrevious(masterTarget, masterTarget.completed, 'shot_interpolation_changed');
+              masterTarget.completed = undefined;
+            }
+            if (masterTarget) masterTarget.failed = undefined;
+            state.master = undefined;
+            state.masterAssetId = undefined;
+            state.output = undefined;
+            state.upscale = undefined;
+          } else {
+            existing.failed = undefined;
+            if (existing.completed && !await this.validInterpolation(store, existing.completed, multiplier, state.shotUpscales?.[id]?.completed?.outputPath ?? runtime.vsr ?? runtime.file)) {
+              pushPrevious(existing, { ...existing.completed, status: 'completed' }, 'artifact_invalid');
+              existing.completed = undefined;
+              runtime.interpolated = undefined;
+            }
+          }
+        }
+        if (decision.master) {
+          const multiplier = decision.multiplier;
+          const current = interpolation.master;
+          if (current?.completed && current.multiplier === multiplier) {
+            if (!await this.validMasterInterpolation(store, state, current)) {
+              pushPrevious(current, current.completed, 'artifact_invalid');
+              current.completed = undefined;
+              state.output = undefined;
+            }
+          }
+          if (!current) {
+            interpolation.master = { multiplier, allowStacking, requestedAt: now };
+          } else {
+            current.allowStacking = allowStacking;
+            if (current.multiplier !== multiplier) {
+              if (current.completed) {
+                pushPrevious(current, current.completed);
+                current.completed = undefined;
+              }
+              current.multiplier = multiplier;
+              current.requestedAt = now;
+              current.failed = undefined;
+            } else {
+              current.failed = undefined;
+            }
+          }
+          state.explicitRequests.interpolateMaster = true;
+        }
         state.explicitRequests.interpolateShots = [...new Set([...state.explicitRequests.interpolateShots, ...decision.shotIds])];
-        if (decision.master) state.explicitRequests.interpolateMaster = true;
         state.explicitRequests.interpolateMultiplier = decision.multiplier;
-        if (state.stage === 'tts') state.stage = postShotStage(state);
-        if (decision.master && state.stage === 'release_checkpoint') state.stage = 'interpolate_master';
+        if (decision.shotIds.length && state.stage === 'tts') state.stage = postShotStage(state);
+        if (decision.master) {
+          if (state.stage === 'release_checkpoint' && pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
+          else if (state.stage === 'interpolate_master' && !pendingMasterInterpolation(state)) state.stage = 'release_checkpoint';
+        }
         break;
       }
       case 'request_regeneration': {
@@ -663,9 +1081,19 @@ export class Orchestrator {
       }
       case 'release':
         expectStage(state, 'release_checkpoint');
+        if (state.interpolation?.master && !await this.validMasterInterpolation(store, state, state.interpolation.master)) {
+          throw new WorkflowError('INTERPOLATION_STALE', '母版、补帧参数或成片已变化，请重新申请母版补帧后再交付');
+        }
         state.output = state.output ?? state.master;
         if (!state.output) throw new WorkflowError('MASTER_REQUIRED', 'No rendered master is available');
         this.media.assertOutput(store.path(state.output));
+        {
+          // Keep an immutable archive and release record so later script restores cannot lose the delivered film.
+          const release = await ensurePublishedRelease(store, state, store.project(), script, {
+            source: 'release', publishedAt: new Date().toISOString(),
+          });
+          if (release.changed) atomicWrite(store.path(RELEASE_LOG), serializeReleaseRecords(release.records));
+        }
         state.stage = 'released';
         break;
     }
@@ -708,42 +1136,228 @@ export class Orchestrator {
     }
   }
 
+  private async validInterpolation(store: ProjectStore, record: ArtifactRecord, multiplier: number, source?: string) {
+    if (!source || record.stale || record.status !== 'completed' || record.multiplier !== multiplier ||
+        record.model !== this.interpolationModel() || !record.outputPath || !record.outputSha256) return false;
+    try {
+      return record.sourceSha256 === await fileSha256(store.path(source)) &&
+        record.outputSha256 === await fileSha256(store.path(record.outputPath)) &&
+        Boolean(await this.verifyLegacyInterpolation({ store, media: this.media }, source, record.outputPath, multiplier, 0.1));
+    } catch { return false; }
+  }
+
+  private async masterSource(store: ProjectStore, state: WorkflowState) {
+    if (!state.explicitRequests.upscale2k) return state.master;
+    const up = state.upscale;
+    if (!up || up.stale || up.model !== (state.explicitRequests.upscaleModel ?? 'seedvr2') ||
+        !state.master || !up.outputPath || !up.sourceSha256 || !up.outputSha256) return undefined;
+    if (up.sourceSha256 !== await fileSha256(store.path(state.master)).catch(() => '') ||
+        up.outputSha256 !== await fileSha256(store.path(up.outputPath)).catch(() => '')) return undefined;
+    return up.outputPath;
+  }
+
+  private async validMasterInterpolation(store: ProjectStore, state: WorkflowState, target: InterpolationTarget) {
+    if (!target.completed || !state.output) return false;
+    const source = await this.masterSource(store, state);
+    return await this.validInterpolation(store, target.completed, target.multiplier, source) &&
+      await fileSha256(store.path(state.output)).catch(() => '') === target.completed.outputSha256;
+  }
+
+  private interpolationModel() {
+    return 'interp-' + sha256(JSON.stringify(this.config.tools.interpolate ?? null)).slice(0, 8);
+  }
+
+  private async verifyLegacyInterpolation(ctx: Pick<WorkerContext, 'store' | 'media'>, sourceRel: string, outputPath: string | undefined, multiplier: number, tolerance: number) {
+    if (!outputPath) return undefined;
+    const sourceAbs = ctx.store.path(sourceRel);
+    const outputAbs = ctx.store.path(outputPath);
+    if (!existsSync(sourceAbs) || !existsSync(outputAbs)) return undefined;
+    try {
+      const before = await ctx.media.probe(sourceAbs);
+      const after = await ctx.media.probe(outputAbs);
+      if (!after.width || after.width !== before.width || after.height !== before.height) return undefined;
+      if (Math.abs(after.duration - before.duration) > Math.max(tolerance, 2 / (after.fps || 1))) return undefined;
+      if (!(before.fps > 0 && after.fps > 0) || Math.abs(after.fps - before.fps * multiplier) > 0.5) return undefined;
+      return { inputFps: before.fps, outputFps: after.fps };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async runInterpolation(ctx: WorkerContext, options: {
+    target: InterpolationTarget; multiplier: number; sourceRel: string; historyBase: string; assetBaseId: string;
+    runtime?: ShotRuntime; derivedFrom?: string; tolerance: number; onDiscardCompleted?: () => void;
+  }): Promise<ArtifactRecord> {
+    const { store, state } = ctx;
+    const { target, multiplier, sourceRel } = options;
+    const model = this.interpolationModel();
+    const sourceAbs = store.path(sourceRel);
+    if (!existsSync(sourceAbs)) throw new WorkflowError('INVALID_MEDIA', 'Interpolation source is missing: ' + sourceRel);
+    const sourceSha = await fileSha256(sourceAbs);
+    if (target.completed?.status === 'unverified') {
+      const legacy = target.completed;
+      if (legacy.multiplier === multiplier) {
+        const verified = await this.verifyLegacyInterpolation(ctx, sourceRel, legacy.outputPath, multiplier, options.tolerance);
+        if (verified) {
+          const outputPath = legacy.outputPath!;
+          const record: ArtifactRecord = {
+            status: 'completed', multiplier, sourcePath: sourceRel, sourceSha256: sourceSha, outputPath,
+            outputSha256: await fileSha256(store.path(outputPath)), model,
+            inputFps: verified.inputFps, outputFps: verified.outputFps, createdAt: legacy.createdAt,
+          };
+          target.completed = record;
+          target.failed = undefined;
+          return record;
+        }
+        pushPrevious(target, { ...legacy, status: 'completed' }, 'unverified_invalid');
+        target.completed = undefined;
+        if (options.runtime) options.runtime.interpolated = undefined;
+        options.onDiscardCompleted?.();
+        throw new WorkflowError('INTERPOLATION_UNVERIFIED', '旧补帧产物无法核验，已保留历史文件；请重新请求该补帧目标');
+      }
+      pushPrevious(target, { ...legacy, status: 'completed' }, 'unverified_invalid');
+      target.completed = undefined;
+      options.onDiscardCompleted?.();
+    }
+    const failed = target.failed;
+    if (failed && failed.multiplier === multiplier && failed.sourceSha256 === sourceSha &&
+        (failed.model === undefined || failed.model === model)) {
+      throw new WorkflowError('INTERPOLATION_FAILED', failed.error);
+    }
+    const candidates = [target.completed, ...(target.previous ?? [])].filter((item): item is ArtifactRecord => Boolean(item));
+    for (const candidate of candidates) {
+      if (candidate.stale || candidate.status !== 'completed' || candidate.multiplier !== multiplier ||
+          candidate.sourceSha256 !== sourceSha || candidate.model !== model || !candidate.outputPath || !candidate.outputSha256) continue;
+      const candidateAbs = store.path(candidate.outputPath);
+      if (!existsSync(candidateAbs)) continue;
+      if (await fileSha256(candidateAbs) !== candidate.outputSha256 ||
+          !await this.verifyLegacyInterpolation(ctx, sourceRel, candidate.outputPath, multiplier, options.tolerance)) continue;
+      if (target.completed && target.completed.outputPath !== candidate.outputPath) {
+        pushPrevious(target, target.completed, 'superseded_by_reuse');
+      }
+      const reused: ArtifactRecord = { ...candidate };
+      delete reused.stale;
+      delete reused.staleReason;
+      target.completed = reused;
+      target.previous = (target.previous ?? []).filter(item => !(item.outputPath === candidate.outputPath &&
+        item.multiplier === candidate.multiplier && item.sourceSha256 === candidate.sourceSha256));
+      target.failed = undefined;
+      return target.completed;
+    }
+    if (target.completed) {
+      pushPrevious(target, target.completed, 'artifact_invalid');
+      target.completed = undefined;
+      options.onDiscardCompleted?.();
+    }
+    const serial = state.serial + 1;
+    const srcHash = sourceSha.slice(0, 8);
+    const modelHash = model.slice(-8);
+    const fill = (template: string) => template
+      .replace('{m}', String(multiplier)).replace('{src}', srcHash)
+      .replace('{model}', modelHash).replace('{serial}', String(serial));
+    const { rel: finalRel, id: assetId } = uniqueArtifact(store, fill(options.historyBase), fill(options.assetBaseId));
+    const tmpAbs = store.path(finalRel + '.tmp');
+    rmSync(tmpAbs, { force: true });
+    const before = await ctx.media.probe(sourceAbs);
+    try {
+      await ctx.media.adapter('interpolate', { input: sourceAbs, output: tmpAbs, multiplier: String(multiplier) }, store.root);
+      const after = await ctx.media.probe(tmpAbs);
+      if (!after.width || after.width !== before.width || after.height !== before.height ||
+          Math.abs(after.duration - before.duration) > Math.max(options.tolerance, 2 / (after.fps || 1)) ||
+          Math.abs(after.fps - before.fps * multiplier) > 0.5) {
+        throw new WorkflowError('INVALID_MEDIA', 'Interpolation must keep size and duration and multiply the frame rate');
+      }
+      mkdirSync(dirname(store.path(finalRel)), { recursive: true });
+      renameSync(tmpAbs, store.path(finalRel));
+      const outputSha = await fileSha256(store.path(finalRel));
+      const derived = options.derivedFrom && readManifest(store.root).assets[options.derivedFrom] ? options.derivedFrom : undefined;
+      registerAsset(store.root, {
+        id: assetId, localPath: store.path(finalRel), kind: 'interpolated',
+        ...(derived ? { derivedFrom: derived } : {}), metadata: after,
+      });
+      const record: ArtifactRecord = {
+        status: 'completed', multiplier, sourcePath: sourceRel, sourceSha256: sourceSha,
+        outputPath: finalRel, outputSha256: outputSha, model,
+        inputFps: before.fps, outputFps: after.fps, createdAt: new Date().toISOString(),
+      };
+      target.completed = record;
+      target.failed = undefined;
+      return record;
+    } catch (error) {
+      rmSync(tmpAbs, { force: true });
+      throw error;
+    }
+  }
+
   private async vsr(ctx: WorkerContext) {
     requireExplicit(ctx.state.explicitRequests.vsrShots.length > 0);
     const shot = ctx.script.shots.find(item => ctx.state.explicitRequests.vsrShots.includes(item.shot_id) && !ctx.state.shots[item.shot_id]?.vsr);
-    if (!shot) { ctx.state.stage = 'tts'; return; }
-    const runtime = ctx.state.shots[shot.shot_id];
-    const id = shotAssetId(shot, runtime);
-    const output = ctx.store.path('assets/vsr/' + id + '.mp4');
-    await this.media.adapter('vsr', { input: ctx.store.path(runtime.file!), output }, ctx.store.root);
+    if (!shot) { ctx.state.stage = postShotStage(ctx.state); return; }
+    const runtime = runtimeFor(ctx.state, shot.shot_id);
+    const baseId = shotAssetId(shot, runtime);
+    if (!runtime.file) throw new WorkflowError('INVALID_MEDIA', 'Shot ' + shot.shot_id + ' has no finalized file to clean');
+    const { rel: outputRel, id: assetId } = uniqueArtifact(ctx.store, 'assets/vsr/' + baseId + '.mp4', baseId + '-vsr');
+    const output = ctx.store.path(outputRel);
+    await this.media.adapter('vsr', { input: ctx.store.path(runtime.file), output }, ctx.store.root);
     const spec = await this.media.probe(output);
     if (!spec.width || Math.abs(spec.duration - runtime.probe!.duration) > Math.max(0.1, 2 / runtime.probe!.fps)) {
       throw new WorkflowError('INVALID_MEDIA', 'VSR changed the approved shot duration');
     }
-    runtime.vsr = registerAsset(ctx.store.root, { id: id + '-vsr', localPath: output, kind: 'postprocessed', derivedFrom: id, metadata: spec }).localPath;
+    const derived = readManifest(ctx.store.root).assets[baseId] ? baseId : undefined;
+    runtime.vsr = registerAsset(ctx.store.root, {
+      id: assetId, localPath: output, kind: 'postprocessed',
+      ...(derived ? { derivedFrom: derived } : {}), metadata: spec,
+    }).localPath;
+    const target = ctx.state.interpolation?.shots?.[shot.shot_id];
+    if (target?.completed) {
+      pushPrevious(target, target.completed, 'vsr_changed');
+      target.completed = undefined;
+    }
+    if (target) target.failed = undefined;
+    runtime.interpolated = undefined;
     ctx.state.stage = postShotStage(ctx.state);
   }
 
   private async interpolate(ctx: WorkerContext) {
-    requireExplicit(ctx.state.explicitRequests.interpolateShots.length > 0);
+    requireExplicit(ctx.state.explicitRequests.interpolateShots.length > 0 || pendingShotInterpolationIds(ctx.state).length > 0);
     const { store, state, script } = ctx;
-    const multiplier = state.explicitRequests.interpolateMultiplier;
-    const shot = script.shots.find(item => state.explicitRequests.interpolateShots.includes(item.shot_id) && !state.shots[item.shot_id]?.interpolated);
+    const shot = script.shots.find(item => state.interpolation?.shots?.[item.shot_id] && !shotInterpolationSatisfied(state, item.shot_id));
     if (!shot) { state.stage = postShotStage(state); return; }
-    const runtime = state.shots[shot.shot_id];
-    const source = runtime.vsr ?? runtime.file;
-    if (!source) throw new WorkflowError('INVALID_MEDIA', 'Shot ' + shot.shot_id + ' has no rendered file to interpolate');
-    const id = shotAssetId(shot, runtime);
-    const output = store.path('assets/interpolate/' + id + '-x' + multiplier + '.mp4');
-    await this.media.adapter('interpolate', { input: store.path(source), output, multiplier: String(multiplier) }, store.root);
-    const [before, after] = [await this.media.probe(store.path(source)), await this.media.probe(output)];
-    if (!after.width || after.width !== before.width || after.height !== before.height ||
-        Math.abs(after.duration - before.duration) > Math.max(0.1, 2 / after.fps) ||
-        Math.abs(after.fps - before.fps * multiplier) > 0.5) {
-      throw new WorkflowError('INVALID_MEDIA', 'Interpolation must keep size and duration and multiply the frame rate');
+    const runtime = runtimeFor(state, shot.shot_id);
+    const target = state.interpolation!.shots[shot.shot_id];
+    let sourceRel: string;
+    if (state.explicitRequests.vsrShots.includes(shot.shot_id)) {
+      if (!runtime.vsr || !existsSync(store.path(runtime.vsr))) { state.stage = 'vsr'; return; }
+      sourceRel = runtime.vsr;
+    } else {
+      if (!runtime.file || !existsSync(store.path(runtime.file))) {
+        throw new WorkflowError('INVALID_MEDIA', 'Shot ' + shot.shot_id + ' has no rendered file to interpolate');
+      }
+      sourceRel = runtime.file;
     }
-    runtime.interpolated = registerAsset(store.root, { id: id + '-x' + multiplier, localPath: output, kind: 'interpolated', derivedFrom: id, metadata: after }).localPath;
-    state.stage = postShotStage(state);
+    const enhanced = state.shotUpscales?.[shot.shot_id]?.completed;
+    if (enhanced) sourceRel = enhanced.outputPath;
+    const baseId = shotAssetId(shot, runtime);
+    try {
+      const record = await this.runInterpolation(ctx, {
+        target, multiplier: target.multiplier, sourceRel,
+        historyBase: 'assets/interpolate/history/' + baseId + '-x{m}-{src}-{model}-s{serial}.mp4',
+        assetBaseId: baseId + '-x{m}-s{serial}',
+        runtime, derivedFrom: enhanced?.assetId ?? baseId, tolerance: 0.1,
+      });
+      runtime.interpolated = record.outputPath!;
+      state.stage = postShotStage(state);
+    } catch (error) {
+      const wrapped = error instanceof WorkflowError ? error : new WorkflowError('INTERPOLATION_FAILED', error instanceof Error ? error.message : String(error));
+      target.failed = {
+        multiplier: target.multiplier,
+        ...(existsSync(store.path(sourceRel)) ? { sourceSha256: await fileSha256(store.path(sourceRel)) } : {}),
+        model: this.interpolationModel(),
+        error: wrapped.message,
+        at: new Date().toISOString(),
+      };
+      throw wrapped;
+    }
   }
 
   private timeline(state: WorkflowState, script: Script, store?: ProjectStore) {
@@ -751,7 +1365,8 @@ export class Orchestrator {
     return script.shots.map(shot => {
       const runtime = state.shots[shot.shot_id];
       const range = runtime.range!;
-      const local = runtime.interpolated ?? runtime.vsr ?? runtime.file!;
+      const interpolated = runtime.interpolated && shotInterpolationSatisfied(state, shot.shot_id) ? runtime.interpolated : undefined;
+      const local = interpolated ?? state.shotUpscales?.[shot.shot_id]?.completed?.outputPath ?? runtime.vsr ?? runtime.file!;
       const entry = { shotId: shot.shot_id, localPath: store ? store.path(local) : local, ...range, offset };
       offset += range.out - range.in;
       return entry;
@@ -765,7 +1380,10 @@ export class Orchestrator {
     const materials = [...entry.materials, state.audio.mix, state.audio.subtitles].filter((path): path is string => Boolean(path)).map(path => store.path(path));
     const duration = timeline.reduce((sum, item) => sum + item.out - item.in, 0);
     const rendered = store.path('exports/master.rendered.mp4');
-    const revisionOutput = store.path('exports/history/master-r' + state.revision + '.mp4');
+    const { rel: revisionRel, id: masterId } = uniqueArtifact(
+      store, 'exports/history/master-r' + state.revision + '.mp4', 'master-r' + state.revision,
+    );
+    const revisionOutput = store.path(revisionRel);
     await this.media.adapter('hyperframes', {
       role: 'master', input: store.path(entry.entryHtml), output: rendered, duration: String(duration), quality: 'delivery',
       timeline: JSON.stringify(timeline), materials: JSON.stringify(materials), resolution: renderResolution(ctx), aspectRatio: project.aspectRatio,
@@ -775,52 +1393,150 @@ export class Orchestrator {
     if (Math.abs(spec.duration - duration) > Math.max(0.2, 2 / spec.fps) || !spec.width || !spec.height) {
       throw new WorkflowError('INVALID_MEDIA', 'Master is missing video or does not match the approved timeline');
     }
-    registerAsset(store.root, { id: 'master-r' + state.revision, localPath: revisionOutput, kind: 'master', metadata: spec });
-    const { copyFileSync } = await import('node:fs');
+    registerAsset(store.root, { id: masterId, localPath: revisionOutput, kind: 'master', metadata: spec });
     copyFileSync(revisionOutput, store.path('exports/master.mp4'));
+    invalidateMasterDerived(state, 'master_rerendered', { keepMaster: true });
     state.master = 'exports/master.mp4';
-    state.stage = state.explicitRequests.upscale2k ? 'upscale' : state.explicitRequests.interpolateMaster ? 'interpolate_master' : 'release_checkpoint';
+    state.masterAssetId = masterId;
+    state.stage = state.explicitRequests.upscale2k ? 'upscale' : pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+  }
+
+  private async matchesUpscale(store: ProjectStore, record: UpscaleRecord, model: string, source: string) {
+    return record.model === model && record.version === sha256(JSON.stringify(this.config.tools.upscale ?? null)) &&
+      !record.stale && record.sourceSha256 === await fileSha256(store.path(source)).catch(() => '') &&
+      record.outputSha256 === await fileSha256(store.path(record.outputPath)).catch(() => '');
+  }
+
+  private async upscaleShot(ctx: WorkerContext) {
+    const { store, state, script } = ctx;
+    const id = pendingUpscale(state);
+    if (!id) { state.stage = postShotStage(state); return; }
+    const shot = script.shots.find(s => s.shot_id === id && s.engine === 'h3_video');
+    const runtime = state.shots[id];
+    const sourcePath = state.explicitRequests.vsrShots.includes(id) ? runtime?.vsr : runtime?.file;
+    if (!shot || !runtime?.range || !sourcePath) throw new WorkflowError('INVALID_MEDIA', '缺少定稿镜头或字幕清理结果 ' + id);
+    const plan = state.shotUpscales![id];
+    for (const entry of plan.history) {
+      if (await this.matchesUpscale(store, entry, plan.model, sourcePath)) { plan.completed = entry; break; }
+    }
+    if (!plan.completed) {
+      const input = store.path(sourcePath);
+      const sourceSha256 = await fileSha256(input);
+      const version = sha256(JSON.stringify(this.config.tools.upscale ?? null));
+      const base = 'shot-2k-' + id + '-' + plan.model + '-' + sourceSha256.slice(0, 10);
+      const { rel, id: assetId } = uniqueArtifact(store, 'assets/upscale/' + id + '/' + base + '.mp4', base);
+      const output = store.path(rel);
+      mkdirSync(dirname(output), { recursive: true });
+      const tmp = output + '.tmp.mp4';
+      try {
+        const before = await this.media.probe(input);
+        await this.media.adapter('upscale', { input, output: tmp, model: plan.model }, store.root);
+        const spec = await this.media.probe(tmp);
+        if (!spec.width || !spec.height || Math.max(spec.width, spec.height) < 2048 ||
+            Math.abs(spec.duration - before.duration) > 0.15 || Math.abs(spec.fps - before.fps) > 0.5 ||
+            Math.abs(spec.width * before.height / (spec.height * before.width) - 1) > 0.02 ||
+            sourceSha256 !== await fileSha256(input)) throw new WorkflowError('INVALID_MEDIA', '超分结果尺寸、时长、帧率或源素材异常 ' + id);
+        renameSync(tmp, output);
+        const parent = Object.values(readManifest(store.root).assets).find(a => a.localPath === sourcePath);
+        registerAsset(store.root, { id: assetId, localPath: output, kind: 'upscaled', derivedFrom: parent?.id, metadata: spec });
+        plan.completed = { model: plan.model, version, sourcePath, sourceSha256, outputPath: rel,
+          outputSha256: await fileSha256(output), assetId, spec, createdAt: new Date().toISOString() };
+      } finally { rmSync(tmp, { force: true }); }
+    }
+    if (state.stage !== 'released') state.stage = postShotStage(state);
   }
 
   private async upscale(ctx: WorkerContext) {
     requireExplicit(ctx.state.explicitRequests.upscale2k);
-    if (!ctx.state.master) throw new WorkflowError('MASTER_REQUIRED', 'Render the master before upscaling');
-    const output = ctx.store.path('exports/history/master-2k-r' + ctx.state.revision + '.mp4');
-    await this.media.adapter('upscale', { input: ctx.store.path(ctx.state.master), output,
-      model: ctx.state.explicitRequests.upscaleModel ?? 'seedvr2' }, ctx.store.root);
-    const spec = await this.media.probe(output);
-    const source = await this.media.probe(ctx.store.path(ctx.state.master));
-    if (Math.max(spec.width, spec.height) < 2048 || Math.abs(source.duration - spec.duration) > 0.15) {
-      throw new WorkflowError('INVALID_MEDIA', 'Upscale must reach a 2K dimension and preserve master duration');
+    const { store, state } = ctx;
+    if (!state.master) throw new WorkflowError('MASTER_REQUIRED', 'Render the master before upscaling');
+    const model = state.explicitRequests.upscaleModel ?? 'seedvr2';
+    const sourceRel = state.master;
+    const sourceAbs = store.path(sourceRel);
+    if (!existsSync(sourceAbs)) throw new WorkflowError('MASTER_REQUIRED', 'The master file is missing');
+    const sourceSha = await fileSha256(sourceAbs);
+    const existing = state.upscale;
+    if (existing && !existing.stale && existing.model === model && existing.sourceSha256 === sourceSha &&
+        existing.outputPath && existsSync(store.path(existing.outputPath)) &&
+        await fileSha256(store.path(existing.outputPath)) === existing.outputSha256) {
+      copyFileSync(store.path(existing.outputPath), store.path('exports/master.2k.mp4'));
+      state.output = 'exports/master.2k.mp4';
+      state.stage = pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+      return;
     }
-    registerAsset(ctx.store.root, { id: 'master-2k-r' + ctx.state.revision, localPath: output,
-      kind: 'upscaled', derivedFrom: 'master-r' + ctx.state.revision, metadata: spec });
-    const { copyFileSync } = await import('node:fs');
-    copyFileSync(output, ctx.store.path('exports/master.2k.mp4'));
-    ctx.state.output = 'exports/master.2k.mp4';
-    ctx.state.stage = ctx.state.explicitRequests.interpolateMaster ? 'interpolate_master' : 'release_checkpoint';
+    const modelHash = sha256(model).slice(0, 6);
+    const { rel: historyRel, id: assetId } = uniqueArtifact(
+      store,
+      'exports/history/master-2k-r' + state.revision + '-' + sourceSha.slice(0, 8) + '-' + modelHash + '.mp4',
+      'master-2k-r' + state.revision + '-s' + (state.serial + 1),
+    );
+    const tmpAbs = store.path(historyRel + '.tmp.mp4');
+    rmSync(tmpAbs, { force: true });
+    try {
+      await this.media.adapter('upscale', { input: sourceAbs, output: tmpAbs, model }, store.root);
+      const spec = await this.media.probe(tmpAbs);
+      const source = await this.media.probe(sourceAbs);
+      if (Math.max(spec.width, spec.height) < 2048 || Math.abs(source.duration - spec.duration) > 0.15) {
+        throw new WorkflowError('INVALID_MEDIA', 'Upscale must reach a 2K dimension and preserve master duration');
+      }
+      mkdirSync(dirname(store.path(historyRel)), { recursive: true });
+      renameSync(tmpAbs, store.path(historyRel));
+      const outputSha = await fileSha256(store.path(historyRel));
+      const derived = state.masterAssetId && readManifest(store.root).assets[state.masterAssetId] ? state.masterAssetId : undefined;
+      registerAsset(store.root, {
+        id: assetId, localPath: store.path(historyRel), kind: 'upscaled',
+        ...(derived ? { derivedFrom: derived } : {}), metadata: spec,
+      });
+      copyFileSync(store.path(historyRel), store.path('exports/master.2k.mp4'));
+      state.upscale = {
+        model, version: model, sourcePath: sourceRel, sourceSha256: sourceSha,
+        outputPath: historyRel, outputSha256: outputSha, assetId, spec,
+        createdAt: new Date().toISOString(),
+      };
+      state.output = 'exports/master.2k.mp4';
+      state.stage = pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+    } catch (error) {
+      rmSync(tmpAbs, { force: true });
+      throw error;
+    }
   }
 
   private async interpolateMaster(ctx: WorkerContext) {
     requireExplicit(ctx.state.explicitRequests.interpolateMaster);
     const { store, state } = ctx;
-    const multiplier = state.explicitRequests.interpolateMultiplier;
-    const source = state.output ?? state.master;
-    if (!source) throw new WorkflowError('MASTER_REQUIRED', 'Render the master before interpolating');
-    const output = store.path('exports/history/master-x' + multiplier + '-r' + state.revision + '.mp4');
-    await this.media.adapter('interpolate', { input: store.path(source), output, multiplier: String(multiplier) }, store.root);
-    const [before, after] = [await this.media.probe(store.path(source)), await this.media.probe(output)];
-    if (!after.width || after.width !== before.width || after.height !== before.height ||
-        Math.abs(after.duration - before.duration) > Math.max(0.15, 2 / after.fps) ||
-        Math.abs(after.fps - before.fps * multiplier) > 0.5) {
-      throw new WorkflowError('INVALID_MEDIA', 'Master interpolation must keep size and duration and multiply the frame rate');
+    const target = state.interpolation?.master;
+    if (!target) throw new WorkflowError('INTERPOLATION_TARGET_MISSING', 'Request master interpolation before running the worker');
+    if (!pendingMasterInterpolation(state)) { state.stage = 'release_checkpoint'; return; }
+    if (!state.master) throw new WorkflowError('MASTER_REQUIRED', 'Render the master before interpolating');
+    const sourceRel = await this.masterSource(store, state);
+    if (!sourceRel) {
+      state.stage = 'upscale';
+      return;
     }
-    const { copyFileSync } = await import('node:fs');
-    const derivedFrom = source.includes('master.2k') ? 'master-2k-r' + state.revision : 'master-r' + state.revision;
-    registerAsset(store.root, { id: 'master-x' + multiplier + '-r' + state.revision, localPath: output, kind: 'interpolated', derivedFrom, metadata: after });
-    copyFileSync(output, store.path('exports/master.x' + multiplier + '.mp4'));
-    state.output = 'exports/master.x' + multiplier + '.mp4';
-    state.stage = 'release_checkpoint';
+    try {
+      const record = await this.runInterpolation(ctx, {
+        target, multiplier: target.multiplier, sourceRel,
+        historyBase: 'exports/history/master-x{m}-r' + state.revision + '-{src}-{model}-s{serial}.mp4',
+        assetBaseId: 'master-x{m}-r' + state.revision + '-s{serial}',
+        derivedFrom: state.upscale?.assetId ?? state.masterAssetId, tolerance: 0.15,
+        onDiscardCompleted: () => { if (state.output?.includes('master.x')) state.output = undefined; },
+      });
+      const pointerRel = 'exports/master.x' + target.multiplier + '.mp4';
+      mkdirSync(dirname(store.path(pointerRel)), { recursive: true });
+      copyFileSync(store.path(record.outputPath!), store.path(pointerRel));
+      state.output = pointerRel;
+      state.stage = 'release_checkpoint';
+    } catch (error) {
+      const wrapped = error instanceof WorkflowError ? error : new WorkflowError('INTERPOLATION_FAILED', error instanceof Error ? error.message : String(error));
+      target.failed = {
+        multiplier: target.multiplier,
+        ...(existsSync(store.path(sourceRel)) ? { sourceSha256: await fileSha256(store.path(sourceRel)) } : {}),
+        model: this.interpolationModel(),
+        error: wrapped.message,
+        at: new Date().toISOString(),
+      };
+      throw wrapped;
+    }
   }
 
   renderDoc(root: string, format: 'md' | 'html' = 'md') {

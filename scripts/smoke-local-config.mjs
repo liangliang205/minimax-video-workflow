@@ -50,9 +50,9 @@ try {
     [process.execPath, [join(adapters, 'comfyui-interpolate.mjs'), '--input', video, '--output', output,
       '--server', 'http://127.0.0.1:8191', '--multiplier', '2']],
     [process.execPath, [join(adapters, 'comfyui-music3.mjs'), '--executable', process.execPath, '--workflow', workflow,
-      '--prompt', 'Smoke only', '--output', join(dir, 'bgm.wav')]],
+      '--prompt', 'Smoke only', '--lyrics', '[Instrumental]', '--output', join(dir, 'bgm.wav')]],
     [python, [...pythonPrefix, join(adapters, 'diffusers-music3.py'), '--model', 'smoke-only', '--prompt', 'Smoke only',
-      '--output', join(dir, 'bgm.wav')]],
+      '--lyrics', '[Instrumental]', '--output', join(dir, 'bgm.wav')]],
   ];
   for (const [exe, argv] of cases) {
     const { stdout } = await execute(exe, [...argv, '--dry-run'], { timeout: 30000 });
@@ -67,7 +67,7 @@ try {
         output: join(dir, role + (role.startsWith('local_') ? '.wav' : '.mp4')),
         role: 'shot', quality: 'draft', timeline: '[]', materials: '[]', duration: '1', aspectRatio: '4:3', multiplier: '2',
         resolution: '480P', model: role === 'upscale' ? 'seedvr2' : config.minimax.music.localModel,
-        prompt: 'Smoke only', vramProfile: 'auto', ffmpeg: interpolate(config.tools.ffmpeg, {}),
+        prompt: 'Smoke only', lyrics: '[Instrumental]', vramProfile: 'auto', ffmpeg: interpolate(config.tools.ffmpeg, {}),
       };
       const { stdout } = await execute(interpolate(profile.executable, fields),
         [...profile.args.map(arg => interpolate(arg, fields)), '--dry-run'], { cwd: dir, timeout: 30000 });
