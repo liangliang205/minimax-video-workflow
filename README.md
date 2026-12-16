@@ -30,8 +30,9 @@
 4. **强编排与资金安全**：
    - 继承 VAO（Video Agent Orchestrator）核心机制：**Server-Driven Ticket 工单协议**、**五重付费预检 + `UNKNOWN` 硬熔断**、**File-as-State + Git 自动提交**、**VSR / ComfyUI 仅用户显式要求才触发的硬门禁**。
 
-## 权威设计文档索引
+## 权威设计文档与创作规程分类索引
 
+### 核心架构与系统规范
 | 文档 | 内容范围 |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 总体四层架构、Server-Driven Ticket 状态机、混合镜头流水线与成本护栏 |
@@ -39,11 +40,21 @@
 | [docs/minimax-capabilities-spec.md](docs/minimax-capabilities-spec.md) | MiniMax 全栈能力矩阵（M4 / H3 Image / H3 Video / TTS / BGM / ASR）与官方 OpenAPI / MMX CLI 双通道契约 |
 | [docs/tools-integration-spec.md](docs/tools-integration-spec.md) | HyperFrames / FFmpeg / VSR / ComfyUI 集成契约与零硬编码薄适配器规范 |
 | [docs/codex-implementation-spec.md](docs/codex-implementation-spec.md) | **Codex 实施交接规范**：Phase 1–4 文件清单、不可妥协铁律、官方 API 校验规则与零付费验收命令 |
-| [docs/h3-storyboard-guide.md](docs/h3-storyboard-guide.md) | **H3 分镜与表演指南**：借鉴 h3-storyboard 的分镜、表演、参考图与剪接验收原则（已适配本仓库 4–15 秒云端约束） |
-| [docs/hyperframes-authoring-guide.md](docs/hyperframes-authoring-guide.md) | **HyperFrames 代码镜头与总剪辑指南**：确定性时间线、中文字体与安全区、Registry 复用、渲染前自检（来自 HyperFrames Skills 调研报告） |
-| [docs/speech-generation-guide.md](docs/speech-generation-guide.md) | **语音生成指南**：中文音色与模型选择、计费字符、送读稿与停顿/语气标签、词级时间线换算、混音小样验证（来自 MiniMax Speech Skills 调研报告与官方 T2A 文档核对） |
-| [docs/music-generation-guide.md](docs/music-generation-guide.md) | **音乐生成指南**：Music 3 三段式 Caption、歌词与段落标签、纯音乐判定、渠道限制、本地 ComfyUI/Diffusers 与时间线验收（来自 MiniMax Music Skills 调研报告与官方 music-generation 文档核对） |
-| [docs/script-craft-guide.md](docs/script-craft-guide.md) | **剧本创作与审稿指南**：前提、冲突、对白、信息揭晓与结尾兑现，题材路由，审稿指令与剧本到分镜的字段映射（来自剧本设计 Skills 调研报告，确定性落地） |
+| [docs/script-version-management.md](docs/script-version-management.md) | **剧本版本管理设计**：基于项目 Git 的只读版本历史、结构化差异对比与受控恢复 |
+
+### 创作与制作规程（按制作阶段分类）
+| 分类 | 文档 | 内容范围 |
+|---|---|---|
+| **一、前期创作（剧本与分镜）** | [docs/script-craft-guide.md](docs/script-craft-guide.md) | **剧本创作与审稿指南**：前提、冲突、对白、短视频前 3 秒钩子、信息揭晓、结尾兑现与 `dramatic_intent` 映射 |
+| | [docs/h3-storyboard-guide.md](docs/h3-storyboard-guide.md) | **H3 分镜、表演与写词模式指南**：分镜节拍、表演、参考构图、官方 T2VA/I2VA/FL2VA/L2VA/Ref2VA 写词细则与片尾余量 |
+| | [docs/cinematography-guide.md](docs/cinematography-guide.md) | **摄影视听语言、布光与跨镜连戏指南**：SCLCAM 顺序、景别/焦段/角度速查、布光情绪、180° 轴线与连戏短语 |
+| **二、视觉生成（图像定妆与编辑）** | [docs/image-generation-guide.md](docs/image-generation-guide.md) | **H3 Image 图像提示词、定妆与参考图编辑指南**：六步规划、任务先于风格、引号逐字与禁字声明、行列网格、`<Picture N>` 三段式编辑与连戏锁 |
+| **三、代码视频与动效设计** | [docs/hyperframes-authoring-guide.md](docs/hyperframes-authoring-guide.md) | **HyperFrames 工程与总剪辑指南**：确定性时间线、中文字体与安全区、Registry 复用、渲染前自检 |
+| | [docs/motion-design-guide.md](docs/motion-design-guide.md) | **代码视频动效美学、矢量衔接与反 PPT 指南**：Motion Doctrine 矢量连续律、单向流、禁待机抖动、高潮前静默、迪士尼 12 原则工程落地、接力字效与防白闪 |
+| **四、音频与配乐（语音 / BGM / SFX）** | [docs/speech-generation-guide.md](docs/speech-generation-guide.md) | **语音生成指南**：中文音色与模型选择、计费字符、送读稿与停顿/语气标签、词级时间线换算、混音小样验证 |
+| | [docs/music-generation-guide.md](docs/music-generation-guide.md) | **音乐生成指南**：Music 3 三段式 Caption、18 类曲风路由与五级约束优先级、歌词与段落标签、本地 ComfyUI/Diffusers 与指纹失效 |
+| | [docs/sound-design-guide.md](docs/sound-design-guide.md) | **视频音效设计（SFX）与声画卡点指南**：克制/有因/统一材质铁律、标准声画映射表、点击/打字/卡片/Drop/Logo 收尾对齐帧与响度边界 |
+| **五、剪辑与后期** | [docs/video-editing-guide.md](docs/video-editing-guide.md) | **视频剪辑节奏、节拍切镜、字幕样式与避让混音指南**：压缩剪辑、H3 片尾收刀、J/L-cut、节拍换算 `round(t*fps)`、分层 Ducking 与移动端静音可读字幕 |
 
 ## 安装与使用
 

@@ -91,7 +91,24 @@
 4. **时间线**：核对 30fps 卡点无累计漂移；片尾音乐完整收束，混音后对白清晰。
 5. **交付记录**：记录模型、Caption、歌词、seed（本地）、候选版本与重做次数；母带保留无损 WAV。测试模拟只证明引擎与工单逻辑，不证明某个账号、本地显存或听感已实测。
 
-## 九、在本仓库中的落点
+## 九、官方 `music-caption-rewriter` 曲风路由与约束优先级（静态吸收）
+
+依据 `MiniMax-AI/MiniMax-Music3` 官方 `skills/music-caption-rewriter`（`SKILL.md` + `references/genre-router.md`），写精准三段式 Caption 时遵循以下规则（无需安装 1,000 份模板包）：
+
+1. **五级约束优先级**：① 用户显式要求与排除项 > ② 歌词段落标签的局部指令 > ③ Caption 强暗示 > ④ 曲风参考特征 > ⑤ 保守默认。绝不静默反转用户指定的纯音乐/人声、音色性别、速度限制或禁用的乐器。
+2. **反编造与反复述纪律**：
+   - **严禁在 Caption 里引述、改写或总结歌词正文**（歌词仅用来判断整体情绪张力，可执行指令只看 `[Verse]` 等方括号标签）。
+   - 未明确要求时，**不编造精确 BPM、调号（key/scale）或孤立技术参数**，用速度区间或定性拍感即可。
+   - **纯音乐的 `Vocal Details` 必须写清“由哪种主奏乐器或音色承担主旋律”**（例如独奏钢琴、柔和合成器主音或大提琴），而不只写一句“无人声”。
+   - **`Arrangement` 写成按段落推进的时间线**（约 250–450 英文词，逐段写明乐器进入、演变、转折与撤出），不要写成静态器材清单。
+3. **18 类曲风渐进路由速查**（先看主曲风、律动与配器，不要单凭 `cinematic / emotional / epic / dark / 燃` 等情绪修饰词误判曲风；融合风格采用“1 主族 + 至多 1 辅族”）：
+   - 华语/东亚：`east-asian-modern`（电音/R&B/摇滚现代编曲）、`east-asian-ballad-heritage`（抒情/原声/国风流行）
+   - 律动/人声：`modern-rnb-neo-soul`、`soul-blues-gospel`、`hip-hop-rap`、`jazz-swing-big-band`、`traditional-vocal-stage`
+   - 影视/情绪：`cinematic-pop-ballad`（影视人声歌）、`cinematic-orchestral-epic`（仅当交响/预告片配乐为主体时）
+   - 电子/舞曲：`electronic-synth-ambient-pop`（合成器/氛围流行）、`dance-pop-disco-funk`（迪斯科/放克律动）、`club-edm-house-trance`（俱乐部 Drop/House/Techno）
+   - 摇滚/民谣/原声：`pop-alternative-rock`、`metal-heavy-rock`、`contemporary-folk-acoustic`、`roots-traditional-global`（凯尔特/中国传统民族乐器为主）、`country-americana`、`general-pop-ballad`（仅无明确曲风线索时兜底）
+
+## 十、在本仓库中的落点
 
 | 位置 | 内容 |
 | --- | --- |
@@ -105,11 +122,11 @@
 | `src/init-stage/doc-renderer.ts`、`plan-audit.ts` | 导演稿显示配乐字段；禁词扫描覆盖 Caption/歌词 |
 | `scripts/adapters/comfyui-music3.mjs` | 识别已有三段 Caption 不二次包裹；按纯音乐/人声切换 Vocal Details；透传 `--lyrics` |
 | `config/providers.example.yaml`、`scripts/smoke-local-config.mjs` | `sampleRate`、渠道注释、本地 args 的 `{{lyrics}}` 与 dry-run 字段 |
-| 本指南 | 制作、渠道边界、时间线与验收清单 |
+| 本指南 | 制作、曲风路由、渠道边界、时间线与验收清单 |
 
-## 十、未采纳
+## 十一、未采纳
 
-- 不安装或复刻报告中的社区技能/提示词仓库（`music-caption-rewriter`、`Cicaba/minimax-m3-prompts` 等）；本仓库只用官方 HTTP/ComfyUI/Diffusers 契约与确定性守卫。
+- 不整包安装 `music-caption-rewriter` 的 1,000 份离线模板文件或社区提示词仓库（如 `Cicaba/minimax-m3-prompts`）；仅吸收其 18 类曲风路由、五级约束优先级与三段式写词纪律。
 - 不接入 `mmx music generate`（当前 mmx 无此命令）、`music-2.6-free`（已停服）或 `music-cover` 覆盖模型（需要参考音频，不在本次范围）。
 - 不自动调用付费音乐接口；平台 `music-3.0` 仅用于历史已付费账号或明确配置的独立平台模式。
 - 不给 `diffusers-music3.py` 猜加 `max_duration`、seed 等参数；不对 8GB 显存能否跑通、分块解码听感或社区写词效果作未实测承诺。

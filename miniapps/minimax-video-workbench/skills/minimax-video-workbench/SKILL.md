@@ -9,19 +9,45 @@ description: 当用户要创建或继续视频项目、使用 MiniMax 生成媒�
 
 1. 确认当前项目。环境查找由 Agent 负责。工作台只展示已回填报告，不主动探测。使用下方核查及回填步骤。
 2. 每次调用工具都显式传 `projectDir`（`mvw_request_approval` 同样如此）。工作台不会回退到上一次的项目目录。项目目录以工作台页面在当前工作区显示的为准；不确定时先问用户，不要猜测，也不要沿用其他对话或其他工作区的项目。以引擎返回的状态和工单为准，每次只推进当前合法步骤。
-3. 仅加载这一步需要的规程。
+3. 按当前制作阶段与任务分类，**仅加载这一步需要的规程**：
 
+### 一、前期创作（剧本与分镜）
 | 当前任务 | 读取 |
 | --- | --- |
-| 学习宿主能做什么，选择模型或核对额度 | [MiniMax 能力与选择规则](references/minimax-capabilities.md) |
-| 新建项目、同步剧本、生成媒体、运行本地工序 | [制作与工单](references/production.md) |
-| 镜头质检、用户审批、交付或恢复未知任务 | [审阅、审批与验收](references/review.md) |
-| 查看剧本版本历史、对比差异或恢复历史剧本 | [剧本版本历史与恢复](references/script-versions.md) |
-| 编写分镜、镜头表演、参考构图或验收 H3 成片 | [H3 分镜与表演指南](references/h3-storyboard-guide.md) |
-| 编写或验收 HyperFrames 代码镜头、总剪辑 | [HyperFrames 代码镜头与总剪辑指南](references/hyperframes-authoring-guide.md) |
+| 写剧本、短视频前 3 秒钩子、补冲突与台词、审稿或整理定稿 | [剧本创作与审稿指南](references/script-craft-guide.md) |
+| 编写 H3 分镜、镜头表演、官方 5 模式写词与片尾余量 | [H3 分镜、表演与写词模式指南](references/h3-storyboard-guide.md) |
+| 设计景别焦段、SCLCAM 构图、布光情绪、180° 轴线与跨镜连戏 | [摄影视听语言、布光与跨镜连戏指南](references/cinematography-guide.md) |
+
+### 二、视觉生成（图像定妆与参考图编辑）
+| 当前任务 | 读取 |
+| --- | --- |
+| 写 H3 Image 文生图、角色/场景/道具定妆连戏锁或 `<Picture N>` 改图 | [H3 Image 图像提示词、定妆与参考图编辑指南](references/image-generation-guide.md) |
+| 确认宿主工具能力、模型选型与额度边界 | [MiniMax 能力与选择规则](references/minimax-capabilities.md) |
+
+### 三、代码视频与动效设计（HyperFrames）
+| 当前任务 | 读取 |
+| --- | --- |
+| 编写或自检 HyperFrames 代码镜头与总剪辑（确定性 seek / 字体 / 安全区 / Registry） | [HyperFrames 代码镜头与总剪辑指南](references/hyperframes-authoring-guide.md) |
+| 提升动效质感、矢量衔接、反 PPT 接力字效、迪士尼 12 原则与防切镜白闪 | [代码视频动效美学、矢量衔接与反 PPT 指南](references/motion-design-guide.md) |
+
+### 四、音频与配乐（语音 / BGM / SFX）
+| 当前任务 | 读取 |
+| --- | --- |
 | 写旁白/对白、处理停顿与读法、配音与字幕同步 | [语音生成指南](references/speech-generation-guide.md) |
-| 写配乐描述/歌词、选纯音乐或人声、本地配乐与卡点 | [音乐生成指南](references/music-generation-guide.md) |
-| 写剧本、补冲突与台词、审稿或整理定稿 | [剧本创作与审稿指南](references/script-craft-guide.md) |
+| 写 Music 3 三段式 Caption、18 类曲风路由、歌词与本地配乐 | [音乐生成指南](references/music-generation-guide.md) |
+| 设计 UI/动效/转场音效（SFX）、对齐帧、静音落版与混音层次 | [视频音效设计（SFX）与声画卡点指南](references/sound-design-guide.md) |
+
+### 五、剪辑与后期
+| 当前任务 | 读取 |
+| --- | --- |
+| 压缩剪辑节奏、J/L-cut、节拍同步切镜、分层 Ducking 与移动端字幕排版 | [视频剪辑节奏、节拍切镜、字幕样式与避让混音指南](references/video-editing-guide.md) |
+
+### 六、流程治理（工单、审阅、版本、环境）
+| 当前任务 | 读取 |
+| --- | --- |
+| 新建项目、同步剧本、领取宿主媒体工单、运行本地工序 | [制作与工单](references/production.md) |
+| 镜头质检、用户原生审批、交付或恢复未知任务 | [审阅、审批与验收](references/review.md) |
+| 查看剧本版本历史、对比差异或受控恢复历史剧本 | [剧本版本历史与恢复](references/script-versions.md) |
 
 ## 每轮的约束
 
@@ -33,11 +59,11 @@ description: 当用户要创建或继续视频项目、使用 MiniMax 生成媒�
 - 审核策略按镜头类型分开：代码视频默认每种风格确认一次（`style_checkpoint` 用 `approve_style` 确认配色、字体、版式、字幕、动效与转场，同风格后续镜头自动质检，失败自动修复复检，达到上限进入 `code_qa_failed`）；AI 视频默认逐镜暂停（`human_checkpoint`）；最终发布始终由用户手动确认。不要为了跳过代码镜头审核而打开全局自动审批。
 - 环境管理统一入口：`mvw_environment_report` / `mvw_environment_plan` / `mvw_environment_verify` / `mvw_environment_job` 均为只读；页面只读展示你回填的核查结果，不提供安装按钮。生成计划不等于获准安装：需要安装缺项时，先调用 `mvw_environment_plan` 生成计划，再用 `mvw_request_approval`（`type=install_environment`，传 `planId`、`planHash` 与用户选择的 `itemIds`）生成清单，把返回的 `reviewMarkdown` 贴到普通消息并用原生 `ask_user` 明确确认，收到确认后才调用 `mvw_apply_approval` 启动受控安装；用 `mvw_environment_job` 查看进度与复检。批准绑定计划哈希、项目指纹、位置与范围（15 分钟有效，取消即不写入）。复检区分工具、服务、模型与真实执行，`dry-run` 通过不代表模型就绪，也绝不触发付费调用；复检成功后回到原制作步骤，不自动重发请求，也不自动开启其他增强。
 - 创建项目时 `resolution` 与 `budgetCap` 均可省略。未设置预算上限时不拦截花费，但付费前仍须说明预估费用并取得用户确认。AI 视频镜头在 `video_prompt` 工单中按镜头选择分辨率：先看 `context.model`、`allowedResolutions` 和 `resolutionRequired`，需要时在提交结果中带上受模型支持的 `resolution`；`video_route.resolution_override` 优先于提示词阶段的选择。
-- 视频提示词按 `context.promptStructure` 的官方分节顺序组织（分节名不是 API 参数），描述用英文并保留原语言对白、歌词和画内文字。Ref2VA 参考合计最多 12 项，且音频需搭配参考图或视频。参考图编辑按输入顺序使用 `<Picture 1>`…（最多 16 张）。H3 Image 返回后需检查 `failed_count` 与 `failures`，扩写文本记入资产元数据；不要自动重复提交同步图像请求。
-- 分镜与提示词以工单上下文为准：剧本类工单按 `context.storyboardGuide`（先定感受再定机位、单镜最多 3 个表情节拍、原生对白镜头不追加说完后的拍子），`video_prompt` 按 `context.promptCraft`（固定机位一句带过、不写静止否定、动作以执行部位为主语、跨镜重述特征），`shot_review` 按 `context.tailMarginSec` 检查片尾崩解并收紧剪接；细则见 [H3 分镜与表演指南](references/h3-storyboard-guide.md)。
-- 代码镜头与总剪辑遵守 `context.hyperframesGuide`（总剪辑另看 `context.masterGuide`）：逐帧 seek 必须确定，GSAP 注册 `window.__timelines`，中文字体放 `assets/fonts/` 并写 `@font-face`，关键文字留在 80% 标题安全区，组件先用 `catalog` 英文检索再 `add`；提交前运行 `lint`、`check --json`（`browserSkipped` 不算通过）与 `snapshot`。细则见 [HyperFrames 代码镜头与总剪辑指南](references/hyperframes-authoring-guide.md)。
+- 图像定妆与编辑遵守 `context.imageGuide`：按「用途 → 版式 → 画幅 → 主体动作 → 可见风格 → 文字/禁字」六步规划，用可见光影材质替代空洞质量词；无字显式写 `The image contains no text, letters or numbers.`，有字逐字加引号；网格写 `rows × columns`；参考图编辑按 `<Picture 1>`…（最多 16 张）采用「源图职责 → 变更与保留 → 最终画面」三段式，同角色/道具定妆保留连戏锁定词。H3 Image 返回后需检查 `failed_count` 与 `failures`，扩写文本记入资产元数据；不要自动重复提交同步图像请求。细则见 [H3 Image 图像提示词、定妆与参考图编辑指南](references/image-generation-guide.md)。
+- 视频提示词按 `context.promptStructure` 的官方分节顺序组织（分节名不是 API 参数），描述用英文并保留原语言对白、歌词和画内文字；按 SCLCAM 顺序写具体景别、焦段、光影方向与 180° 轴线连戏，严卡 4–15s 时长并明确首尾帧衔接与跨分节 `<Picture/Video/Audio N>` 标签一致。Ref2VA 参考合计最多 12 项，且音频需搭配参考图或视频。细则见 [H3 分镜、表演与写词模式指南](references/h3-storyboard-guide.md) 与 [摄影视听语言、布光与跨镜连戏指南](references/cinematography-guide.md)。
+- 代码镜头与总剪辑遵守 `context.hyperframesGuide`、`context.motionGuide` 与 `context.masterGuide`：逐帧 seek 必须确定，GSAP 注册 `window.__timelines`，中文字体放 `assets/fonts/` 并写 `@font-face`，关键文字留在 80% 标题安全区，组件先用 `catalog` 英文检索再 `add`；动效遵守矢量连续律（同轴同向、Z 轴缩放符号守恒、全片单一主导流、禁用无意义待机抖动、高潮前 0.3–0.75s 静默、禁用 `bounce.out`/`elastic.out`、五段式文字接力）；总剪辑 `#root` 铺不透明实底防转场白闪，按 J/L-cut、节拍 `round(t*fps)`、移动端静音可读字幕与分层避让混音制作；提交前运行 `lint`、`check --json`（`browserSkipped` 不算通过）与 `snapshot`。细则见 [HyperFrames 代码镜头与总剪辑指南](references/hyperframes-authoring-guide.md)、[代码视频动效美学指南](references/motion-design-guide.md) 与 [视频剪辑与后期指南](references/video-editing-guide.md)。
 - 语音合成遵守 `context.speechGuide`：中文项目显式指定中文音色；`request.lines[].text` 是送读稿、`displayText` 是显示稿；停顿 `<#x#>` 只能放在两段可发音文字之间（0.01–99.99 秒、最多两位小数、不叠加）；按 `request.subtitle` 决定词级或句级时间戳；回传旁白音频须带 `voiceId`，字幕用 `subtitlesPath` 回传 JSON。细则见 [语音生成指南](references/speech-generation-guide.md)。
-- 配乐遵守 `context.musicGuide`：bgm 轨用 `caption`（三段式：Global Metadata / Vocal Details / Arrangement，≤2000 字符）、`lyrics`（≤3500 字符）与 `is_instrumental`；纯音乐不填歌词，非纯音乐必须提供歌词，不要把 Speech 2.8 的 `<#x#>` 停顿或 `(laughs)` 等语气标签写进歌词。配旁白时在 Arrangement 留下空间并按 cues ducking；解说片先锁语音、MV/动效先锁音乐；交付前先单听音乐检查结尾是否截断。宿主音乐工单按 `request` 的 `prompt/lyrics/instrumental` 执行；本地配乐由工单 `localWorker: bgm` 触发。细则见 [音乐生成指南](references/music-generation-guide.md)。
+- 音效与配乐遵守 `context.musicGuide` 与 `context.soundGuide`：bgm 轨用 `caption`（三段式：Global Metadata / Vocal Details / Arrangement，≤2000 字符）、`lyrics`（≤3500 字符）与 `is_instrumental`；按 18 类曲风先看主曲风/律动再定修饰词，严禁在 Caption 复述歌词或无据编造精确 BPM/调号，纯音乐在 `Vocal Details` 写明主旋律乐器；纯音乐不填歌词，非纯音乐必须提供歌词且禁写 Speech 停顿/语气标签。SFX 遵循克制（约 5 个/10s）、有因发声与统一材质色板，对齐点击帧/卡片 50% 行程/运动速度峰值/Drop 强拍，Logo 落版前留 0.2–0.7s 近静音。细则见 [音乐生成指南](references/music-generation-guide.md) 与 [视频音效设计指南](references/sound-design-guide.md)。
 - 剧本创作遵守 `context.scriptGuide`：先写清一句话前提（谁、眼下要做什么、失败失去什么）与每场可表演的改变，冲突双方都有理由且下一步互相妨碍，台词遮住角色名仍可分辨，信息揭晓时机与结尾兑现要有意设计；保留作者已确认事实与逐字原稿，改写时单列理由与可能失去的信息。本镜意图写 `shots[].dramatic_intent`（≤500 字，只供导演与审稿，不写进 H3 Prompt）；H3 节拍 `start_state` 与 `end_state` 相同会得到 `PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收）。只写剧本与分镜内容，不添镜头参数，也不提前生成视频。细则见 [剧本创作与审稿指南](references/script-craft-guide.md)。
 - 剧本版本历史来自项目自身 Git（只读），用 `mvw_script_versions` / `mvw_script_version` / `mvw_script_diff` 查看与对比。恢复历史剧本必须先调用 `mvw_request_approval`（`type=restore_script`，传 `projectDir`、`targetCommit` 与可选 `note`）生成只读预览，贴出 `reviewMarkdown` 并在原生 `ask_user` 中取得用户明确确认后，才能调用 `mvw_apply_approval` 执行；不得替用户确认，也不要尝试直接调用未暴露的恢复工具。恢复只创建新修订并停在 `script_checkpoint`，不自动生成、超分或发布；细则见 [剧本版本历史与恢复](references/script-versions.md)。
 - 用实际工单状态、已登记产物或检查结果作为完成证据。素材不全、权限未授权或结果未知时，报告具体阻塞，维持当前检查点。

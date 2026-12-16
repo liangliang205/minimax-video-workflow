@@ -36,6 +36,7 @@
 - **连载**：先维护人物与规则的一致性（`anchors.entities`、`style_bible`、`constraints`），再写单集；重复的开场和关系设定先合并。
 - **知识口播与解说**：开头抛一个可回答的问题，中段给证据与限定条件（回查原稿），结尾给观众能做出的判断；必须出现的事实放进 `required_fact`。
 - **产品片与短广告**：先选一个用户困境与核心卖点，再写真实操作与可验证结果；功能效果必须有依据，不虚构数据；按实际时长裁剪结构，不把长片结构套进短广告。
+- **短视频前 3 秒钩子与留存节拍**（吸收社区短视频编剧方法）：开场 3 秒内必须抛出明确冲突、反差结果或可回答的问题，跳过寒暄与背景铺垫；中段每隔 5–10 秒至少有一次新证据、新视角或局势反转；结尾 2 秒内完成对开头承诺的兑现与收束。
 - **已定稿稿件的格式整理**：统一对白、动作、画外音、音效、画面文字的标记与人名；保留昵称、称呼差异与亲疏关系；清理定稿前先得到作者确认。
 
 ## 5. 可复用的审稿指令
@@ -83,5 +84,5 @@
 - `src/init-stage/plan-audit.ts`：`PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收）；`dramatic_intent` 参与全局 `forbidden_term` 扫描（仅 `scope: all`），不按 `prompt` / `dialogue` 范围检查。
 - `src/engine/orchestrator.ts`：`script_author` / `script_sync` / `script_sync_from_md` 工单注入 `context.scriptGuide`。
 - `templates/external-script-prompt.md`：新增“剧本创作与审稿（必须遵守）”一节与 `dramatic_intent` 示例。
-- 相关指南：[H3 分镜与表演指南](h3-storyboard-guide.md)、[语音生成指南](speech-generation-guide.md)、[HyperFrames 代码镜头与总剪辑指南](hyperframes-authoring-guide.md)、[音乐生成指南](music-generation-guide.md)。
+- 相关指南：[H3 分镜与表演指南](h3-storyboard-guide.md)、[摄影视听语言、布光与跨镜连戏指南](cinematography-guide.md)、[H3 Image 图像提示词指南](image-generation-guide.md)、[语音生成指南](speech-generation-guide.md)、[HyperFrames 代码镜头与总剪辑指南](hyperframes-authoring-guide.md)、[代码视频动效美学指南](motion-design-guide.md)、[音乐生成指南](music-generation-guide.md)、[视频音效设计指南](sound-design-guide.md)、[视频剪辑与后期指南](video-editing-guide.md)。
 - **未采纳**：安装或运行报告中的第三方技能；照搬其他 VAO 的 `extensions`、`Two-Keys.vao.json`、`auditScriptPlan` 命名；同题盲测；播放量或完播率预测；把调研中的市场与合规结论当作本仓库结论。

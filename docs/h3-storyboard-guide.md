@@ -38,12 +38,24 @@
 - **完整视频才能判断动作**，静帧只能看构图与姿势；可在本地用 PSNR 辅助比对，但结论仍以完整视频与关键帧复核为准。
 - `ref_audio_0` 之类的参考音频槽位只驱动嘴型/呼吸，不保证稳定音色；需要固定音色时仍由 TTS 与同一 `voice_id` 负责。
 
-## 五、在本仓库中的落点
+## 五、官方 H3 写词模式与衔接细则（吸收 `MiniMax-AI/MiniMax-H3@h3-prompt-writing`）
+
+- **五种模式时间线职责**：
+  - `t2va`：从零构建完整的声画时间线。
+  - `i2va_first`：从首帧精确出发向前推进，明确首帧如何自然过渡到后续动作。
+  - `i2va_first_last`：清晰交代从首帧到尾帧的连续物理路径，不发生跳变。
+  - `i2va_last`：合理推导开场状态并平稳收敛至给定尾帧。
+  - `r2va`：按 `subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music` 六段组织。
+- **跨分节标签一致**：所有参考标签（`<Picture 1>`、`<Video 1>`、`<Audio 1>`）在全部段落中编号与指代完全一致，不得出现未定义或悬空标签。
+- **严卡 4–15 秒真实时长**：描述里的动作量与事件节奏必须与所选整数秒数匹配，不把 30 秒剧情塞进 6 秒镜头，不写梗概式总结，用具体声画细节替代 `cinematic` / `beautiful` 等抽象词。
+- 摄影景别、焦段、布光与 180° 轴线规范见 [摄影视听语言、布光与跨镜连戏指南](cinematography-guide.md)。
+
+## 六、在本仓库中的落点
 
 | 位置 | 内容 |
 | --- | --- |
 | `src/engine/orchestrator.ts` `context.storyboardGuide` | 剧本类工单（`script_author` / `script_sync` / `script_sync_from_md`）的分镜提示 |
-| `context.promptCraft` | `video_prompt` 工单的提示词写法：固定机位、无否定静止、对白与续接、动作主语、尺寸、脸占比、跨镜重述、参考图从属 |
+| `context.promptCraft` | `video_prompt` 工单的提示词写法：固定机位、无否定静止、对白与续接、动作主语、尺寸、脸占比、跨镜重述、参考图从属、SCLCAM 构图与首尾帧/时长对齐 |
 | `context.tailMarginSec` | `shot_review` 工单（H3 镜头）的片尾余量 1.5 秒 |
 | `PLAN_AUDIT_BEAT_DENSITY` | H3 镜头 beats 超过 3 个时的 warning（不拒收） |
 | `PLAN_AUDIT_SPEECH_BEAT_CONFLICT` | `native_speech` 镜头在最后一条对白后仍有镜内节拍时的 warning（不拒收） |
