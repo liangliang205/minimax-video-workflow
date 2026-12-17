@@ -42,7 +42,7 @@ source:                           # 原稿溯源
 global:
   title: 视频标题
   genre: 科普
-  style_bible: 画风、光影、镜头语言、色彩总纲（一段话）
+  style_bible: 画风、光影、镜头语言、色彩总纲（若含代码镜头，同时明确写一段「代码视频风格：…」说明版式、色板与动效）
   audio_strategy: hybrid          # tts_voiceover | native_video_audio | hybrid | music_only
   target_duration_sec: 5          # 可选
   duration_tolerance_sec: 3       # 可选，默认 max(2, 目标时长×5%)

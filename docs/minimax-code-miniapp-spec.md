@@ -1,4 +1,6 @@
-# MiniMax Code 视频制作工作台实施设计
+# MiniMax Code 视频制作工作台实施设计（历史首版归档）
+
+> **状态说明（已演进）**：本文档为轻应用首版立项设计稿。当前 **MiniReel（`v0.2.4`）** 已演进为「**纯阅览看片台 + 全部写操作/建项/审批/环境安装经 MiniMax Code 对话与托管 MCP 执行**」的架构，页面不再提供建项、导入剧本、运行后台步骤或引擎目录表单。现行权威规范请以 [docs/workbench-ux-spec.md](workbench-ux-spec.md) 与 [miniapps/minimax-video-workbench/README.md](../miniapps/minimax-video-workbench/README.md) 为准。
 
 ## 目标与范围
 

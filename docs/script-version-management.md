@@ -1,6 +1,10 @@
 ﻿# 工作台剧本版本管理
 
-**交付给 MiniMax Code 的产品与实施设计**　｜　基于工作台 0.1.21　｜　待实现
+**产品与实施设计**　｜　已实装（MiniReel `v0.2.4`）
+
+> **现行实装口径说明**：
+> - 页面保持严格只读、不提供前端直接恢复按钮；版本修订入口收敛在审阅台「概览」页内的 **`修订 · Vn`**（先展开审阅台内联「剧本修订」行内对比，再通过「版本记录与恢复」进入只读完整历史页）。
+> - 恢复历史剧本统一走 MiniMax Code 原生对话审批：`mvw_request_approval`（`type=restore_script`）生成 15 分钟有效预览 → 贴出 `reviewMarkdown` 并由宿主原生 `ask_user` 确认 → `mvw_apply_approval` 创建新修订并停在 `script_checkpoint`。详见 [miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/script-versions.md](../miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/script-versions.md)。
 
 ## 1. 用户要完成的事
 

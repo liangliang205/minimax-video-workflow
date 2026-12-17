@@ -11,7 +11,7 @@
 | **HyperFrames** | **双角色**：① 代码视频镜头渲染器；② 最终母版总剪辑合成器 | 常规流水线自动调度 | HTML/CSS/SVG/JS 工程 + 时间线 JSON + 音频/字幕 → MP4 |
 | **FFmpeg / ffprobe** | 确定性媒体底座（体检、精确抽尾帧、质检抽帧、音轨处理、响度标准化） | 常规流水线自动调度 | MP4 / WAV → JSON 元数据 / PNG 帧 / 标准化音视频 |
 | **VSR** | 硬字幕 / 水印擦除 | **硬门禁：仅用户显式要求** | 指定镜头 MP4 → 擦除后 MP4 |
-| **ComfyUI** | **双能力**：① 2K 整片超分（**硬门禁：仅用户显式要求**）；② 本地 `MiniMax-Music3` BGM 生成（宿主/平台 Music API 不可用时的次选降级） | 2K 超分硬门禁；BGM 仅在次选模式启用 | 768P 母版 MP4 → 2K 超分成片 MP4；三段 Caption / 歌词 → 32kHz WAV（`VAEDecodeAudioTiled` 分块解码；8GB 显存与拼接听感未实测） |
+| **ComfyUI** | **三项能力**：① AI 镜头逐段超分 / 2K 整片超分（**硬门禁：仅用户显式要求**，支持 `animevideo` / `seedvr2`，混合项目自动跳过代码镜头）；② RIFE 帧率插帧（**硬门禁：仅用户显式要求**，支持单镜与母版插帧，默认 `http://127.0.0.1:8191`）；③ 本地 `MiniMax-Music3` BGM 生成（默认 `http://127.0.0.1:8192`，宿主/平台 Music API 不可用时的次选降级） | 超分与插帧硬门禁；BGM 仅在次选模式启用 | 镜头/母版 MP4 → 2K 超分或高帧率插帧 MP4；三段 Caption / 歌词 → 32kHz WAV（`VAEDecodeAudioTiled` 分块解码；8GB 显存与拼接听感未实测） |
 
 ---
 
@@ -65,16 +65,18 @@ MiniMax M4 的前端代码能力极强，因此本项目中 **HyperFrames 不再
 
 ---
 
-## 5. ComfyUI 2K 超分（硬门禁·按需）
+## 5. ComfyUI 超分与 RIFE 帧率插帧（硬门禁·按需）
 
 - **与 H3 原生 2K / 768P→2K 再生接口的配合策略**：
   - **路径 1（云端直出）**：阶段 3 直接用 `MiniMax-H3` `2K` 档位生成，免超分；
   - **路径 2（云端再生）**：阶段 3 用 `768P` 试拍通过后，对重点镜头调用官方 `POST /v2/video_regeneration`（按 `source_task_id` 或 `base_video`）升级至原生 `2K`；
-  - **路径 3（本地 ComfyUI 超分）**：终剪完成后，若用户希望零云端额外计费将 `768P` 整片母版统一超分至 `2K`，显式触发 ComfyUI 超分。
-- **门禁铁律**：默认关闭。仅当用户通过 `mvw_human_decide` 显式提交 `request_upscale: true` 后才允许执行，**永不受安全自动批准模式影响**。
+  - **路径 3（本地 ComfyUI 超分）**：用户明确提出超分时，默认优先执行 **AI 镜头逐段超分**（`upscale_shot` / 托管 MCP `mvw_request_shot_upscale`，支持 `seedvr2` 或 `animevideo`，代码镜头自动跳过；产物存 `assets/upscale/<shotId>/`）；仅当用户明确要求整片增强时才走母版超分（`upscale`）。已发布项目执行逐镜超分仅新增独立素材，不覆盖原交付成片。
+- **ComfyUI RIFE 帧率插帧（`interpolate` / `interpolate_master`）**：
+  - 仅在用户明确要求提高帧率时由 `request_interpolate` / 托管 MCP `mvw_request_interpolate` 登记镜头或母版及目标倍率（默认服务地址 `http://127.0.0.1:8191`）。制作中严格按「VSR 擦除 → 超分 → 插帧 → 总剪辑」顺序执行。
+- **门禁铁律**：超分与插帧均默认关闭。仅当用户显式授权后才允许执行，**永不受安全自动批准模式影响**。
 - **适配器契约（`scripts/adapters/comfyui-upscale.mjs`）**：
-  - 输入：`--input <master.mp4> --output <master.2k.mp4> --model <animevideo|seedvr2> [--min-mbps <num>] [--dry-run]`
-  - 校验：执行前支持 `--dry-run` 零耗时校验路径；执行后校验输出文件非空且分辨率达到目标值，再登记为最终交付母版。
+  - 输入：`--input <video.mp4> --output <out.2k.mp4> --model <animevideo|seedvr2> [--min-mbps <num>] [--dry-run]`
+  - 校验：执行前支持 `--dry-run` 零耗时校验路径；执行后校验输出文件非空且分辨率达到目标值，再登记资产并记录来源、模型与哈希。
 
 ---
 

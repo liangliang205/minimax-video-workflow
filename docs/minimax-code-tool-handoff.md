@@ -1,4 +1,6 @@
-# 视频制作工作台工具交接清单
+# 视频制作工作台工具交接清单（历史联调快照）
+
+> **状态说明（历史快照）**：本文档记录早期联调阶段的任务清单，其中「托管 MCP 仅 6 个工具 / 页面执行审批与 VSR 超分入口」口径已过时。现行轻应用已定型为纯阅览页面，所有审批（`mvw_request_approval` / `mvw_apply_approval`）、环境管理（`mvw_environment_*`）、剧本版本（`mvw_script_*`）与后期申请（`mvw_request_shot_upscale` / `mvw_request_interpolate`）均通过托管 MCP + 原生对话问卷完成，详见 [miniapps/minimax-video-workbench/README.md](../miniapps/minimax-video-workbench/README.md)。
 
 目标是在 `D:/minimax_video_workflow` 中把 MiniMax Code 桌面端工作台、已有工作流引擎和本机工具跑通。先复用现有适配器与工作流状态机。严格按 `docs/codex-implementation-spec.md`、`docs/tools-integration-spec.md`、`docs/minimax-capabilities-spec.md` 和 `docs/minimax-code-miniapp-spec.md` 验收。`D:/video_agent_orchestrator` 仅供只读参考。
 

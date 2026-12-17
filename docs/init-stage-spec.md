@@ -66,7 +66,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 - `verbatim_coverage`: `'exact' | 'ordered_excerpts' | 'none'`（是否要求逐字覆盖原稿旁白/台词）
 
 ### 模块 2：`global`（全局创作契约）
-- `title` / `genre` / `style_bible`: 视觉画风、光影、镜头语言与色彩总纲
+- `title` / `genre` / `style_bible`: 视觉画风、光影、镜头语言与色彩总纲；若项目包含 `hyperframes_code` 代码镜头，应在 `style_bible` 中显式写出独立的 `代码视频风格` 说明（实际版式、色板、字阶与动效口径），供工作台直接读取展示
 - `audio_strategy`: `'tts_voiceover' | 'native_video_audio' | 'hybrid' | 'music_only'`
 - `target_duration_sec` / `duration_tolerance_sec`
 - `constraints[]`: 全局禁词（`forbidden_term`）、必含事实（`required_fact`）、合规红线（`compliance`）
@@ -77,7 +77,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
   - `kind`: `'character' | 'scene' | 'prop' | 'layout' | 'voice'`
   - `name` / `description`: 视觉外貌或声音特质描述
   - `parent_anchor_id` / `variant_label`: 支持同角色换装/同场景日夜变体
-  - `required_for_generation`: `boolean`（是否必须在阶段 2 先生成定妆图或绑定音色）
+  - `required_for_generation`: `boolean`（是否必须在阶段 2 先生成定妆图或绑定音色；实拍/美术可复用场景建议生成场景参考图 `assets/anchors/scene_*.jpg|png`，配音角色建议先产出 3–6 秒音色参考试听样音 `assets/anchors/voice_*.wav|mp3` 或 `assets/audio/voice_ref_*.wav|mp3` 供导演在 MiniReel 先行确认）
   - `voice_spec`（当 `kind === 'voice'` 时生效）：语速、情绪基调、目标 MiniMax 音色 ID 或克隆样本说明
 - `exclusions[]`: 显式声明不单独建锚点的元素及处理方式（如合并进场景、留给后期叠字）
 
