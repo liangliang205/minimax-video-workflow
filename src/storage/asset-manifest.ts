@@ -7,6 +7,7 @@ import {
   type Asset,
   type AssetKind,
   type AssetManifest,
+  type AssetPruneLevel,
 } from '../schemas/asset-manifest.js';
 import { identifier } from '../schemas/script.js';
 import { isInsideProject, readJson, WorkflowError, writeJson } from './fs-store.js';
@@ -42,6 +43,7 @@ export function readManifest(root: string): AssetManifest {
 export function resolveAsset(root: string, id: string): { asset: Asset; path: string } {
   const asset = readManifest(root).assets[id];
   if (!asset) throw new WorkflowError('ASSET_NOT_FOUND', id);
+  if (asset.prunedAt) throw new WorkflowError('ASSET_PRUNED', `${id} was compacted (${asset.prunedLevel ?? 'archived'}) at ${asset.prunedAt}`);
   const actual = realpathSync(isInsideProject(root, asset.localPath));
   if (!statSync(actual).isFile()) throw new WorkflowError('ASSET_NOT_A_FILE', asset.localPath);
   const digest = digestFile(actual);
@@ -114,4 +116,22 @@ export function unregisterAssets(root: string, ids: Iterable<string>): Asset[] {
   }
   if (removed.length) writeJson(isInsideProject(root, MANIFEST_RELATIVE), assetManifestSchema.parse(manifest));
   return removed;
+}
+
+/**
+ * Soft-mark compacted assets in `assets/manifest.json` while keeping their metadata and lineage intact.
+ * Returns the IDs that transitioned from live to pruned.
+ */
+export function markAssetsPruned(root: string, ids: Iterable<string>, level: AssetPruneLevel, prunedAt = new Date().toISOString()): string[] {
+  const manifest = readManifest(root);
+  const updated: string[] = [];
+  for (const id of ids) {
+    const asset = manifest.assets[id];
+    if (!asset || asset.prunedAt) continue;
+    asset.prunedAt = prunedAt;
+    asset.prunedLevel = level;
+    updated.push(id);
+  }
+  if (updated.length) writeJson(isInsideProject(root, MANIFEST_RELATIVE), assetManifestSchema.parse(manifest));
+  return updated;
 }

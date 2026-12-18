@@ -9,4 +9,5 @@ export { HybridProvider } from './minimax/hybrid-provider.js';
 export { projectSchema } from './schemas/project.js';
 export { scriptSchema, validateVideoSpec, imageRequestSchema } from './schemas/script.js';
 export { providersSchema } from './schemas/providers.js';
+export { compactProject, compactLevelSchema, pruneRollingDraftMasters } from './engine/project-compact.js';
 

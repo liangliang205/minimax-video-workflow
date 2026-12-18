@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Orchestrator } from '../engine/orchestrator.js';
+import { compactLevelSchema } from '../engine/project-compact.js';
 import { decisionSchema, workerSchema } from '../engine/workflow-state.js';
 import { initModeSchema, scriptSchema } from '../schemas/script.js';
 import { projectSchema } from '../schemas/project.js';
@@ -78,6 +79,17 @@ export const operations = [
     ...(a.note === undefined ? {} : { note: a.note }),
     expiresAtMs: a.expiresAt, expectedSerial: a.expectedSerial, expectedRevision: a.expectedRevision,
     expectedHead: a.expectedHead ? a.expectedHead.toLowerCase() : null,
+  })),
+  op('project-compact', 'Inspect or compact intermediate project artifacts (l1 lossless dedup, l2 archive compaction, l3 cold archive). Defaults to dryRun: true; always preview with dryRun: true and confirm with the user before setting dryRun: false.', base.extend({
+    level: compactLevelSchema.default('l2'),
+    dryRun: z.boolean().default(true),
+    keepShotHistory: z.number().int().min(0).max(20).optional(),
+    allowUnreleased: z.boolean().optional(),
+  }), (engine, a) => engine.projectCompact(a.projectDir, {
+    level: a.level,
+    dryRun: a.dryRun,
+    ...(a.keepShotHistory === undefined ? {} : { keepShotHistory: a.keepShotHistory }),
+    ...(a.allowUnreleased === undefined ? {} : { allowUnreleased: a.allowUnreleased }),
   })),
 ];
 

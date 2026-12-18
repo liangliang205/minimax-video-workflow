@@ -50,6 +50,8 @@ async function readManifestAssets(projectDir) {
     derivedFrom: asset?.derivedFrom,
     bytes: asset?.bytes,
     createdAt: asset?.createdAt,
+    prunedAt: asset?.prunedAt,
+    prunedLevel: asset?.prunedLevel,
     metadata: asset?.metadata,
   }));
 }
@@ -975,6 +977,14 @@ export function createRequestHandler(context, deps = {}) {
       response.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
       response.end(await readFile(file.path, 'utf8'));
       return;
+    }
+    if (request.method === 'GET' && path === '/api/storage') {
+      const resolved = await requireCurrentProject(workspace);
+      const engine = await getEngine();
+      const result = await runOperation(engine, 'project-compact', {
+        projectDir: resolved.projectDir, level: 'l2', dryRun: true,
+      }, ['project-compact']);
+      return json(response, 200, { ok: true, result, workspaceEpoch: resolved.epoch });
     }
     if (request.method === 'GET' && path === '/api/script/versions') {
       const resolved = await requireCurrentProject(workspace);

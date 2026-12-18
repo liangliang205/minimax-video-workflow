@@ -21,6 +21,9 @@ export const assetKindSchema = z.enum([
 ]);
 export type AssetKind = z.infer<typeof assetKindSchema>;
 
+export const assetPruneLevelSchema = z.enum(['l1', 'l2', 'l3', 'rolling']);
+export type AssetPruneLevel = z.infer<typeof assetPruneLevelSchema>;
+
 export const assetSchema = z
   .object({
     id: identifier,
@@ -33,6 +36,9 @@ export const assetSchema = z
     bytes: z.number().int().nonnegative(),
     metadata: z.record(z.unknown()).default({}),
     createdAt: z.string().min(1),
+    /** Soft-prune marker set when intermediate files are compacted after delivery or rolling retention. */
+    prunedAt: z.string().min(1).optional(),
+    prunedLevel: assetPruneLevelSchema.optional(),
   })
   .strict();
 export type Asset = z.infer<typeof assetSchema>;

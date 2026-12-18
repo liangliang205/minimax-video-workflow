@@ -81,6 +81,9 @@ let dockTab = 'filmstrip';         // 'filmstrip' | 'references' | 'audio' | 'hi
 let filmFilter = 'all';            // 'all' | 'ai' | 'code'
 let audioFilter = 'all';           // 'all' | 'voices' | 'music' | 'subtitles'
 let historyFilter = 'all';         // 'all' | 'master' | 'shot' | 'audio'
+let storageInfo = null;
+let storageProject = null;
+let selectedCompactLevel = 'l2';   // 'l1' | 'l2' | 'l3'
 let scriptChapter = 'summary'; // 'summary' | 'full_script' | 'shot' | 'visual' | 'audio' | 'post' | 'notes' | 'full'
 let chapterPage = 0;               // sub-page inside multi-section chapters (zero scroll!)
 let corkboardOpen = false;
@@ -88,9 +91,6 @@ let corkFilter = 'all';
 let corkPage = 0;
 const CORK_PAGE_SIZE = 6;
 let thumbObserver = null;
-const masterThumbCache = new Map(); // cacheKey -> JPEG dataURL
-let thumbExtractToken = 0;
-let thumbExtractVideo = null;
 
 // Version History State (Secondary View)
 let versionsData = null;
@@ -299,12 +299,13 @@ function resetProjectView(dir) {
   pendingMasterRestore = null;
   stageSafeAreaOn = false;
   renderedStageMediaKey = '';
-  masterThumbCache.clear();
-  disposeThumbExtractor();
   dockTab = 'filmstrip';
   filmFilter = 'all';
   audioFilter = 'all';
   historyFilter = 'all';
+  storageInfo = null;
+  storageProject = null;
+  selectedCompactLevel = 'l2';
   scriptChapter = 'summary';
   chapterPage = 0;
   corkboardOpen = false;
@@ -693,91 +694,11 @@ function renderNext(next) {
 
 // ======================== Structured Shot Script Parser (Zero-Squish, Zero-Scroll!) ========================
 
-function parseSpeakerLine(text) {
-  const cleaned = String(text ?? '')
-    .replace(/<#\s*[0-9.]+\s*#>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return { speaker: '', direction: '', line: '' };
-
-  // Matches: "大章鱼：..." | "旁白 (narrator)（第一问带一点意外...）：..." | "角色（情绪）：..."
-  const m = /^([^\s：:()（）]{1,16})(?:\s*(?:\([^)]{1,320}\)|（[^）]{1,320}）))*\s*[：:]\s*(.+)$/.exec(cleaned);
-  if (m) {
-    const speaker = m[1].trim();
-    const line = m[2].trim();
-    const prefix = cleaned.slice(0, cleaned.length - line.length).replace(/[：:]\s*$/, '');
-    const parens = [...prefix.matchAll(/[（(]([^）)]+)[）)]/g)]
-      .map(x => x[1].trim())
-      .filter(p => p && !/^[a-z0-9_ -]+$/i.test(p));
-    return { speaker, direction: parens.join('；'), line };
-  }
-  return { speaker: '', direction: '', line: cleaned };
-}
-
-function parseDialogueCell(rawCell) {
-  const raw = String(rawCell ?? '').trim();
-  if (!raw || raw === '—' || raw === '-' || raw === '无') return [];
-  // Preserve <br> and newline breaks before stripping inline Markdown
-  const chunks = raw
-    .split(/<br\s*\/?>|\r?\n/i)
-    .map(c => stripMdInline(c))
-    .filter(c => c && c !== '—' && c !== '-' && c !== '无');
-
-  const out = [];
-  for (const chunk of chunks) {
-    // Also split if multiple "Speaker (id)（note）：" markers were joined inline on one line
-    const splitParts = chunk
-      .split(/(?=(?:^|\s)[^\s：:()（）]{1,16}\s*(?:\([a-z0-9_ -]{1,32}\)|（[^）]{2,260}）)+\s*[：:])/i)
-      .map(s => s.trim())
-      .filter(Boolean);
-    for (const part of splitParts) {
-      const parsed = parseSpeakerLine(part);
-      if (parsed.line) out.push(parsed);
-    }
-  }
-  return out;
-}
-
-function joinDialogueParts(parts) {
-  let out = '';
-  for (const raw of parts) {
-    const seg = String(raw ?? '').trim();
-    if (!seg) continue;
-    if (!out) {
-      out = seg;
-    } else if (/[。！？，、；：…,.!?;:）」』”"'\s]$/.test(out) || /^[。！？，、；：…,.!?;:）」』”"']/.test(seg)) {
-      out += seg;
-    } else {
-      out += ' ' + seg;
-    }
-  }
-  return out;
-}
-
-function formatMergedDialogue(lines) {
-  if (!lines.length) return '';
-  const groups = [];
-  for (const item of lines) {
-    const last = groups[groups.length - 1];
-    if (last && last.speaker === item.speaker) {
-      last.parts.push(item.line);
-    } else {
-      groups.push({ speaker: item.speaker, parts: [item.line] });
-    }
-  }
-  return groups
-    .map(g => (g.speaker ? g.speaker + '：' : '') + joinDialogueParts(g.parts))
-    .join('\n');
-}
-
 function parseShotReview(reviewText) {
   const text = String(reviewText ?? '');
   const lines = text.split(/\r?\n/);
   const beats = [];
   const checks = [];
-  const dialogueLines = [];
-  const dialogueNotes = [];
-  const seenNotes = new Set();
 
   // Parse Markdown tables inside review (typically: 时间段 | 景别/运镜 | 画面动作 | 台词/旁白)
   for (let i = 0; i < lines.length; i++) {
@@ -788,8 +709,7 @@ function parseShotReview(reviewText) {
     const headers = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map(h => stripMdInline(h));
     i += 2;
     while (i < lines.length && lines[i].trim().startsWith('|')) {
-      const rawCells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
-      const cells = rawCells.map(c => stripMdInline(c));
+      const cells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => stripMdInline(c));
       if (cells.some(Boolean)) {
         const beat = { time: '', camera: '', action: '', dialogue: '', extras: [] };
         headers.forEach((h, idx) => {
@@ -798,19 +718,8 @@ function parseShotReview(reviewText) {
           if (/时间|时长|节拍/.test(h)) beat.time = val;
           else if (/景别|运镜|镜头|构图|视角/.test(h)) beat.camera = val;
           else if (/画面|动作|内容|视觉|演什么/.test(h)) beat.action = val;
-          else if (/台词|旁白|对白|口播|解说|语音/.test(h)) {
-            const parsedSegs = parseDialogueCell(rawCells[idx] ?? val);
-            for (const seg of parsedSegs) {
-              dialogueLines.push(seg);
-              if (seg.direction && !seenNotes.has(seg.direction)) {
-                seenNotes.add(seg.direction);
-                dialogueNotes.push(seg.direction);
-              }
-            }
-            beat.dialogue = parsedSegs.map(s => s.line).join(' ') || val;
-          } else {
-            beat.extras.push({ label: h, value: val });
-          }
+          else if (/台词|旁白|对白|口播|解说|语音/.test(h)) beat.dialogue = val;
+          else beat.extras.push({ label: h, value: val });
         });
         beats.push(beat);
       }
@@ -830,19 +739,14 @@ function parseShotReview(reviewText) {
     }
   }
 
-  let dialogue = formatMergedDialogue(dialogueLines);
+  const dialogueList = beats.map(b => b.dialogue).filter(Boolean);
+  let dialogue = dialogueList.join(' ');
   // Fallback ONLY inside review text (never inside technical details like voice_octopus!)
   if (!dialogue && !beats.length) {
     const m = /(?:台词|旁白|对白|口播|解说词)[^：\n]*[：:]\s*[「“"']?([^\n」”"']{4,220})[」”"']?/.exec(text);
-    if (m && m[1] && !/^[a-z0-9_-]+$/i.test(m[1].trim())) {
-      const parsed = parseSpeakerLine(stripMdInline(m[1]));
-      if (parsed.line) {
-        dialogueLines.push(parsed);
-        dialogue = formatMergedDialogue(dialogueLines);
-      }
-    }
+    if (m && m[1] && !/^[a-z0-9_-]+$/i.test(m[1].trim())) dialogue = stripMdInline(m[1]);
   }
-  return { beats, checks, dialogue, dialogueLines, dialogueNotes };
+  return { beats, checks, dialogue };
 }
 
 function detectShotEngine(scriptShot, asset) {
@@ -1139,9 +1043,7 @@ function scrubTimelineTo(targetSec, { commit = true } = {}) {
     const offset = Math.max(0, Math.min(hit.durationSec, clamped - hit.startSec));
     if (selectedFilmId === hit.shotId) {
       const video = $('viewerStage')?.querySelector('video');
-      if (video) {
-        video.currentTime = video.dataset.stageMode === 'master_slice' ? clamped : offset;
-      }
+      if (video) video.currentTime = offset;
       updateTimelinePlayheadUI(clamped);
     } else if (commit) {
       pendingShotSeekSec = offset;
@@ -1153,35 +1055,22 @@ function scrubTimelineTo(targetSec, { commit = true } = {}) {
   }
 }
 
-function syncFilmstripSelection() {
-  const containers = [$('filmstripMasterSlot'), $('filmstrip')].filter(Boolean);
-  for (const box of containers) {
-    for (const card of box.querySelectorAll('.film-card[data-select-film]')) {
-      const id = card.dataset.selectFilm;
-      const isSelected = !stageOverrideAsset && selectedFilmId === id;
-      const isPlaying = selectedFilmId === '__master__' && !stageOverrideAsset && id !== '__master__' && id === masterActiveShotId;
-      card.classList.toggle('is-selected', isSelected);
-      card.classList.toggle('is-playing-shot', isPlaying);
-      card.setAttribute('aria-selected', String(selectedFilmId === id));
-    }
-  }
-}
-
-function applyMasterVideoMode(video, mode, shotId = null, { isReuse = false } = {}) {
+function bindStageVideoToTimeline(video, mode, shotId = null) {
   if (!video) return;
-  const seg = shotId ? timelineModel.segments.find(s => s.shotId === shotId) : null;
-  video.dataset.stageMode = mode;
-  if (shotId) video.dataset.shotId = shotId;
-  else delete video.dataset.shotId;
-
-  if (mode === 'master_slice' && seg) {
-    video.dataset.sliceStart = String(seg.startSec);
-    video.dataset.sliceEnd = String(seg.endSec);
-  } else {
-    delete video.dataset.sliceStart;
-    delete video.dataset.sliceEnd;
+  if (mode === 'master') {
+    const id = currentMasterItem?.asset?.id;
+    const measure = () => {
+      if (video.isConnected && video.videoHeight) {
+        measuredMaster = {id,ratio:video.videoWidth/video.videoHeight,duration:video.duration};
+        updateBoardMetrics();
+        arrangeReview();
+      }
+    };
+    if (video.readyState) measure();
+    else video.addEventListener('loadedmetadata',measure,{once:true});
   }
-
+  mountTransport(video);
+  const seg = shotId ? timelineModel.segments.find(s => s.shotId === shotId) : null;
   if (mode === 'master' && pendingMasterRestore) {
     const restore = pendingMasterRestore;
     pendingMasterRestore = null;
@@ -1194,24 +1083,6 @@ function applyMasterVideoMode(video, mode, shotId = null, { isReuse = false } = 
     };
     if (video.readyState >= 1) applyRestore();
     else video.addEventListener('loadedmetadata', applyRestore, { once: true });
-  } else if (mode === 'master_slice' && seg) {
-    const seekOffset = pendingShotSeekSec !== null ? pendingShotSeekSec : 0;
-    pendingShotSeekSec = null;
-    const startTarget = Math.min(seg.endSec, Math.max(seg.startSec, seg.startSec + seekOffset));
-    if (isReuse && !video.paused) video.pause();
-    const applySliceSeek = () => {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : seg.endSec;
-      video.currentTime = Math.max(0, Math.min(dur, startTarget));
-      video.dispatchEvent(new Event('durationchange'));
-      video.dispatchEvent(new Event('timeupdate'));
-    };
-    if (video.readyState >= 1) applySliceSeek();
-    else video.addEventListener('loadedmetadata', applySliceSeek, { once: true });
-    updateTimelinePlayheadUI(startTarget);
-  } else if (mode === 'master' && isReuse) {
-    video.dispatchEvent(new Event('durationchange'));
-    video.dispatchEvent(new Event('timeupdate'));
-    if (Number.isFinite(video.currentTime)) updateTimelinePlayheadUI(video.currentTime);
   } else if (mode === 'shot' && pendingShotSeekSec !== null) {
     const seekTarget = pendingShotSeekSec;
     pendingShotSeekSec = null;
@@ -1221,56 +1092,11 @@ function applyMasterVideoMode(video, mode, shotId = null, { isReuse = false } = 
     if (video.readyState >= 1) applySeek();
     else video.addEventListener('loadedmetadata', applySeek, { once: true });
   }
-}
-
-function bindStageVideoToTimeline(video, mode, shotId = null) {
-  if (!video) return;
-  if (mode === 'master' || mode === 'master_slice') {
-    const id = currentMasterItem?.asset?.id;
-    const measure = () => {
-      if (video.isConnected && video.videoHeight) {
-        measuredMaster = {id,ratio:video.videoWidth/video.videoHeight,duration:video.duration};
-        updateBoardMetrics();
-        arrangeReview();
-      }
-    };
-    if (video.readyState) measure();
-    else video.addEventListener('loadedmetadata',measure,{once:true});
-  }
-  applyMasterVideoMode(video, mode, shotId, { isReuse: false });
-  mountTransport(video);
   const sync = () => {
     if (timelineScrubbing || !Number.isFinite(video.currentTime)) return;
-    const curMode = video.dataset.stageMode || mode;
-    if (curMode === 'master') {
-      updateTimelinePlayheadUI(video.currentTime);
-    } else if (curMode === 'master_slice') {
-      const sStart = Number(video.dataset.sliceStart);
-      const sEnd = Number(video.dataset.sliceEnd);
-      if (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart) {
-        if (!video.paused && video.currentTime >= sEnd - 0.06) {
-          video.pause();
-          video.currentTime = sEnd;
-        }
-        updateTimelinePlayheadUI(Math.min(sEnd, Math.max(sStart, video.currentTime)));
-      }
-    } else {
-      const sid = video.dataset.shotId || shotId;
-      const seg = sid ? timelineModel.segments.find(s => s.shotId === sid) : null;
-      if (seg) updateTimelinePlayheadUI(seg.startSec + Math.min(video.currentTime, seg.durationSec));
-    }
+    if (mode === 'master') updateTimelinePlayheadUI(video.currentTime);
+    else if (seg) updateTimelinePlayheadUI(seg.startSec + Math.min(video.currentTime, seg.durationSec));
   };
-  video.addEventListener('play', () => {
-    if (video.dataset.stageMode === 'master_slice') {
-      const sStart = Number(video.dataset.sliceStart);
-      const sEnd = Number(video.dataset.sliceEnd);
-      if (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart) {
-        if (video.currentTime < sStart - 0.1 || video.currentTime >= sEnd - 0.1) {
-          video.currentTime = sStart;
-        }
-      }
-    }
-  });
   video.addEventListener('timeupdate', sync);
   video.addEventListener('seeked', sync);
   video.addEventListener('play', sync);
@@ -1342,149 +1168,11 @@ function renderMergedDock() {
   }
 }
 
-function disposeThumbExtractor() {
-  thumbExtractToken++;
-  if (thumbExtractVideo) {
-    try {
-      thumbExtractVideo.pause();
-      thumbExtractVideo.removeAttribute('src');
-      thumbExtractVideo.load();
-    } catch { /* ignore */ }
-    thumbExtractVideo = null;
-  }
-}
-
-function scheduleMasterThumbExtraction(asset, jobs) {
-  if (!asset || !jobs.length) return;
-  disposeThumbExtractor();
-  const myToken = thumbExtractToken;
-
-  const waitForMainStagePriority = () => new Promise(resolve => {
-    const mainVid = $('viewerStage')?.querySelector(':scope > video');
-    if (!mainVid || mainVid.readyState >= 2) {
-      setTimeout(resolve, 160);
-      return;
-    }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      mainVid.removeEventListener('loadeddata', finish);
-      mainVid.removeEventListener('canplay', finish);
-      setTimeout(resolve, 120);
-    };
-    mainVid.addEventListener('loadeddata', finish, { once: true });
-    mainVid.addEventListener('canplay', finish, { once: true });
-    setTimeout(finish, 900);
-  });
-
-  const waitEvent = (el, eventName, timeoutMs = 2500) => new Promise(resolve => {
-    let settled = false;
-    const done = ok => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(tid);
-      el.removeEventListener(eventName, onOk);
-      el.removeEventListener('error', onErr);
-      resolve(ok);
-    };
-    const onOk = () => done(true);
-    const onErr = () => done(false);
-    const tid = setTimeout(() => done(false), timeoutMs);
-    el.addEventListener(eventName, onOk, { once: true });
-    el.addEventListener('error', onErr, { once: true });
-  });
-
-  (async () => {
-    await waitForMainStagePriority();
-    if (myToken !== thumbExtractToken) return;
-
-    const vid = document.createElement('video');
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = 'auto';
-    vid.src = assetMediaSrc(asset);
-    thumbExtractVideo = vid;
-
-    const loaded = vid.readyState >= 1 ? true : await waitEvent(vid, 'loadedmetadata', 5000);
-    if (!loaded || myToken !== thumbExtractToken || !vid.videoWidth || !vid.videoHeight) {
-      if (myToken === thumbExtractToken) disposeThumbExtractor();
-      return;
-    }
-
-    const maxDim = 220;
-    const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
-    const cw = Math.max(2, Math.round(vid.videoWidth * scale));
-    const ch = Math.max(2, Math.round(vid.videoHeight * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = cw;
-    canvas.height = ch;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      if (myToken === thumbExtractToken) disposeThumbExtractor();
-      return;
-    }
-
-    const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
-    for (const job of jobs) {
-      if (myToken !== thumbExtractToken) return;
-      if (masterThumbCache.has(job.cacheKey)) {
-        const cached = masterThumbCache.get(job.cacheKey);
-        if (job.img.isConnected) {
-          job.img.src = cached;
-          job.img.classList.add('is-ready');
-          if (job.ph) job.ph.hidden = true;
-        }
-        continue;
-      }
-      const target = dur ? Math.max(0.05, Math.min(dur - 0.05, job.timeSec)) : Math.max(0.05, job.timeSec);
-      const seekPromise = waitEvent(vid, 'seeked', 2500);
-      try { vid.currentTime = target; } catch { continue; }
-      const ok = await seekPromise;
-      if (myToken !== thumbExtractToken) return;
-      if (!ok) continue;
-
-      try {
-        ctx.drawImage(vid, 0, 0, cw, ch);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
-        if (dataUrl && dataUrl.length > 64) {
-          masterThumbCache.set(job.cacheKey, dataUrl);
-          if (job.img.isConnected) {
-            job.img.src = dataUrl;
-            job.img.classList.add('is-ready');
-            if (job.ph) job.ph.hidden = true;
-          }
-        }
-      } catch { /* ignore canvas capture failure */ }
-    }
-
-    if (myToken === thumbExtractToken) disposeThumbExtractor();
-  })();
-}
-
-function attachMasterThumb(thumb, asset, sampleSec, placeholderNode, pendingJobs) {
-  const cacheKey = asset.id + '@' + sampleSec.toFixed(2);
-  const img = document.createElement('img');
-  img.className = 'film-thumb-img';
-  img.alt = '';
-  img.decoding = 'async';
-  const cached = masterThumbCache.get(cacheKey);
-  if (cached) {
-    img.src = cached;
-    img.classList.add('is-ready');
-    if (placeholderNode) placeholderNode.hidden = true;
-  } else {
-    pendingJobs.push({ cacheKey, timeSec: sampleSec, img, ph: placeholderNode });
-  }
-  thumb.append(img);
-}
-
 function renderFilmstrip() {
   const strip = $('filmstrip');
   const masterSlot = $('filmstripMasterSlot');
   if (!strip) return;
   if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
-  disposeThumbExtractor();
   strip.replaceChildren();
   masterSlot?.replaceChildren();
 
@@ -1503,9 +1191,8 @@ function renderFilmstrip() {
   }
 
   const observer = ensureThumbObserver();
-  const pendingMasterThumbs = [];
 
-  // Slot #1: ★ 完整成片 (Pinned on left; thumbnail extracted via single sequential decoder!)
+  // Slot #1: ★ 完整成片 (Pinned sticky on left with clean optical Liquid Glass & zero duplicate copy)
   if (currentMasterItem || unifiedShots.length) {
     const masterBtn = document.createElement('button');
     masterBtn.type = 'button';
@@ -1516,12 +1203,19 @@ function renderFilmstrip() {
 
     const thumb = document.createElement('div');
     thumb.className = 'film-thumb';
-    const ph = document.createElement('span');
-    ph.className = 'film-thumb-placeholder';
-    ph.innerHTML = iconSvg('star', 18);
-    thumb.append(ph);
     if (currentMasterItem?.asset) {
-      attachMasterThumb(thumb, currentMasterItem.asset, 1.2, ph, pendingMasterThumbs);
+      const vid = document.createElement('video');
+      vid.src = assetMediaSrc(currentMasterItem.asset) + '#t=1.2';
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      vid.tabIndex = -1;
+      thumb.append(vid);
+    } else {
+      const ph = document.createElement('span');
+      ph.className = 'film-thumb-placeholder';
+      ph.innerHTML = iconSvg('star', 18);
+      thumb.append(ph);
     }
     const idBadge = document.createElement('span');
     idBadge.className = 'film-id-badge';
@@ -1584,30 +1278,20 @@ function renderFilmstrip() {
 
     const thumb = document.createElement('div');
     thumb.className = 'film-thumb';
-    const segForThumb = !shot.asset && currentMasterItem?.asset
-      ? timelineModel.segments.find(s => s.shotId === shot.id)
-      : null;
     if (shot.asset) {
-      const thumbSourceUrl = assetMediaSrc(shot.asset) + '#t=0.6';
       const vid = document.createElement('video');
       vid.muted = true;
       vid.playsInline = true;
       vid.tabIndex = -1;
+      const thumbUrl = assetMediaSrc(shot.asset) + '#t=0.6';
       if (observer) {
-        vid.dataset.lazySrc = thumbSourceUrl;
+        vid.dataset.lazySrc = thumbUrl;
         observer.observe(vid);
       } else {
-        vid.src = thumbSourceUrl;
+        vid.src = thumbUrl;
         vid.preload = 'metadata';
       }
       thumb.append(vid);
-    } else if (segForThumb && currentMasterItem?.asset) {
-      const ph = document.createElement('span');
-      ph.className = 'film-thumb-placeholder';
-      ph.textContent = shot.id;
-      thumb.append(ph);
-      const sampleSec = segForThumb.startSec + Math.min(1.0, segForThumb.durationSec * 0.35);
-      attachMasterThumb(thumb, currentMasterItem.asset, sampleSec, ph, pendingMasterThumbs);
     } else {
       const ph = document.createElement('span');
       ph.className = 'film-thumb-placeholder';
@@ -1646,9 +1330,6 @@ function renderFilmstrip() {
   }
   $('filmstripDock')?.classList.toggle('is-scrolled', strip.scrollLeft > 4);
   requestAnimationFrame(() => refreshLiquidGlass());
-  if (pendingMasterThumbs.length && currentMasterItem?.asset) {
-    scheduleMasterThumbExtraction(currentMasterItem.asset, pendingMasterThumbs);
-  }
 }
 
 function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusic, audioSubs, historyItems }) {
@@ -1790,16 +1471,29 @@ function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusi
     for (const item of visibleHistory) {
       const asset = item.asset;
       const { type } = classifyAsset(asset);
+      const pruned = Boolean(asset.prunedAt);
       const card = document.createElement('button');
       card.type = 'button';
-      card.className = 'dock-asset-card' + (stageOverrideAsset?.asset?.id === asset.id ? ' is-active' : '');
-      card.dataset.previewAssetId = asset.id;
-      card.dataset.previewKind = type;
-      card.dataset.previewTitle = item.shotId ? ('历史 · ' + item.shotId + ' #' + item.attempt) : ('历史 · ' + asset.id);
+      card.className = 'dock-asset-card'
+        + (stageOverrideAsset?.asset?.id === asset.id ? ' is-active' : '')
+        + (pruned ? ' is-pruned' : '');
+      if (pruned) {
+        card.disabled = true;
+        card.title = '该历史素材已通过归档精简释放，元数据保留于清单';
+      } else {
+        card.dataset.previewAssetId = asset.id;
+        card.dataset.previewKind = type;
+        card.dataset.previewTitle = item.shotId ? ('历史 · ' + item.shotId + ' #' + item.attempt) : ('历史 · ' + asset.id);
+      }
 
       const thumb = document.createElement('div');
       thumb.className = 'dock-asset-thumb';
-      if (type === 'video') {
+      if (pruned) {
+        const ph = document.createElement('span');
+        ph.className = 'dock-pruned-label';
+        ph.textContent = '已归档释放';
+        thumb.append(ph);
+      } else if (type === 'video') {
         const vid = document.createElement('video');
         vid.src = assetMediaSrc(asset) + '#t=0.5';
         vid.muted = true;
@@ -1827,7 +1521,9 @@ function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusi
       title.textContent = item.renderId || asset.id;
       const sub = document.createElement('div');
       sub.className = 'film-card-foot';
-      sub.textContent = assetBaseName(asset.localPath);
+      sub.textContent = pruned
+        ? ('已释放' + (asset.bytes ? ' · ' + formatBytes(asset.bytes) : ''))
+        : assetBaseName(asset.localPath);
 
       card.append(thumb, title, sub);
       rail.append(card);
@@ -1859,21 +1555,55 @@ function cleanupStagePreview() {
   }
 }
 
+const safeAreaDefaults = { top: 6, bottom: 8, left: 6, right: 6, subBottom: 8, subHeight: 13 };
+function currentSafeArea() {
+  const saved = (typeof prefs !== 'undefined' && prefs?.safeArea) ? prefs.safeArea : null;
+  return { ...safeAreaDefaults, ...(saved || {}) };
+}
+function isSafeAreaCustom(area) {
+  return ['top', 'bottom', 'left', 'right', 'subBottom', 'subHeight'].some(k => area[k] !== safeAreaDefaults[k]);
+}
+function formatSafeAreaTag(area) {
+  const sides = area.left === area.right ? ('左右 ' + area.left + '%') : ('左 ' + area.left + '% 右 ' + area.right + '%');
+  return '安全区 · 上 ' + area.top + '% 下 ' + area.bottom + '% ' + sides;
+}
+function formatSafeAreaShort(area) {
+  if (area.left === area.right && area.top === safeAreaDefaults.top) {
+    return '底 ' + area.bottom + '% · 侧 ' + area.left + '%';
+  }
+  return '上' + area.top + ' 下' + area.bottom + ' 左' + area.left + ' 右' + area.right + '%';
+}
 function updateSafeAreaOverlayUI(bottomPct = null, sidePct = null) {
   const overlay = $('stageSafeAreaOverlay');
   if (!overlay) return;
-  if (bottomPct !== null) overlay.style.setProperty('--safe-bottom', bottomPct + '%');
-  if (sidePct !== null) overlay.style.setProperty('--safe-side', sidePct + '%');
-  const tag = $('safeAreaTag');
-  if (tag && (bottomPct !== null || sidePct !== null)) {
-    const b = bottomPct ?? 8;
-    const s = sidePct ?? 6;
-    tag.textContent = '安全区 · 底 ' + b + '% / 左右 ' + s + '%';
+  if (bottomPct !== null) {
+    safeAreaDefaults.bottom = bottomPct;
+    safeAreaDefaults.subBottom = bottomPct;
   }
+  if (sidePct !== null) {
+    safeAreaDefaults.left = sidePct;
+    safeAreaDefaults.right = sidePct;
+  }
+  const area = currentSafeArea();
+  overlay.style.setProperty('--safe-top', area.top + '%');
+  overlay.style.setProperty('--safe-bottom', area.bottom + '%');
+  overlay.style.setProperty('--safe-left', area.left + '%');
+  overlay.style.setProperty('--safe-right', area.right + '%');
+  overlay.style.setProperty('--safe-sub-bottom', area.subBottom + '%');
+  overlay.style.setProperty('--safe-sub-h', area.subHeight + '%');
+  const tag = $('safeAreaTag');
+  if (tag) tag.textContent = formatSafeAreaTag(area);
+  const subLabel = $('safeSubLabel');
+  if (subLabel) subLabel.textContent = '字幕安全区域 · 底 ' + area.subBottom + '%–' + (area.subBottom + area.subHeight) + '%';
+  const resetBtn = $('safeAreaReset');
+  if (resetBtn) resetBtn.hidden = !isSafeAreaCustom(area);
   const hideForAudio = stageOverrideAsset?.mode === 'audio';
   overlay.hidden = !stageSafeAreaOn || hideForAudio;
+  const shortText = formatSafeAreaShort(area);
   for (const btn of document.querySelectorAll('[data-toggle-safe-area]')) {
     btn.setAttribute('aria-pressed', String(stageSafeAreaOn));
+    const right = btn.querySelector('.ed-row-right');
+    if (right) right.textContent = shortText;
   }
 }
 
@@ -1885,14 +1615,6 @@ function syncRightPreviewHighlights() {
     if (el.hasAttribute('aria-pressed')) el.setAttribute('aria-pressed', String(on));
   }
   updateSafeAreaOverlayUI();
-}
-
-function syncDockSelectionOrRender() {
-  if (dockTab === 'filmstrip' && (($('filmstrip')?.children.length ?? 0) > 0 || ($('filmstripMasterSlot')?.children.length ?? 0) > 0)) {
-    syncFilmstripSelection();
-  } else {
-    renderMergedDock();
-  }
 }
 
 function enterTempPreview(preview) {
@@ -1908,7 +1630,7 @@ function enterTempPreview(preview) {
   cleanupStagePreview();
   stageOverrideAsset = preview;
   renderStage(true);
-  syncDockSelectionOrRender();
+  renderMergedDock();
   syncRightPreviewHighlights();
   pushSecondaryState('preview');
 }
@@ -1921,7 +1643,7 @@ function exitTempPreview({ restoreMaster = true } = {}) {
   }
   savedMasterPlayback = null;
   renderStage(true);
-  syncDockSelectionOrRender();
+  renderMergedDock();
   syncRightPreviewHighlights();
   clearSecondaryHistoryFlag();
 }
@@ -2448,21 +2170,12 @@ function renderStage(force = false) {
       const asset = currentMasterItem.asset;
       const key = 'master:' + asset.id;
       if (!force && renderedStageMediaKey === key) return;
-      const existingMaster = !force
-        ? stageEl.querySelector(':scope > video[data-master-asset-id="' + CSS.escape(asset.id) + '"]')
-        : null;
-      if (existingMaster) {
-        renderedStageMediaKey = key;
-        applyMasterVideoMode(existingMaster, 'master', null, { isReuse: true });
-        return;
-      }
       renderedStageMediaKey = key;
       cleanupStagePreview();
       stageEl.replaceChildren();
       const vid = document.createElement('video');
       vid.controls = true;
-      vid.preload = 'auto';
-      vid.dataset.masterAssetId = asset.id;
+      vid.preload = 'metadata';
       vid.src = assetMediaSrc(asset);
       stageEl.append(vid);
       bindStageVideoToTimeline(vid, 'master');
@@ -2498,29 +2211,6 @@ function renderStage(force = false) {
     vid.src = assetMediaSrc(shot.asset);
     stageEl.append(vid);
     bindStageVideoToTimeline(vid, 'shot', shot.id);
-  } else if (currentMasterItem?.asset && timelineModel.segments.some(s => s.shotId === shot.id)) {
-    // Pure HyperFrames / composed projects without separate per-shot mp4s: slice & play the exact shot from Master!
-    const asset = currentMasterItem.asset;
-    const key = 'master-slice:' + asset.id + ':' + shot.id;
-    if (!force && renderedStageMediaKey === key) return;
-    const existingMaster = !force
-      ? stageEl.querySelector(':scope > video[data-master-asset-id="' + CSS.escape(asset.id) + '"]')
-      : null;
-    if (existingMaster) {
-      renderedStageMediaKey = key;
-      applyMasterVideoMode(existingMaster, 'master_slice', shot.id, { isReuse: true });
-      return;
-    }
-    renderedStageMediaKey = key;
-    cleanupStagePreview();
-    stageEl.replaceChildren();
-    const vid = document.createElement('video');
-    vid.controls = true;
-    vid.preload = 'auto';
-    vid.dataset.masterAssetId = asset.id;
-    vid.src = assetMediaSrc(asset);
-    stageEl.append(vid);
-    bindStageVideoToTimeline(vid, 'master_slice', shot.id);
   } else {
     const key = 'shot-empty:' + shot.id;
     if (!force && renderedStageMediaKey === key) return;
@@ -2679,9 +2369,17 @@ function getAvailableChapters() {
   if (decoupled.visual) list.push({ key: 'visual', label: '视觉' });
   if (decoupled.audio) list.push({ key: 'audio', label: '音频' });
   list.push({ key: 'post', label: '后期' });
+  list.push({ key: 'storage', label: '归档' });
   if (decoupled.notes) list.push({ key: 'notes', label: '意见' });
   if (!list.length && directorScript?.full) list.push({ key: 'full', label: '全文' });
   return list;
+}
+
+function parseSpeakerLine(text) {
+  const cleaned = String(text ?? '').trim();
+  const m = /^([^\s：:]{1,12})[：:]\s*(.+)$/.exec(cleaned);
+  if (m) return { speaker: m[1], line: m[2].trim() };
+  return { speaker: '', line: cleaned };
 }
 
 function syncFullScriptActiveHighlight(shotId, { scroll = false } = {}) {
@@ -2704,24 +2402,17 @@ function renderFullFilmScript(doc) {
   const segByShot = new Map(timelineModel.segments.map(s => [s.shotId, s]));
   const activeId = masterActiveShotId || unifiedShots[0]?.id || null;
 
-  // Group shots cleanly by consecutive Scene (场次), merge consecutive lines by Speaker,
-  // and break long monologues into comfortable ~3-shot paragraphs so it reads like a real script
+  // Group shots cleanly by consecutive Scene (场次), and merge consecutive lines by the same Speaker
   let currentSceneName = null;
   let currentSceneEl = null;
   let currentSpeaker = null;
-  let currentTurnEl = null;
   let currentParaEl = null;
-  let paraCharCount = 0;
-  let paraShotCount = 0;
 
   const ensureScene = sceneName => {
     if (currentSceneEl && sceneName === currentSceneName) return currentSceneEl;
     currentSceneName = sceneName;
     currentSpeaker = null;
-    currentTurnEl = null;
     currentParaEl = null;
-    paraCharCount = 0;
-    paraShotCount = 0;
     const sec = document.createElement('section');
     sec.className = 'screenplay-scene';
     if (sceneName) {
@@ -2739,69 +2430,37 @@ function renderFullFilmScript(doc) {
     const seg = segByShot.get(shot.id);
     const startSec = seg?.startSec ?? 0;
     const sceneEl = ensureScene(shot.scene || '');
-    const segLines = shot.parsed?.dialogueLines?.length
-      ? shot.parsed.dialogueLines
-      : (shot.dialogue ? [parseSpeakerLine(shot.dialogue)] : []);
 
-    if (segLines.length) {
-      // Group consecutive beats of the same speaker inside this shot into one clean clickable span
-      const shotGroups = [];
-      for (const item of segLines) {
-        const last = shotGroups[shotGroups.length - 1];
-        if (last && last.speaker === item.speaker) last.lines.push(item.line);
-        else shotGroups.push({ speaker: item.speaker, lines: [item.line] });
-      }
-      for (const grp of shotGroups) {
-        const speaker = grp.speaker;
-        const text = joinDialogueParts(grp.lines);
-        if (!text) continue;
-        if (!currentTurnEl || speaker !== currentSpeaker) {
-          currentSpeaker = speaker;
-          const turn = document.createElement('div');
-          turn.className = 'screenplay-turn';
-          if (speaker) {
-            const sp = document.createElement('span');
-            sp.className = 'screenplay-speaker';
-            sp.textContent = speaker;
-            turn.append(sp);
-          }
-          const p = document.createElement('p');
-          p.className = 'screenplay-para';
-          turn.append(p);
-          sceneEl.append(turn);
-          currentTurnEl = turn;
-          currentParaEl = p;
-          paraCharCount = 0;
-          paraShotCount = 0;
-        } else if (paraShotCount >= 3 || paraCharCount >= 140) {
-          // Comfortable paragraph break inside long continuous narration (keeps speaker header clean!)
-          const p = document.createElement('p');
-          p.className = 'screenplay-para';
-          p.style.marginTop = '8px';
-          currentTurnEl.append(p);
-          currentParaEl = p;
-          paraCharCount = 0;
-          paraShotCount = 0;
-        } else if (currentParaEl.childNodes.length) {
-          currentParaEl.append(document.createTextNode(' '));
+    if (shot.dialogue) {
+      const { speaker, line } = parseSpeakerLine(shot.dialogue);
+      if (!currentParaEl || speaker !== currentSpeaker) {
+        currentSpeaker = speaker;
+        const turn = document.createElement('div');
+        turn.className = 'screenplay-turn';
+        if (speaker) {
+          const sp = document.createElement('span');
+          sp.className = 'screenplay-speaker';
+          sp.textContent = speaker;
+          turn.append(sp);
         }
-
-        const span = document.createElement('span');
-        span.className = 'script-sentence' + (shot.id === activeId ? ' is-active' : '');
-        span.dataset.scriptSeekShot = shot.id;
-        span.dataset.scriptSeekSec = String(startSec);
-        span.title = formatClock(startSec) + ' · ' + shot.id + '（点击跳到这里）';
-        span.textContent = text;
-        currentParaEl.append(span);
-        paraCharCount += text.length;
-        paraShotCount += 1;
+        const p = document.createElement('p');
+        p.className = 'screenplay-para';
+        turn.append(p);
+        sceneEl.append(turn);
+        currentParaEl = p;
+      } else {
+        currentParaEl.append(document.createTextNode(' '));
       }
+      const span = document.createElement('span');
+      span.className = 'script-sentence' + (shot.id === activeId ? ' is-active' : '');
+      span.dataset.scriptSeekShot = shot.id;
+      span.dataset.scriptSeekSec = String(startSec);
+      span.title = formatClock(startSec) + ' · ' + shot.id + '（点击跳到这里）';
+      span.textContent = line;
+      currentParaEl.append(span);
     } else if (shot.excerpt) {
       currentSpeaker = null;
-      currentTurnEl = null;
       currentParaEl = null;
-      paraCharCount = 0;
-      paraShotCount = 0;
       const p = document.createElement('p');
       p.className = 'screenplay-para';
       const span = document.createElement('span');
@@ -3222,6 +2881,198 @@ function renderOverviewTab(doc, decoupled) {
     secFold.append(makeEdFold('完整项目元信息', decoupled.summary));
     panel.append(secFold);
   }
+
+  doc.replaceChildren(panel);
+}
+
+const COMPACT_TIER_SPECS = [
+  {
+    level: 'l1',
+    name: 'L1 · 无损去重',
+    badge: '',
+    desc: '删除归一化前的临时裸片，对代码镜头重复字体与相同拷贝做硬链接去重。',
+    keep: '保留：全部历史成片、历史分镜、音频与剧本 Git（零信息丢失，制作中也可随时执行）。',
+    prompt: '请先使用 project-compact（dryRun: true, level: l1）预演「L1 无损去重」方案，列出可释放空间与去重文件，待我确认后再执行。',
+  },
+  {
+    level: 'l2',
+    name: 'L2 · 归档精简',
+    badge: '推荐',
+    desc: '在 L1 基础上，清理未发布过程成片、未选用历史分镜、旧轮次音频与合成暂存副本。',
+    keep: '保留：终版成片、已发布记录、当前全部高清分镜与音频、定妆图、代码源码与剧本 Git（仍可随时返工改任意一镜）。',
+    prompt: '请先使用 project-compact（dryRun: true, level: l2）预演「L2 归档精简」方案，列出可释放空间与保留清单，待我确认后再执行。',
+  },
+  {
+    level: 'l3',
+    name: 'L3 · 冷归档封存',
+    badge: '',
+    desc: '在 L2 基础上，进一步清理单镜渲染 MP4，腾出最大磁盘空间用于长期封存。',
+    keep: '保留：终版成片、封面与发布物料、定妆图、字幕与终稿混音、代码源码与剧本 Git（可随时看片读本，返工需重渲对应镜头）。',
+    prompt: '请先使用 project-compact（dryRun: true, level: l3）预演「L3 冷归档封存」方案，列出清理清单与释放空间，待我确认后再执行。',
+  },
+];
+
+function renderStorageTab(doc) {
+  const panel = document.createElement('div');
+  panel.className = 'ed-panel';
+
+  if (!storageInfo) {
+    const loading = document.createElement('section');
+    loading.className = 'ed-section';
+    loading.innerHTML = '<div class="ed-head"><h3 class="ed-title">存储与归档</h3></div><p class="ed-summary">正在统计项目体积与可释放空间…</p>';
+    panel.append(loading);
+    doc.replaceChildren(panel);
+    void loadStorageInfo(true);
+    return;
+  }
+
+  const totalBytes = storageInfo.totalBytes || 0;
+  const activeTier = storageInfo.levels?.[selectedCompactLevel] ?? {
+    level: selectedCompactLevel,
+    files: storageInfo.deletedFiles || 0,
+    deduped: storageInfo.dedupedFiles || 0,
+    reclaimableBytes: storageInfo.reclaimableBytes || 0,
+    afterBytes: storageInfo.afterBytes ?? totalBytes,
+    categories: storageInfo.categories || [],
+  };
+  const tierSpec = COMPACT_TIER_SPECS.find(t => t.level === selectedCompactLevel) ?? COMPACT_TIER_SPECS[1];
+  const released = (storageInfo.stage || lastStatus?.stage) === 'released';
+  const keepPct = totalBytes > 0 ? Math.max(0, Math.min(100, Math.round((activeTier.afterBytes / totalBytes) * 100))) : 100;
+  const freePct = Math.max(0, 100 - keepPct);
+
+  // Section 1: Storage Overview & Ratio Bar
+  const secStat = document.createElement('section');
+  secStat.className = 'ed-section';
+  secStat.innerHTML = '<div class="ed-head"><h3 class="ed-title">空间概览</h3></div>';
+  const grid = document.createElement('div');
+  grid.className = 'ed-kv-grid';
+  const metrics = [
+    ['当前总占用', formatBytes(totalBytes)],
+    ['本档可释放', activeTier.reclaimableBytes > 0 ? ('-' + formatBytes(activeTier.reclaimableBytes)) : '0 B'],
+    ['精简后体积', formatBytes(activeTier.afterBytes)],
+    ['项目状态', released ? '已交付 · 可选任意档' : '制作中 · 推荐先 L1'],
+  ];
+  for (const [k, v] of metrics) {
+    const box = document.createElement('div');
+    box.className = 'ed-kv';
+    box.innerHTML = '<span class="ed-kv-label"></span><span class="ed-kv-val"></span>';
+    box.children[0].textContent = k;
+    box.children[1].textContent = v;
+    grid.append(box);
+  }
+  const bar = document.createElement('div');
+  bar.className = 'archive-bar';
+  const barKeep = document.createElement('span');
+  barKeep.className = 'archive-bar-keep';
+  barKeep.style.width = keepPct + '%';
+  const barFree = document.createElement('span');
+  barFree.className = 'archive-bar-free';
+  barFree.style.width = freePct + '%';
+  bar.append(barKeep, barFree);
+  const legend = document.createElement('div');
+  legend.className = 'archive-bar-legend';
+  legend.innerHTML = '<span>保留 ' + keepPct + '%（' + formatBytes(activeTier.afterBytes) + '）</span><span>可释放 ' + freePct + '%（' + formatBytes(activeTier.reclaimableBytes) + '）</span>';
+  secStat.append(grid, bar, legend);
+  panel.append(secStat);
+
+  // Section 2: Tier Picker (L1 / L2 / L3 with clear explanations)
+  const secTiers = document.createElement('section');
+  secTiers.className = 'ed-section';
+  secTiers.innerHTML = '<div class="ed-head"><h3 class="ed-title">选择精简档位</h3></div>';
+  const tiersWrap = document.createElement('div');
+  tiersWrap.className = 'archive-tiers';
+  tiersWrap.setAttribute('role', 'radiogroup');
+  tiersWrap.setAttribute('aria-label', '选择精简档位');
+
+  for (const spec of COMPACT_TIER_SPECS) {
+    const est = storageInfo.levels?.[spec.level];
+    const selected = spec.level === selectedCompactLevel;
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'archive-tier' + (selected ? ' is-selected' : '');
+    card.setAttribute('role', 'radio');
+    card.setAttribute('aria-checked', String(selected));
+    card.dataset.compactLevel = spec.level;
+
+    const top = document.createElement('div');
+    top.className = 'archive-tier-top';
+    const title = document.createElement('span');
+    title.className = 'archive-tier-title';
+    title.textContent = spec.name;
+    if (spec.badge) {
+      const rec = document.createElement('span');
+      rec.className = 'archive-tier-rec';
+      rec.textContent = spec.badge;
+      title.append(rec);
+    }
+    const save = document.createElement('span');
+    save.className = 'archive-tier-save';
+    save.textContent = est && est.reclaimableBytes > 0
+      ? ('省 ' + formatBytes(est.reclaimableBytes) + ' → ' + formatBytes(est.afterBytes))
+      : '已精简';
+    top.append(title, save);
+
+    const desc = document.createElement('p');
+    desc.className = 'archive-tier-desc';
+    desc.textContent = spec.desc;
+
+    const keep = document.createElement('p');
+    keep.className = 'archive-tier-keep';
+    keep.textContent = spec.keep;
+
+    card.append(top, desc, keep);
+    card.addEventListener('click', () => {
+      selectedCompactLevel = spec.level;
+      renderScriptPanel();
+    });
+    tiersWrap.append(card);
+  }
+  secTiers.append(tiersWrap);
+  panel.append(secTiers);
+
+  // Section 3: Breakdown of items affected by the selected tier
+  const cats = activeTier.categories ?? [];
+  const secCats = document.createElement('section');
+  secCats.className = 'ed-section';
+  secCats.innerHTML = '<div class="ed-head"><h3 class="ed-title">' + tierSpec.name + ' · 释放明细</h3></div>';
+  if (cats.length) {
+    const list = document.createElement('div');
+    list.className = 'archive-cat-list';
+    for (const c of cats) {
+      const row = document.createElement('div');
+      row.className = 'archive-cat-row';
+      const lbl = document.createElement('span');
+      lbl.textContent = c.label;
+      const meta = document.createElement('span');
+      meta.className = 'archive-cat-meta';
+      meta.textContent = c.files + ' 项 · ' + formatBytes(c.bytes);
+      row.append(lbl, meta);
+      list.append(row);
+    }
+    secCats.append(list);
+  } else {
+    const empty = document.createElement('p');
+    empty.className = 'ed-summary';
+    empty.textContent = '当前档位下没有需要释放的冗余文件。';
+    secCats.append(empty);
+  }
+  panel.append(secCats);
+
+  // Section 4: Copy prompt for Agent execution (read-only boundary)
+  const secAct = document.createElement('section');
+  secAct.className = 'ed-section';
+  const cta = document.createElement('button');
+  cta.type = 'button';
+  cta.className = 'archive-cta';
+  cta.dataset.copyPrompt = tierSpec.prompt;
+  cta.textContent = '复制：让 Agent 预演并执行 ' + tierSpec.name;
+  const note = document.createElement('p');
+  note.className = 'archive-note';
+  note.textContent = (!released && selectedCompactLevel !== 'l1')
+    ? '提示：项目尚未交付，L2/L3 建议交付确认后再执行；页面只读不直接删除任何文件，复制指令发给 Agent 后会先预演确认。'
+    : '页面只读不直接删文件；Agent 执行前会先展示预演清单并等你确认，已释放素材在清单保留溯源记录。';
+  secAct.append(cta, note);
+  panel.append(secAct);
 
   doc.replaceChildren(panel);
 }
@@ -3827,7 +3678,11 @@ function renderPostTab(doc, decoupled) {
   safeBtn.className = 'ed-row';
   safeBtn.dataset.toggleSafeArea = 'true';
   safeBtn.setAttribute('aria-pressed', String(stageSafeAreaOn));
-  safeBtn.innerHTML = '<div class="ed-row-left"><span class="ed-row-icon">' + iconSvg('safe-area') + '</span><div class="ed-row-text"><span class="ed-row-name">查看安全区域</span></div></div><span class="ed-row-right">底 ' + bottomPct + '% · 侧 ' + sidePct + '%</span>';
+  safeAreaDefaults.bottom = bottomPct;
+  safeAreaDefaults.subBottom = bottomPct;
+  safeAreaDefaults.left = sidePct;
+  safeAreaDefaults.right = sidePct;
+  safeBtn.innerHTML = '<div class="ed-row-left"><span class="ed-row-icon">' + iconSvg('safe-area') + '</span><div class="ed-row-text"><span class="ed-row-name">查看安全区域</span></div></div><span class="ed-row-right">' + formatSafeAreaShort(currentSafeArea()) + '</span>';
   safeBtn.addEventListener('click', () => {
     stageSafeAreaOn = !stageSafeAreaOn;
     updateSafeAreaOverlayUI(bottomPct, sidePct);
@@ -4036,24 +3891,10 @@ function renderScriptPanel({ resetScroll = false } = {}) {
     if (shot.dialogue) {
       const q = document.createElement('div');
       q.className = 'dialogue-quote';
-      const lines = shot.parsed?.dialogueLines?.length ? shot.parsed.dialogueLines : [parseSpeakerLine(shot.dialogue)];
-      const speakers = [...new Set(lines.map(l => l.speaker).filter(Boolean))];
       const lbl = document.createElement('span');
       lbl.className = 'dialogue-label';
-      lbl.textContent = speakers.length === 1 ? speakers[0] : '台词 / 旁白';
-      const bodyText = speakers.length === 1
-        ? joinDialogueParts(lines.map(l => l.line))
-        : formatMergedDialogue(lines);
-      q.append(lbl, document.createTextNode(bodyText));
-      if (shot.parsed?.dialogueNotes?.length) {
-        const note = document.createElement('div');
-        note.style.marginTop = '5px';
-        note.style.fontSize = '11.5px';
-        note.style.fontWeight = '400';
-        note.style.color = 'var(--muted)';
-        note.textContent = '配音提示：' + shot.parsed.dialogueNotes.join('；');
-        q.append(note);
-      }
+      lbl.textContent = '台词 / 旁白';
+      q.append(lbl, document.createTextNode(shot.dialogue));
       doc.append(q);
     }
 
@@ -4148,6 +3989,8 @@ function renderScriptPanel({ resetScroll = false } = {}) {
     renderAudioTab(doc, decoupled);
   } else if (scriptChapter === 'post') {
     renderPostTab(doc, decoupled);
+  } else if (scriptChapter === 'storage') {
+    renderStorageTab(doc);
   } else {
     const content = scriptChapter === 'notes' ? decoupled.notes : (directorScript.full || '');
     doc.innerHTML = content ? renderMarkdown(content) : '';
@@ -4244,18 +4087,9 @@ function selectFilmItem(filmId, options = {}) {
   } else {
     scriptChapter = 'shot';
   }
-  const switchedDockTab = dockTab !== 'filmstrip' && options.switchToFilmstrip;
-  if (switchedDockTab) dockTab = 'filmstrip';
-
-  if ($('timelineRuler')?.children.length) updateTimelinePlayheadUI();
-  else renderFilmTimeline();
-
-  const filmstripAlreadyMounted = dockTab === 'filmstrip'
-    && !switchedDockTab
-    && (($('filmstrip')?.children.length ?? 0) > 0 || ($('filmstripMasterSlot')?.children.length ?? 0) > 0);
-  if (filmstripAlreadyMounted) syncFilmstripSelection();
-  else renderMergedDock();
-
+  if (dockTab !== 'filmstrip' && options.switchToFilmstrip) dockTab = 'filmstrip';
+  renderFilmTimeline();
+  renderMergedDock();
   renderStage();
   renderScriptPanel();
   renderQuickPrompts();
@@ -4290,6 +4124,7 @@ async function loadAssetsAndScript(epoch) {
     loadVersions().catch(() => null),
   ]);
   if (epoch !== pageEpoch || projectDir !== dir) return;
+  void loadStorageInfo().catch(() => null);
 
   if (assetsResult) assetsView = organizeAssets(assetsResult.assets ?? [], assetsResult.context || {});
   directorScript = scriptResult.text?.trim() ? splitDirectorScript(scriptResult.text) : null;
@@ -4369,6 +4204,30 @@ function renderVersionChip() {
   }
   if (!historyMode && !(typeof revision !== 'undefined' && revision.active) && selectedFilmId === '__master__' && scriptChapter === 'summary' && directorScript) {
     renderScriptPanel();
+  }
+}
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + ' GB';
+  if (n >= 1024 ** 2) return (n / 1024 ** 2).toFixed(n >= 100 * 1024 ** 2 ? 0 : 1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+async function loadStorageInfo(force = false) {
+  if (!projectDir) return null;
+  if (!force && storageInfo && storageProject === projectDir) return storageInfo;
+  const dir = projectDir; const epoch = pageEpoch;
+  try {
+    const body = await api('/api/storage');
+    if (epoch !== pageEpoch || projectDir !== dir) return null;
+    storageProject = dir;
+    storageInfo = body.result ?? null;
+    if (!historyMode && !(typeof revision !== 'undefined' && revision.active) && selectedFilmId === '__master__' && scriptChapter === 'storage' && directorScript) {
+      renderScriptPanel();
+    }
+    return storageInfo;
+  } catch {
+    return null;
   }
 }
 async function loadVersions(force = false) {
@@ -5163,6 +5022,7 @@ function arrangeReview() {
     layoutKey = key;
     measuredMaster = null;
     try { prefs = JSON.parse(localStorage.getItem(key)) || {}; } catch { prefs = {}; }
+    updateSafeAreaOverlayUI();
   }
   const asset = currentMasterItem?.asset;
   const meta = asset?.metadata;
@@ -5247,6 +5107,87 @@ new ResizeObserver(alignSafeArea).observe($('viewerStage'));
 $('viewerStage').addEventListener('loadedmetadata',alignSafeArea,true);
 $('viewerStage').addEventListener('load',alignSafeArea,true);
 new MutationObserver(alignSafeArea).observe($('viewerStage'),{childList:true});
+
+// Interactive drag-to-adjust safe area edges, corners, whole box, and subtitle band.
+(() => {
+  const overlay = $('stageSafeAreaOverlay');
+  if (!overlay) return;
+  const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+  const round = n => Math.round(n);
+
+  $('safeAreaCopy')?.addEventListener('click', event => {
+    event.stopPropagation();
+    const a = currentSafeArea();
+    const text = '请按以下安全区调整画面与字幕排版：上边距 ' + a.top + '%、下边距 ' + a.bottom + '%、左边距 ' + a.left + '%、右边距 ' + a.right + '%，字幕安全区位于底边 ' + a.subBottom + '%–' + (a.subBottom + a.subHeight) + '%。';
+    void copyPrompt(text);
+  });
+
+  $('safeAreaReset')?.addEventListener('click', event => {
+    event.stopPropagation();
+    delete prefs.safeArea;
+    saveLayout();
+    updateSafeAreaOverlayUI();
+  });
+
+  overlay.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || event.target.closest('button')) return;
+    const handle = event.target.closest('[data-safe-drag]');
+    if (!handle) return;
+    const mode = handle.dataset.safeDrag;
+    const rect = overlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    event.preventDefault();
+    event.stopPropagation();
+    handle.setPointerCapture?.(event.pointerId);
+    overlay.classList.add('is-dragging');
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const start = currentSafeArea();
+    const wasDocked = Math.abs(start.subBottom - start.bottom) <= 0.5;
+    const MIN_W = 12, MIN_H = 12;
+
+    const onMove = e => {
+      const dxPct = ((e.clientX - startX) / rect.width) * 100;
+      const dyPct = ((e.clientY - startY) / rect.height) * 100;
+      const next = { ...start };
+      if (mode === 'move') {
+        const boxW = Math.max(MIN_W, 100 - start.left - start.right);
+        const boxH = Math.max(MIN_H, 100 - start.top - start.bottom);
+        next.left = clamp(round(start.left + dxPct), 0, 100 - boxW);
+        next.right = 100 - boxW - next.left;
+        next.top = clamp(round(start.top + dyPct), 0, 100 - boxH);
+        next.bottom = 100 - boxH - next.top;
+        if (wasDocked) next.subBottom = clamp(next.bottom, 0, 100 - next.subHeight);
+      } else if (mode === 'sub-move') {
+        next.subBottom = clamp(round(start.subBottom - dyPct), 0, 100 - start.subHeight);
+      } else if (mode === 'sub-top') {
+        next.subHeight = clamp(round(start.subHeight - dyPct), 6, Math.min(40, 100 - start.subBottom));
+      } else {
+        if (mode.includes('n')) next.top = clamp(round(start.top + dyPct), 0, 100 - start.bottom - MIN_H);
+        if (mode.includes('s')) {
+          next.bottom = clamp(round(start.bottom - dyPct), 0, 100 - start.top - MIN_H);
+          if (wasDocked) next.subBottom = clamp(next.bottom, 0, 100 - next.subHeight);
+        }
+        if (mode.includes('w')) next.left = clamp(round(start.left + dxPct), 0, 100 - start.right - MIN_W);
+        if (mode.includes('e')) next.right = clamp(round(start.right - dxPct), 0, 100 - start.left - MIN_W);
+      }
+      prefs.safeArea = next;
+      updateSafeAreaOverlayUI();
+    };
+
+    const onUp = () => {
+      overlay.classList.remove('is-dragging');
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+      saveLayout();
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  });
+})();
 function positionBoard() {
   const board = $('productionBoard');
   if (board.hidden) return;
@@ -5322,11 +5263,10 @@ document.addEventListener('keydown',e => {
 function copyRevision(video) {
   video.pause();
   const master = selectedFilmId === '__master__';
-  const isMasterSrc = master || video.dataset.stageMode === 'master_slice';
   const seg = master ? findShotSegmentAt(video.currentTime) : timelineModel.segments.find(s=>s.shotId === selectedFilmId);
   const shot = unifiedShots.find(s=>s.id === seg?.shotId);
-  const local = isMasterSrc && seg ? Math.max(0, video.currentTime - seg.startSec) : video.currentTime;
-  const absolute = isMasterSrc ? video.currentTime : (seg?.startSec || 0) + local;
+  const local = master && seg ? video.currentTime - seg.startSec : video.currentTime;
+  const absolute = master ? video.currentTime : (seg?.startSec || 0) + local;
   const name = shot ? '镜头 '+shot.id+'（'+shot.title+'）' : '当前画面';
   return copyPrompt('帮我修改'+name+'，全片时间 '+formatClock(absolute)+(seg ? '，镜头内 '+formatClock(local) : '')+'。修改要求：');
 }
@@ -5695,20 +5635,13 @@ function mountTransport(video) {
     volume.style.setProperty('--fill',volume.value * 100 + '%');
   }
   function progress() {
-    const sliceStart = Number(video.dataset.sliceStart);
-    const sliceEnd = Number(video.dataset.sliceEnd);
-    const hasSlice = Number.isFinite(sliceStart) && Number.isFinite(sliceEnd) && sliceEnd > sliceStart;
-    const rawDuration = Number.isFinite(video.duration) ? video.duration : 0;
-    const duration = hasSlice ? (sliceEnd - sliceStart) : rawDuration;
-    const cur = hasSlice
-      ? Math.max(0, Math.min(duration, video.currentTime - sliceStart))
-      : video.currentTime;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
     seek.disabled = !duration;
     seek.max = duration;
-    seek.value = cur;
-    seek.style.setProperty('--fill',(duration ? cur / duration * 100 : 0) + '%');
-    seek.setAttribute('aria-valuetext',formatClock(cur));
-    find('.clock').textContent = formatClock(cur);
+    seek.value = video.currentTime;
+    seek.style.setProperty('--fill',(duration ? video.currentTime / duration * 100 : 0) + '%');
+    seek.setAttribute('aria-valuetext',formatClock(video.currentTime));
+    find('.clock').textContent = formatClock(video.currentTime);
     find('.total').textContent = duration ? formatClock(duration) : '–:––';
   }
   const toggle = () => {
@@ -5734,12 +5667,7 @@ function mountTransport(video) {
     else video.muted = !video.muted;
   };
   volume.oninput = () => { video.volume = Number(volume.value); video.muted = !video.volume; };
-  seek.oninput = () => {
-    const sliceStart = Number(video.dataset.sliceStart);
-    const sliceEnd = Number(video.dataset.sliceEnd);
-    const hasSlice = Number.isFinite(sliceStart) && Number.isFinite(sliceEnd) && sliceEnd > sliceStart;
-    video.currentTime = hasSlice ? (sliceStart + Number(seek.value)) : Number(seek.value);
-  };
+  seek.oninput = () => { video.currentTime = Number(seek.value); };
   find('select').onchange = e => { video.playbackRate = Number(e.target.value); };
   find('.full').onclick = async () => {
     try {

@@ -79,3 +79,31 @@ const entries = [];
 for (const name of names) entries.push({ name, data: await readFile(join(target, name)) });
 await writeFile(zip, zipBuffer(entries));
 console.log(JSON.stringify({ directory: target, zip, entries: names.length }, null, 2));
+
+if (process.argv.includes('--bundle')) {
+  const { execFileSync } = await import('node:child_process');
+  const version = manifest.version;
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid MiniReel version');
+  const root = `MiniReel-${version}`;
+  const files = execFileSync('git', ['ls-files', '-z', '--',
+    'README.md', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json',
+    'config/providers.example.yaml', 'config/comfyui-music3.api.json',
+    'src/**/*.ts', 'src/*.ts', 'scripts/*.mjs', 'scripts/adapters/*.py',
+    'agent-kit/*.md', 'docs/*.md', 'templates/*.md',
+  ], { cwd: repo, encoding: 'utf8' }).split('\0').filter(Boolean);
+  for (const file of files.filter(name => name.startsWith('src/'))) {
+    const stem = 'dist/' + file.slice(4, -3);
+    files.push(stem + '.js', stem + '.d.ts');
+  }
+  const guide = (await readFile(join(repo, 'miniapps', 'install-guide.md'), 'utf8')).replaceAll('{{version}}', version);
+  const bundle = [
+    { name: `${root}/README-安装指南.md`, data: Buffer.from(guide) },
+    ...entries.map(({ name, data }) => ({ name: `${root}/miniapp/${manifest.name}/${name}`, data })),
+  ];
+  for (const file of files.sort()) {
+    bundle.push({ name: `${root}/engine/${file}`, data: await readFile(join(repo, file)) });
+  }
+  const output = join(outRoot, `${root}-install-bundle.zip`);
+  await writeFile(output, zipBuffer(bundle));
+  console.log(output);
+}

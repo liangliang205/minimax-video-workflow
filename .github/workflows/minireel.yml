@@ -1,0 +1,97 @@
+name: MiniReel CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.25.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          pnpm install --frozen-lockfile
+      - name: Build and test
+        run: |
+          pnpm build
+          pnpm test
+          node scripts/build-miniapp.mjs --bundle
+          node --test miniapps/minimax-video-workbench/tests/*.test.mjs
+      - id: package
+        name: Check installation bundle
+        run: |
+          version=$(node -p "require('./miniapps/minimax-video-workbench/.minimax-plugin/plugin.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          root="MiniReel-$version"
+          zip="miniapps/dist/$root-install-bundle.zip"
+          unzip -tq "$zip"
+          unzip -p "$zip" "$root/README-安装指南.md" > notes.md
+          unzip -p "$zip" "$root/engine/dist/index.js" | cmp - dist/index.js
+          unzip -p "$zip" "$root/miniapp/minimax-video-workbench/miniapp/client/app.js" | cmp - miniapps/minimax-video-workbench/miniapp/client/app.js
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: minireel
+          path: |
+            miniapps/dist/MiniReel-*-install-bundle.zip
+            notes.md
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: minireel-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: minireel
+      - name: Publish current main only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded commit $GITHUB_SHA"
+            exit 0
+          fi
+          tag="v$VERSION"
+          name="MiniReel-$VERSION-install-bundle.zip"
+          zip="miniapps/dist/$name"
+          hash=$(sha256sum "$zip" | cut -d ' ' -f1)
+          printf '\n[本次构建的轻应用目录](%s/%s/tree/%s/miniapps/minimax-video-workbench)\n\nSHA-256: `%s`\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_SHA" "$hash" >> notes.md
+          if gh release view "$tag" --json tagName > /dev/null; then
+            gh release upload "$tag" "$zip" --clobber
+            gh release edit "$tag" --notes-file notes.md
+          else
+            gh release create "$tag" "$zip" --target "$GITHUB_SHA" --title "MiniReel $VERSION" --notes-file notes.md
+          fi
+          gh api "repos/$GH_REPO/releases/tags/$tag" | jq -e --arg name "$name" --arg hash "$hash" \
+            '(.body | contains($hash)) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == ("sha256:" + $hash))'

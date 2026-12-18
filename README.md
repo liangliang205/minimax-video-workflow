@@ -17,18 +17,22 @@
 
 - **剧本创作**：一句话前提写清谁、眼下要做什么、失败会失去什么；每场有可表演的改变，冲突双方都有理由且下一步互相妨碍，台词遮住角色名仍可分辨，转折提前埋可见线索，结尾兑现开头承诺。保留作者已确认事实与逐字原稿，改写时单列理由与可能失去的信息；本镜意图写 `shots[].dramatic_intent`（可选，≤500 字，只供导演与审稿，不写进 H3 Prompt），H3 节拍起止状态相同触发 `PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收）。剧本类工单提供 `context.scriptGuide`。详见 [剧本创作与审稿指南](docs/script-craft-guide.md)。
 
-## 设计理念
+## 核心设计思想与愿景
 
-1. **文档驱动（Doc-First）**：所有状态机、Schema、MMX CLI 能力映射与本地适配器均以 `docs/` 为唯一真相源。
-2. **视频制作初始阶段可插拔 + 人机双视图**：
-   - 将 **剧本、锚点（角色/场景/道具/音色）、分镜与节拍** 统一收敛为「视频制作初始阶段（Init Stage）」。
-   - **默认由 M4 生成**，同时**原生支持外部强创作模型（Claude / GPT / Gemini 等）事前产出剧本并直接导入校验**，M4 专注工程化实现。
-   - **人机双视图同步**：`script.yaml` 负责机器强校验，`script.md` 提供符合导演阅读习惯的中文分镜稿；支持人类直接编辑/批注 `script.md`，引擎通过 `sha256` 脏检查自动触发同步回写 `script.yaml`，既不丢修改也不破坏唯一性。
-3. **混合镜头双轨生产**：
-   - **AI 实拍镜头**：路由至 **H3 Video V2**（7 款模型、5 大模式 `t2va / i2va_first / i2va_last / i2va_first_last / r2va`、`480P / 768P / 2K`、`4–15s` 逐秒步进、原生 `generate_audio` 开关 + `H3-Context-IR` + `768P→2K` 再生），前置由 **H3 Image**（文生图 + 1–16 图编辑）产出锚点定妆与首尾帧。
-   - **代码视频镜头**：发挥 **M4 超强前端能力**，直接编写 **HyperFrames** HTML/CSS/SVG/Canvas 组件渲染图表、UI 演示、文字动效、片头片尾，彻底规避 AI 视频文字崩坏。
-4. **强编排与资金安全**：
-   - 继承 VAO（Video Agent Orchestrator）核心机制：**Server-Driven Ticket 工单协议**、**五重付费预检 + `UNKNOWN` 硬熔断**、**File-as-State + Git 自动提交**、**VSR / ComfyUI 仅用户显式要求才触发的硬门禁**。
+> **Intelligence with Everyone. Now, It is Video with Everyone.**
+
+1. **用 Spec 驱动替代「Vibe Coding」，从源头压低废片率**：
+   - 在 AI 视频制作中，**废片率直接决定最终成本**（代码视频渲染确定，不在此列）。靠自由聊天碰运气的“Vibe Coding 式制片”抽卡成本过高，必须转向 **Spec 驱动（规范驱动）**——通过 `docs/` 文档驱动、强 Schema 的 `script.yaml`、五维规划核对（`ledger/plan-audit.json`）以及按阶段加载的 10 份创作与制作规程，先把规则、锚点与节拍定死再生成，大幅降低返工与废片率。
+2. **不依赖模型“自律”，用外部代码强编排驱动固定流程**：
+   - 视频制作是一套相对固定的工业流程，不能靠软提示祈祷模型自觉按顺序调用工具。尤其在 AI 生成连续镜头时，必须严格依赖**首尾帧、关键帧、主体锚点与场景锚点**保障一致性；且镜头必须**逐个串行驱动（严禁并发乱跑）**，关键节点由**人类导演 Review 拍板**。本项目通过确定性状态机（Server-Driven Ticket）、五重付费预检与 `UNKNOWN` 硬熔断、以及 VSR / 超分 / 插帧显式硬门禁，把纪律交给代码而非模型自律。
+3. **克制的前端设计（MiniReel）：能交给 Agent 的工作全交给 Agent**：
+   - 既然工作流已经由 Agent 驱动，凡是可以交给 Agent 完成的建项、修改、重生成与环境配置，全部交给对话里的 Agent，把用户的学习成本降到最低。工作台前端 **MiniReel** 专注纯净预览，尽量减少冗余文字与按钮——**优秀的图标与交互设计远大于文字说明堆砌**（前者需要设计，后者只是把接口简单绑成按钮）。
+4. **SuperAgent 工程实践：异构协作、唯一文档真相源与 Git 版本控制**：
+   - **异构协作**：沿用 MiniMax Code 已有的顾问/实现协作模式与 SuperAgent 思路（如 M4 担任顾问、DeepSeek 负责实现；创作与工程解耦，外部强创作模型可插拔写剧本，M4 负责架构、审片与前端代码视频）。
+   - **唯一文档与 Git 版本控制**：坚持文档先行与**唯一真相源**（`script.yaml` + 人机双视图 `script.md` + `sha256` 脏检查同步），不产生混乱的中间产物，确保项目随时可以无损移交给任意 Agent；同时直接用 **Git 管理文档**，清晰追踪每一次修改与删除，在长周期迭代中同步帮人类维护好上下文。
+5. **AI 实拍 + 代码视频双轨混合**：
+   - **AI 实拍镜头**：路由至 **H3 Video V2**（7 款模型、5 大模式 `t2va / i2va_first / i2va_last / i2va_first_last / r2va`、`480P / 768P / 2K`、`4–15s` 逐秒步进、原生 `generate_audio` 开关 + `H3-Context-IR` + `768P→2K` 再生），前置由 **H3 Image**（文生图 + 1–16 图编辑）产出角色/场景定妆与首尾帧。
+   - **代码视频镜头**：发挥 **M4 超强前端能力**，直接编写 **HyperFrames** HTML/CSS/SVG/Canvas 组件渲染图表、UI 演示、文字动效与总剪辑，彻底规避 AI 视频文字崩坏并节省云端额度。
 
 ## 权威设计文档与创作规程分类索引
 
@@ -75,6 +79,14 @@
 
 `tools.local_comfyui` 的 `--server` 指向已启动的本机实例。示例使用 `http://127.0.0.1:8192`。该实例需有 MiniMax-Music3 原生节点，以及内置工作流指定的 INT8 扩散模型、INT8 文本编码器和 DAV VAE；内置工作流使用 `VAEDecodeAudioTiled` 分块解码。适配器把定稿镜头的合计时长传给模型，最长 300 秒，并通过 `--prompt` 与 `--lyrics` 传入三段 Caption 与歌词（纯音乐传 `[Instrumental]` 占位），把输出转为 WAV 交给现有混音流程。8GB 显存与分块拼接听感未实测。
 
+
+## 自动推送与发布
+
+首次启用前确认 `origin` 指向自己的仓库、Git 可以推送且没有其他钩子需要保留。在本机仓库执行 `git config --local core.hooksPath .githooks`。此后在 `main` 上每次提交都会推送到 `origin/main`，不会自动暂存或提交保存的文件。推送失败时提交仍保留在本地，处理报错后执行 `git push origin main` 重试。停用：`git config --local --unset core.hooksPath`。
+
+GitHub Actions 在面向 `main` 的 PR 上只做检查；`main` 推送或手动运行 **MiniReel CI/CD** 后，构建、测试和安装包校验通过才发布。版本来自 `miniapps/minimax-video-workbench/.minimax-plugin/plugin.json`，同版本替换 ZIP 和发布说明，不移动旧标签；新版本创建对应 Release。发布说明由 `miniapps/install-guide.md` 生成。首次推送工作流需要 GitHub 的工作流写入权限。
+
+本地构建完整包：安装依赖后运行 `pnpm build`，再运行 `node scripts/build-miniapp.mjs --bundle`。引擎按 Git 索引中的文件清单打包，新文件需先暂存。产物位于 `miniapps/dist/`。
 
 ## 零付费验收
 

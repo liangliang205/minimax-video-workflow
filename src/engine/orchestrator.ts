@@ -38,10 +38,11 @@ import { alignSubtitles, buildDialogue, buildMusic } from './audio-workers.js';
 import { hostWork, importHostWork, musicGuide } from './host-work.js';
 import {
   diffScriptVersions, ensurePublishedRelease, getScriptVersion, latestReleaseSummary, listScriptVersions,
-  RELEASE_LOG, serializeReleaseRecords,
+  readStateSafe, RELEASE_LOG, serializeReleaseRecords,
 } from './script-history.js';
 import { applyScriptRestore, buildRestorePreview, type RestoreApplyInput, type RestoreInput } from './script-restore.js';
 import { discardReviewFrames } from './review-frames.js';
+import { compactProject, pruneRollingDraftMasters, type ProjectCompactOptions } from './project-compact.js';
 
 /** Storyboard rules adapted from h3-storyboard (docs/h3-storyboard-guide.md); sized to this repo's 4–15s cloud H3 shots. */
 const storyboardGuide = {
@@ -456,6 +457,17 @@ export class Orchestrator {
     return this.enqueue(root, () => {
       const store = new ProjectStore(root, this.config);
       return diffScriptVersions(store, from, to);
+    });
+  }
+
+  /** Inspect or compact intermediate project artifacts (defaults to read-only dry-run). */
+  projectCompact(root: string, options: ProjectCompactOptions = {}) {
+    return this.enqueue(root, () => {
+      const store = new ProjectStore(root, this.config);
+      if (options.dryRun !== false) {
+        return compactProject(store, readStateSafe(store), { ...options, dryRun: true });
+      }
+      return store.lock(() => compactProject(store, store.state(), { ...options, dryRun: false }));
     });
   }
 
@@ -1421,9 +1433,11 @@ export class Orchestrator {
     }
     registerAsset(store.root, { id: masterId, localPath: revisionOutput, kind: 'master', metadata: spec });
     copyFileSync(revisionOutput, store.path('exports/master.mp4'));
+    rmSync(rendered, { force: true });
     invalidateMasterDerived(state, 'master_rerendered', { keepMaster: true });
     state.master = 'exports/master.mp4';
     state.masterAssetId = masterId;
+    pruneRollingDraftMasters(store, state, 2);
     state.stage = state.explicitRequests.upscale2k ? 'upscale' : pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
   }
 
