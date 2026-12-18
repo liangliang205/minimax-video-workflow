@@ -12,7 +12,7 @@ permissions:
 jobs:
   workbench:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,8 +21,13 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/build-miniapp.mjs
-      - run: node --test miniapps/minimax-video-workbench/tests/*.test.mjs
-        shell: bash
+      - name: Test workbench with canonical Windows temp paths
+        shell: pwsh
+        run: |
+          # The runner's default TMP uses an 8.3 alias, unlike Node's realpath.
+          $env:TMP = $env:TEMP = $env:RUNNER_TEMP
+          $tests = (Get-ChildItem miniapps\minimax-video-workbench\tests\*.test.mjs).FullName
+          node --test @tests
 
   build:
     runs-on: ubuntu-latest
