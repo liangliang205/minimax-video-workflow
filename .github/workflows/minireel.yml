@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  workbench:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/build-miniapp.mjs
+      - run: node --test miniapps/minimax-video-workbench/tests/*.test.mjs
+        shell: bash
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -36,7 +50,6 @@ jobs:
           pnpm build
           pnpm test
           node scripts/build-miniapp.mjs --bundle
-          node --test miniapps/minimax-video-workbench/tests/*.test.mjs
       - id: package
         name: Check installation bundle
         run: |
@@ -45,7 +58,7 @@ jobs:
           root="MiniReel-$version"
           zip="miniapps/dist/$root-install-bundle.zip"
           unzip -tq "$zip"
-          unzip -p "$zip" "$root/README-安装指南.md" > notes.md
+          unzip -p "$zip" "$root/README-*.md" > notes.md
           unzip -p "$zip" "$root/engine/dist/index.js" | cmp - dist/index.js
           unzip -p "$zip" "$root/miniapp/minimax-video-workbench/miniapp/client/app.js" | cmp - miniapps/minimax-video-workbench/miniapp/client/app.js
       - uses: actions/upload-artifact@v4
@@ -58,7 +71,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: build
+    needs: [build, workbench]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
