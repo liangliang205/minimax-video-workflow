@@ -66,7 +66,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 - `verbatim_coverage`: `'exact' | 'ordered_excerpts' | 'none'`（是否要求逐字覆盖原稿旁白/台词）
 
 ### 模块 2：`global`（全局创作契约）
-- `title` / `genre` / `style_bible`: 视觉画风、光影、镜头语言与色彩总纲；若项目包含 `hyperframes_code` 代码镜头，应在 `style_bible` 中显式写出独立的 `代码视频风格` 说明（实际版式、色板、字阶与动效口径），供工作台直接读取展示
+- `title` / `genre` / `style_bible`: 视觉画风、光影、镜头语言与色彩总纲
 - `audio_strategy`: `'tts_voiceover' | 'native_video_audio' | 'hybrid' | 'music_only'`
 - `target_duration_sec` / `duration_tolerance_sec`
 - `constraints[]`: 全局禁词（`forbidden_term`）、必含事实（`required_fact`）、合规红线（`compliance`）
@@ -77,7 +77,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
   - `kind`: `'character' | 'scene' | 'prop' | 'layout' | 'voice'`
   - `name` / `description`: 视觉外貌或声音特质描述
   - `parent_anchor_id` / `variant_label`: 支持同角色换装/同场景日夜变体
-  - `required_for_generation`: `boolean`（是否必须在阶段 2 先生成定妆图或绑定音色；实拍/美术可复用场景建议生成场景参考图 `assets/anchors/scene_*.jpg|png`，配音角色建议先产出 3–6 秒音色参考试听样音 `assets/anchors/voice_*.wav|mp3` 或 `assets/audio/voice_ref_*.wav|mp3` 供导演在 MiniReel 先行确认）
+  - `required_for_generation`: `boolean`（是否必须在阶段 2 先生成定妆图或绑定音色）
   - `voice_spec`（当 `kind === 'voice'` 时生效）：语速、情绪基调、目标 MiniMax 音色 ID 或克隆样本说明
 - `exclusions[]`: 显式声明不单独建锚点的元素及处理方式（如合并进场景、留给后期叠字）
 
@@ -135,7 +135,7 @@ MiniMax M4 具备极强的多模态理解、工程编排与前端代码视频能
 2. **时长与规格核对**：
    - `engine === 'h3_video'` 镜头时长是否落在所选 H3 模型合法整数范围（`4–15s` 或 `5–15s`），且已确定的分辨率与 `ratio` 组合合法（如 `t2va` 禁止 `adaptive`、`Lite/NC` 禁止 `adaptive`、`Highspeed/Lite/Max/NC` 不支持 `2K`）；项目未设置默认分辨率且镜头无 `resolution_override` 时，分辨率在 `video_prompt` 阶段按镜头选择后再校验；
    - 全片总时长是否在 `target_duration_sec ± duration_tolerance_sec` 内；
-   - 台词字数与 `duration_sec` 是否存在明显语速超载告警（按剥离停顿/语气标签后的送读稿估算语速，并把 `<#x#>` 停顿秒数计入台词时长）；
+   - 台词字数与时长核对（同时覆盖 `h3_video` 与 `hyperframes_code` 全部有台词的镜头）：按剥离停顿/语气标签后的送读稿**累加中文字与英文/数字词**并计入 `<#x#>` 停顿秒数，同时核对整镜多拍累加时长与每个节拍的 `[start_sec, end_sec]` 局部窗口；有效语速超过 **5.5 字/秒** 给 `PLAN_AUDIT_SPEECH_RATE_TOO_HIGH` warning，超过 **6.5 字/秒** 直接报 `PLAN_AUDIT_SPEECH_RATE_EXCEEDED` `error` 硬拦截；
    - H3 镜头节拍超过 3 个（`PLAN_AUDIT_BEAT_DENSITY`）或 `native_speech` 镜头在最后一条对白后仍有镜内节拍（`PLAN_AUDIT_SPEECH_BEAT_CONFLICT`）时给出 warning（不拒收），依据见 [H3 分镜与表演指南](h3-storyboard-guide.md)。H3 镜头节拍同时写了相同的 `start_state` 与 `end_state` 时给出 `PLAN_AUDIT_BEAT_STATIC_STATE` warning（不拒收），依据见 [剧本创作与审稿指南](script-craft-guide.md)。
 3. **锚点对账、模式互斥与参考容量核对**：
    - 所有 `anchor_refs` 与 `speaker_voice_anchor_id` 是否在 `anchors.entities` 中有定义；

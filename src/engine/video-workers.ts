@@ -204,18 +204,22 @@ export async function submitVideo(ctx: WorkerContext, shot: Shot, runtime: ShotR
   ctx.state.stage = 'video_poll';
 }
 
-export async function pollVideo(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime, destination?: string) {
+export type PollVideoOutcome = 'pending' | 'failed' | 'succeeded';
+
+export async function pollVideo(
+  ctx: WorkerContext, shot: Shot, runtime: ShotRuntime, destination?: string, options: { background?: boolean } = {},
+): Promise<PollVideoOutcome> {
   const body = await ctx.provider.queryVideo(runtime.taskId!, runtime.transport);
   const data = body.data ? record(body.data) : body;
   const status = requiredString(data.status ?? data.task_status, 'status').toLowerCase();
-  if (videoStatus.includes(status)) return;
+  if (videoStatus.includes(status)) return 'pending';
   if (['failed', 'fail', 'error', 'cancelled', 'canceled'].includes(status)) {
     if (runtime.pendingJobId) new SpendGuard(ctx.store.root).recordFailure(runtime.pendingJobId, status);
     runtime.pendingJobId = undefined;
     runtime.taskId = undefined;
     runtime.attempt++;
-    ctx.state.stage = 'video_prompt';
-    return;
+    if (!options.background) ctx.state.stage = 'video_prompt';
+    return 'failed';
   }
   if (!['success', 'succeeded', 'completed', 'finished'].includes(status)) {
     throw new WorkflowError('PROVIDER_STATUS_UNKNOWN', 'Unrecognized MiniMax query status: ' + status);
@@ -227,7 +231,8 @@ export async function pollVideo(ctx: WorkerContext, shot: Shot, runtime: ShotRun
   await ctx.provider.http.download(url, output);
   if (runtime.pendingJobId) new SpendGuard(ctx.store.root).recordSuccess(runtime.pendingJobId, { taskId: runtime.taskId, file: relativeFile(ctx.store, output) });
   runtime.file = relativeFile(ctx.store, output);
-  ctx.state.stage = 'media_qa';
+  if (!options.background) ctx.state.stage = 'media_qa';
+  return 'succeeded';
 }
 
 export async function renderCode(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime) {
@@ -336,6 +341,9 @@ async function prepareCodeReview(ctx: WorkerContext, shot: Shot, runtime: ShotRu
   }).localPath);
   runtime.file = relativeFile(ctx.store, archived);
   runtime.probe = probe;
+  runtime.videoRef = ctx.config.generationMode === 'platform' && ctx.provider.http.hasCredentials()
+    ? await ctx.provider.http.upload(archived, 'video_understanding', ctx.store.path('ledger/files-cache.json'))
+    : undefined;
   const issues = [...codeEntryIssues(ctx, runtime), ...codeProbeIssues(ctx, probe)];
   if (issues.length) {
     recordCodeFailure(ctx, shot, runtime, 'media_qa', new WorkflowError('CODE_QA_FAILED', issues.join('; ')));
@@ -343,21 +351,11 @@ async function prepareCodeReview(ctx: WorkerContext, shot: Shot, runtime: ShotRu
   }
   runtime.codeFailures = undefined;
   runtime.codeFeedback = undefined;
-  const policy = ctx.state.reviewPolicy?.codeVideo ?? 'style_once';
-  if (policy === 'per_shot') {
-    runtime.review = undefined;
-    ctx.state.stage = 'shot_review';
-    return;
-  }
-  const key = styleKey(ctx.script);
-  runtime.styleKey = key;
+  runtime.styleKey = styleKey(ctx.script);
   runtime.plannedRange = { in: 0, out: probe.duration };
-  if (policy === 'full_auto' || ctx.state.styleGroups?.[key]) {
-    adoptShot(ctx.state, ctx.script, runtime.plannedRange, policy === 'full_auto' ? 'full_auto' : 'style_approved');
-    discardReviewFrames(ctx.store.root, ctx.state);
-    return;
-  }
-  ctx.state.stage = 'style_checkpoint';
+  runtime.review = undefined;
+  // Every code shot MUST go through M4 visual shot_review before style_checkpoint or auto-adopt.
+  ctx.state.stage = 'shot_review';
 }
 
 export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime) {
@@ -390,6 +388,40 @@ export async function prepareReview(ctx: WorkerContext, shot: Shot, runtime: Sho
   runtime.file = relativeFile(ctx.store, archived);
   runtime.probe = probe;
   ctx.state.stage = 'shot_review';
+}
+
+/** Prepare lightweight FFmpeg audition MP4s for voice samples and route to M4 references_review whenever visual anchors or voice samples exist. */
+export async function enterReferencesReview(ctx: WorkerContext) {
+  const hasAnchors = Object.keys(ctx.state.anchors).length > 0;
+  const voiceSamples = ctx.state.voiceSamples ?? {};
+  const sampleEntries = Object.entries(voiceSamples);
+  if (!hasAnchors && !sampleEntries.length) {
+    ctx.state.stage = 'references_checkpoint';
+    return;
+  }
+  const firstVisualRel = Object.values(ctx.state.anchors)[0];
+  const firstVisualAbs = firstVisualRel ? ctx.store.path(firstVisualRel) : undefined;
+  const auditions: Record<string, { videoPath: string; videoRef?: string }> = {};
+  for (const [anchorId, sampleRel] of sampleEntries) {
+    const sampleAbs = ctx.store.path(sampleRel);
+    if (!existsSync(sampleAbs)) continue;
+    const outRel = 'assets/auditions/audition-' + anchorId + '-r' + ctx.state.revision + '-s' + ctx.state.serial + '.mp4';
+    const outAbs = ctx.store.path(outRel);
+    // Pair with matching character visual anchor if present, else first visual anchor or dark slate.
+    const entity = ctx.script.anchors.entities.find(e => e.anchor_id === anchorId);
+    const matchingVisual = ctx.script.anchors.entities.find(
+      e => e.kind === 'character' && ctx.state.anchors[e.anchor_id] && entity && (e.name === entity.name || entity.name.includes(e.name)),
+    );
+    const visualAbs = matchingVisual ? ctx.store.path(ctx.state.anchors[matchingVisual.anchor_id]!) : firstVisualAbs;
+    await ctx.media.buildAuditionClip(sampleAbs, outAbs, visualAbs);
+    const videoRef = ctx.config.generationMode === 'platform' && ctx.provider.http.hasCredentials()
+      ? await ctx.provider.http.upload(outAbs, 'video_understanding', ctx.store.path('ledger/files-cache.json'))
+      : undefined;
+    auditions[anchorId] = { videoPath: outRel, ...(videoRef ? { videoRef } : {}) };
+  }
+  ctx.state.voiceAuditions = Object.keys(auditions).length ? auditions : undefined;
+  ctx.state.referencesReview = undefined;
+  ctx.state.stage = 'references_review';
 }
 
 type ImageRunResult = { urls: string[]; revisedPrompts: (string | undefined)[] };
@@ -472,7 +504,7 @@ export async function generateImage(ctx: WorkerContext) {
     if (!index) ctx.state.anchors[item.anchorId] = registered.localPath;
   }
   ctx.state.imageQueue.shift();
-  if (!ctx.state.imageQueue.length) ctx.state.stage = 'references_checkpoint';
+  if (!ctx.state.imageQueue.length) await enterReferencesReview(ctx);
 }
 
 export async function regenerateVideo(ctx: WorkerContext, shot: Shot, runtime: ShotRuntime) {

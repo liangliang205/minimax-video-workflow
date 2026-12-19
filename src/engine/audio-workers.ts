@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import { interpolate } from '../cli/exec-runner.js';
 import type { Shot } from '../schemas/script.js';
-import { checkedSpeechLines, speechBillingChars, speechRequestFingerprint } from '../guards/narration.js';
+import { checkedSpeechLines, speechBillingChars, speechRequestFingerprint, speechUnits } from '../guards/narration.js';
 import { buildMusicCaption, MUSIC_INSTRUMENTAL_PLACEHOLDER, musicRequestFingerprint, musicRequestIssues } from '../guards/music.js';
 import { registerAsset } from '../storage/asset-manifest.js';
 import { WorkflowError, readJson, writeJson } from '../storage/fs-store.js';
@@ -26,9 +26,26 @@ export function dialogueRequests(ctx: WorkerContext) {
   return checkedSpeechLines(ctx.script, ctx.state.voices);
 }
 
-export async function buildDialogue(ctx: WorkerContext, imported?: Map<string, { localPath: string; subtitlesPath?: string; voiceId?: string }>) {
+export const MAX_SPEECH_SPEED = 1.35;
+export const MAX_MEASURED_SPEECH_UPS = 6.5;
+export const MAX_SPEECH_OVERFLOW_SEC = 0.35;
+export const MIN_UNITS_FOR_RATE_GATE = 12;
+
+export async function buildDialogue(
+  ctx: WorkerContext,
+  imported?: Map<string, { localPath: string; subtitlesPath?: string; voiceId?: string; speed?: number; voiceConversion?: boolean; provider?: string }>,
+) {
   const requests = dialogueRequests(ctx);
   if (ctx.config.generationMode === 'host') {
+    for (const line of requests) {
+      const entry = imported?.get(line.id);
+      if (entry?.voiceConversion) {
+        throw new WorkflowError('VOICE_CONVERSION_NOT_AUTHORIZED', `音频 ${line.id} 申报了离线变声/变调（voiceConversion）；未获导演显式授权严禁对 TTS 二次变声，请改用 MiniMax 官方音色或 /v1/voice_clone 复刻音色。`);
+      }
+      if (entry?.speed !== undefined && entry.speed > MAX_SPEECH_SPEED) {
+        throw new WorkflowError('AUDIO_SPEECH_RATE_EXCEEDED', `音频 ${line.id} 的合成语速为 ${entry.speed}×（上限 ${MAX_SPEECH_SPEED}×），高倍速易引发变调与花栗鼠失真；请精简台词或拉长镜头，不要暴力提速。`);
+      }
+    }
     const narration = requests.filter(line => line.narration);
     for (const line of narration) {
       const voice = imported?.get(line.id)?.voiceId;
@@ -105,10 +122,24 @@ export async function buildDialogue(ctx: WorkerContext, imported?: Map<string, {
         }
         const clip = await ctx.media.probe(output);
         if (!clip.hasAudio || !(clip.duration > 0)) throw new WorkflowError('INVALID_MEDIA', prefix);
-        register(ctx, prefix, output, 'voiceover');
+        const readingText = byId.get(prefix)!.text;
+        const units = speechUnits(readingText);
+        if (units >= MIN_UNITS_FOR_RATE_GATE && units / clip.duration > MAX_MEASURED_SPEECH_UPS) {
+          throw new WorkflowError(
+            'AUDIO_SPEECH_RATE_EXCEEDED',
+            `镜头 ${shot.shot_id} 的配音 ${prefix} 实测仅 ${clip.duration.toFixed(2)}s，含约 ${Math.round(units)} 有效字（${(units / clip.duration).toFixed(1)} 字/秒 > ${MAX_MEASURED_SPEECH_UPS}），存在过度加速或花栗鼠失真风险；请调回自然语速并精简台词或拉长镜头。`,
+          );
+        }
         const timing = typeof line.timing === 'object' ? line.timing.start_sec :
           typeof line.timing === 'string' ? Number(line.timing.match(/^[\s]*([\d.]+)/)?.[1]) : undefined;
         const offset = Math.max(nextOffset, timing ?? beat.start_sec ?? 0);
+        if (offset + clip.duration > duration + MAX_SPEECH_OVERFLOW_SEC) {
+          throw new WorkflowError(
+            'AUDIO_CLIP_TRUNCATED',
+            `镜头 ${shot.shot_id} 的配音 ${prefix} 结束于 ${(offset + clip.duration).toFixed(2)}s，超出镜头时长 ${duration.toFixed(2)}s（将截断 ${(offset + clip.duration - duration).toFixed(2)}s 尾字）；请精简台词、提前入词或拉长镜头，禁止强行加速硬塞。`,
+          );
+        }
+        register(ctx, prefix, output, 'voiceover');
         nextOffset = offset + clip.duration;
         clips.push({ path: output, offset });
         if (subtitle !== undefined) {
@@ -435,6 +466,26 @@ export async function alignSubtitles(ctx: WorkerContext, imported?: string) {
     }
     ctx.state.audio.subtitles = register(ctx, 'subtitles', output, 'subtitle');
   }
-  ctx.state.stage = 'master_composition';
+  const audioRel = ctx.state.audio.mix ?? ctx.state.audio.dialogue;
+  const hasAudioReviewable = Boolean(audioRel || ctx.state.audio.subtitles);
+  if (hasAudioReviewable) {
+    let videoPath: string | undefined;
+    let videoRef: string | undefined;
+    if (audioRel && existsSync(ctx.store.path(audioRel))) {
+      const outRel = 'assets/auditions/audio-review-r' + ctx.state.revision + '-s' + ctx.state.serial + '.mp4';
+      const outAbs = ctx.store.path(outRel);
+      await ctx.media.buildAuditionClip(ctx.store.path(audioRel), outAbs);
+      videoPath = outRel;
+      if (ctx.config.generationMode === 'platform' && ctx.provider.http.hasCredentials()) {
+        videoRef = await ctx.provider.http.upload(outAbs, 'video_understanding', ctx.store.path('ledger/files-cache.json'));
+      }
+    }
+    ctx.state.audioReviewMedia = { ...(videoPath ? { videoPath } : {}), ...(videoRef ? { videoRef } : {}) };
+    ctx.state.audioReview = undefined;
+    ctx.state.stage = 'audio_review';
+  } else {
+    ctx.state.audioReviewMedia = undefined;
+    ctx.state.stage = 'master_composition';
+  }
 }
 

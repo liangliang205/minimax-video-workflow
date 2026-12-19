@@ -57,6 +57,8 @@ let selectedView = 'overview';
 let nextAction = null;
 let directorScript = null;
 let assetsView = null;
+let projectTracks = null;
+let projectTracksSig = '';
 let mediaTimeline = null;
 let pageEpoch = 0;
 let pickerForced = false;
@@ -91,6 +93,8 @@ let corkFilter = 'all';
 let corkPage = 0;
 const CORK_PAGE_SIZE = 6;
 let thumbObserver = null;
+let lastFilmstripKey = '';
+let lastDockRailKey = '';
 
 // Version History State (Secondary View)
 let versionsData = null;
@@ -125,13 +129,13 @@ const stageLabels = {
 const statusLabels = { pending: '待开始', in_progress: '进行中', done: '已完成', blocked: '待处理' };
 const stageNames = {
   script_author: '剧本创作', script_checkpoint: '审阅剧本', script_sync: '剧本同步', script_sync_from_md: '导演稿同步',
-  references_author: '定妆与音色', references_checkpoint: '确认定妆', images: '定妆图生成',
+  references_author: '定妆与音色', references_review: '定妆与音色复查', references_checkpoint: '确认定妆', images: '定妆图生成',
   video_prompt: '镜头提示词', code_video_author: '代码镜头编写', code_render: '代码镜头渲染',
   video_submit: '镜头生成', video_poll: '镜头生成中', media_qa: '镜头质检', shot_review: '镜头审阅',
   style_checkpoint: '确认风格', code_qa_failed: '代码镜头待处理',
-  human_checkpoint: '审核镜头', tail: '尾帧提取', vsr: '硬字幕擦除', interpolate: '镜头插帧',
-  tts: '旁白配音', bgm: '配乐', asr: '字幕对齐', master_composition: '总剪辑编排',
-  master_render: '母版渲染', upscale_shot: 'AI 镜头超分', upscale: '母版超分', interpolate_master: '母版插帧',
+  human_checkpoint: '审核镜头', tail: '尾帧提取', vsr: '硬字幕擦除', interpolate: '镜头插帧', post_review: '后处理复查',
+  tts: '旁白配音', bgm: '配乐', asr: '字幕对齐', audio_review: '音频与字幕复查', master_composition: '总剪辑编排',
+  master_render: '母版渲染', master_review: '成片复查', upscale_shot: 'AI 镜头超分', upscale: '母版超分', interpolate_master: '母版插帧',
   release_checkpoint: '发布交付', released: '已交付', video_regeneration: '镜头再生',
 };
 const nextLabels = {
@@ -154,10 +158,10 @@ const nextHints = {
 };
 const journeyPhases = [
   { id: 'script', name: '剧本', match: step => ['script', 'script_checkpoint', 'script_sync', 'script_sync_from_md'].includes(step.stage) },
-  { id: 'references', name: '定妆', match: step => ['references', 'references_author', 'references_checkpoint', 'images', 'style_checkpoint'].includes(step.stage) },
+  { id: 'references', name: '定妆', match: step => ['references', 'references_author', 'references_review', 'references_checkpoint', 'images', 'style_checkpoint'].includes(step.stage) },
   { id: 'shots', name: '镜头', match: step => step.stage === 'shot' || ['video_prompt', 'video_submit', 'video_poll', 'media_qa', 'shot_review', 'code_video_author', 'code_render', 'human_checkpoint', 'tail', 'video_regeneration'].includes(step.stage) },
-  { id: 'audio', name: '音频', match: step => ['audio', 'tts', 'bgm', 'asr'].includes(step.stage) },
-  { id: 'master', name: '后期', match: step => ['master', 'master_composition', 'master_render', 'vsr', 'upscale_shot', 'upscale', 'interpolate', 'interpolate_master'].includes(step.stage) },
+  { id: 'audio', name: '音频', match: step => ['audio', 'tts', 'bgm', 'asr', 'audio_review'].includes(step.stage) },
+  { id: 'master', name: '后期', match: step => ['master', 'master_composition', 'master_render', 'master_review', 'vsr', 'upscale_shot', 'upscale', 'interpolate', 'interpolate_master', 'post_review'].includes(step.stage) },
   { id: 'release', name: '交付', match: step => ['release', 'release_checkpoint', 'released'].includes(step.stage) },
 ];
 const envStatusLabels = {
@@ -284,6 +288,8 @@ function resetProjectView(dir) {
   nextAction = null;
   directorScript = null;
   assetsView = null;
+  projectTracks = null;
+  projectTracksSig = '';
   mediaTimeline = null;
   unifiedShots = [];
   timelineModel = { segments: [], totalSec: 0 };
@@ -349,6 +355,8 @@ function resetProjectView(dir) {
   $('filmstripMasterSlot')?.replaceChildren();
   $('filmstrip').replaceChildren();
   $('media').replaceChildren();
+  lastFilmstripKey = '';
+  lastDockRailKey = '';
   $('filmstripStats').textContent = '';
   $('scriptDoc').textContent = dir ? '正在加载剧本…' : '选择项目后即可在这里零滚动阅读剧本。';
   $('scriptDetails').hidden = true;
@@ -469,7 +477,7 @@ async function loadSettings(epoch) {
     resetProjectView(projectDir);
   }
   $('projectState').textContent = settings.project?.title || settings.project?.name
-    || (projectDir ? projectDir.split(/[\\/]/).filter(Boolean).at(-1) : 'MiniReel');
+    || (projectDir ? projectDir.split(/[\\/]/).filter(Boolean).at(-1) : '幕序');
   $('projectPath').textContent = projectDir || '未绑定项目';
   $('projectPath').title = projectDir || '';
   renderPickerFromSettings(settings);
@@ -580,11 +588,68 @@ function stepDetail(step) {
   return item;
 }
 
+function formatUsageDisplay(status) {
+  if (!status) return { ribbon: '—', metricLabel: 'MiniMax 额度', metricValue: '—', boardLine: '', title: '' };
+  const isQuota = status.billingMode === 'quota' || (status.billingMode == null && status.generationMode === 'host' && status.budgetCap == null);
+  const u = status.usageSummary;
+  const parts = [];
+  const detailParts = [];
+  if (u) {
+    if (u.videoSec > 0 || u.videoCalls > 0) {
+      parts.push('AI ' + u.videoSec + 's');
+      const resEntries = Object.entries(u.videoByRes ?? {}).filter(([, v]) => v && v.sec > 0);
+      const resNote = resEntries.length ? '（' + resEntries.map(([r, v]) => r + ' ' + v.sec + 's').join(' / ') + '）' : '';
+      detailParts.push('AI 视频 ' + u.videoCalls + ' 次 / ' + u.videoSec + 's' + resNote);
+    }
+    if (u.imageCount > 0) {
+      parts.push(u.imageCount + ' 图');
+      detailParts.push('生图 ' + u.imageCount + ' 张');
+    }
+    if (u.speechChars > 0) {
+      const k = u.speechChars >= 1000 ? (u.speechChars / 1000).toFixed(1).replace(/\.0$/, '') + 'k 字' : u.speechChars + ' 字';
+      parts.push('配音 ' + k);
+      detailParts.push('云端配音 ' + u.speechChars + ' 计费字');
+    }
+    if (u.musicCalls > 0) {
+      parts.push('配乐 ' + u.musicCalls + ' 次');
+      detailParts.push('云端配乐 ' + u.musicCalls + ' 次');
+    }
+    if (u.asrCalls > 0) {
+      detailParts.push('云端转写 ' + u.asrCalls + ' 次');
+    }
+  }
+  const codeNote = u?.codeShots > 0 ? (' · 代码 ' + u.codeShots + ' 镜 0 消耗') : '';
+  const derivedNote = u?.source === 'derived' ? '（按已生成成片与工单推导）' : '';
+
+  if (isQuota) {
+    const compact = parts.length ? parts.slice(0, 2).join(' · ') : '0 消耗';
+    const ribbon = parts.length ? ('MiniMax 额度 · ' + parts.join(' · ')) : 'MiniMax 额度 · 0 消耗';
+    const boardLine = detailParts.length
+      ? ('MiniMax 额度：' + detailParts.join(' · ') + codeNote)
+      : ('MiniMax 额度：仅本地制作（0 云端调用' + (u?.codeShots ? '，代码 ' + u.codeShots + ' 镜' : '') + '）');
+    const title = boardLine + derivedNote + '；实际剩余额度以 MiniMax 账号为准';
+    return { ribbon, metricLabel: 'MiniMax 额度', metricValue: compact, boardLine, title };
+  }
+
+  const cap = status.budgetCap;
+  const costText = status.estimatedCost == null
+    ? '预估费用未提供'
+    : (cap === null || cap === undefined ? '预估 ¥' + status.estimatedCost : '预估 ¥' + status.estimatedCost + ' / ¥' + cap);
+  const title = detailParts.length ? (costText + ' · ' + detailParts.join(' · ') + codeNote) : costText;
+  return {
+    ribbon: costText,
+    metricLabel: '预估费用',
+    metricValue: status.estimatedCost == null ? '—' : '¥' + status.estimatedCost,
+    boardLine: detailParts.length ? (costText + ' · ' + detailParts.join(' · ')) : costText,
+    title,
+  };
+}
+
 function renderStatus(status) {
   lastStatus = status;
-  const cap = status.budgetCap;
-  const costText = cap === null || cap === undefined ? '预估 ¥' + status.estimatedCost : '预估 ¥' + status.estimatedCost + ' / ¥' + cap;
-  $('budget').textContent = status.estimatedCost == null ? '预估费用未提供' : costText;
+  const usage = formatUsageDisplay(status);
+  $('budget').textContent = usage.ribbon;
+  $('budget').title = usage.title;
 
   const items = status.stepsSnapshot ?? [];
   const done = items.filter(step => step.status === 'done').length;
@@ -666,12 +731,22 @@ function renderStatus(status) {
     const li = document.createElement('li');
     li.className = state;
     li.append(group);
-    const task = phaseSteps.find(s => s.status === state);
+    const task = (phase.id === 'shots' && status.active_shot_id
+      ? phaseSteps.find(s => s.shotId === status.active_shot_id && ['blocked', 'in_progress'].includes(s.status))
+      : null) ?? phaseSteps.find(s => s.status === state);
     if (task && ['blocked','in_progress'].includes(state)) {
       const hint = document.createElement('div');
       hint.className = 'board-task';
       hint.textContent = [task.shotId,task.title || stageNames[task.stage] || statusLabels[state]].filter(Boolean).join(' · ');
       li.append(hint);
+    }
+    if (phase.id === 'shots' && status.backgroundVideo?.shotId) {
+      const bg = status.backgroundVideo;
+      const bgLabel = bg.status === 'ready_for_qa' ? '后台已就绪' : bg.status === 'failed' ? '后台生成失败' : '后台生成中';
+      const bgHint = document.createElement('div');
+      bgHint.className = 'board-task';
+      bgHint.textContent = bgLabel + ' · ' + bg.shotId;
+      li.append(bgHint);
     }
     stepsEl.append(li);
   }
@@ -1069,7 +1144,7 @@ function bindStageVideoToTimeline(video, mode, shotId = null) {
     if (video.readyState) measure();
     else video.addEventListener('loadedmetadata',measure,{once:true});
   }
-  mountTransport(video);
+  mountTransport(video, { mode, shotId });
   const seg = shotId ? timelineModel.segments.find(s => s.shotId === shotId) : null;
   if (mode === 'master' && pendingMasterRestore) {
     const restore = pendingMasterRestore;
@@ -1168,17 +1243,29 @@ function renderMergedDock() {
   }
 }
 
+function syncFilmstripSelection() {
+  const roots = [$('filmstripMasterSlot'), $('filmstrip')].filter(Boolean);
+  for (const root of roots) {
+    for (const card of root.querySelectorAll('.film-card[data-select-film]')) {
+      const id = card.dataset.selectFilm;
+      const selected = selectedFilmId === id && !stageOverrideAsset;
+      const playing = selectedFilmId === '__master__' && !stageOverrideAsset && id !== '__master__' && masterActiveShotId === id;
+      card.classList.toggle('is-selected', selected);
+      card.classList.toggle('is-playing-shot', playing);
+      card.setAttribute('aria-selected', String(selectedFilmId === id));
+    }
+  }
+}
+
 function renderFilmstrip() {
   const strip = $('filmstrip');
   const masterSlot = $('filmstripMasterSlot');
   if (!strip) return;
-  if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
-  strip.replaceChildren();
-  masterSlot?.replaceChildren();
 
   const totalSec = timelineModel.totalSec;
   const aiCount = unifiedShots.filter(s => s.engine === 'ai').length;
   const codeCount = unifiedShots.filter(s => s.engine === 'code').length;
+  const visibleShots = getVisibleFilmShots(filmFilter);
 
   $('filmstripStats').textContent = '';
 
@@ -1190,7 +1277,38 @@ function renderFilmstrip() {
     else if (f === 'code') btn.textContent = '代码 ' + codeCount;
   }
 
+  const masterAsset = currentMasterItem?.asset;
+  const nextKey = JSON.stringify([
+    projectDir ?? '',
+    filmFilter,
+    unifiedShots.length,
+    aiCount,
+    codeCount,
+    totalSec,
+    masterAsset
+      ? [masterAsset.id, masterAsset.localPath, masterAsset.metadata?.duration ?? '', masterAsset.metadata?.width ?? '', masterAsset.metadata?.height ?? '']
+      : null,
+    visibleShots.map(s => [s.id, s.asset?.id ?? '', s.asset?.localPath ?? '', s.title, s.engine, s.status, s.durationSec ?? '']),
+  ]);
+
+  if (nextKey === lastFilmstripKey && strip.childElementCount > 0) {
+    syncFilmstripSelection();
+    return;
+  }
+
+  const keepScroll = lastFilmstripKey !== '' && strip.dataset.renderedProject === (projectDir ?? '') && strip.dataset.renderedFilter === filmFilter;
+  const prevScrollLeft = keepScroll ? strip.scrollLeft : 0;
+  const prevScrollTop = keepScroll ? strip.scrollTop : 0;
+
+  if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
+  strip.replaceChildren();
+  masterSlot?.replaceChildren();
+  strip.dataset.renderedProject = projectDir ?? '';
+  strip.dataset.renderedFilter = filmFilter;
+  lastFilmstripKey = nextKey;
+
   const observer = ensureThumbObserver();
+  const lazyVideos = [];
 
   // Slot #1: ★ 完整成片 (Pinned sticky on left with clean optical Liquid Glass & zero duplicate copy)
   if (currentMasterItem || unifiedShots.length) {
@@ -1255,7 +1373,6 @@ function renderFilmstrip() {
   }
 
   // Slots #2..N: Shots with real frame thumbnails!
-  const visibleShots = getVisibleFilmShots(filmFilter);
   if (!visibleShots.length && !currentMasterItem) {
     const empty = document.createElement('div');
     empty.className = 'muted';
@@ -1286,7 +1403,7 @@ function renderFilmstrip() {
       const thumbUrl = assetMediaSrc(shot.asset) + '#t=0.6';
       if (observer) {
         vid.dataset.lazySrc = thumbUrl;
-        observer.observe(vid);
+        lazyVideos.push(vid);
       } else {
         vid.src = thumbUrl;
         vid.preload = 'metadata';
@@ -1328,14 +1445,49 @@ function renderFilmstrip() {
     btn.append(thumb, title, foot, bar);
     strip.append(btn);
   }
+  if (keepScroll) {
+    strip.scrollTo({ left: prevScrollLeft, top: prevScrollTop, behavior: 'instant' });
+  }
+  if (observer) {
+    for (const vid of lazyVideos) observer.observe(vid);
+  }
   $('filmstripDock')?.classList.toggle('is-scrolled', strip.scrollLeft > 4);
   requestAnimationFrame(() => refreshLiquidGlass());
+}
+
+function syncDockMediaActive(rail) {
+  const activeId = stageOverrideAsset?.asset?.id ?? '';
+  for (const card of rail.querySelectorAll('.dock-asset-card[data-preview-asset-id]')) {
+    card.classList.toggle('is-active', Boolean(activeId && card.dataset.previewAssetId === activeId));
+  }
 }
 
 function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusic, audioSubs, historyItems }) {
   const rail = $('media');
   if (!rail) return;
+
+  const activeFilter = tab === 'audio' ? audioFilter : tab === 'history' ? historyFilter : '';
+  const listForKey = tab === 'references' ? references : tab === 'audio' ? audioAll : historyItems;
+  const railKey = JSON.stringify([
+    projectDir ?? '',
+    tab,
+    activeFilter,
+    listForKey.map(item => [item.asset?.id ?? '', item.asset?.localPath ?? '', Boolean(item.asset?.prunedAt), Boolean(item.subtitle)]),
+  ]);
+
+  if (railKey === lastDockRailKey && rail.childElementCount > 0) {
+    syncDockMediaActive(rail);
+    return;
+  }
+
+  const keepScroll = lastDockRailKey !== '' && rail.dataset.renderedProject === (projectDir ?? '') && rail.dataset.renderedTab === tab && rail.dataset.renderedFilter === activeFilter;
+  const prevScrollLeft = keepScroll ? rail.scrollLeft : 0;
+  rail.dataset.renderedProject = projectDir ?? '';
+  rail.dataset.renderedTab = tab;
+  rail.dataset.renderedFilter = activeFilter;
+  lastDockRailKey = railKey;
   rail.replaceChildren();
+  const restoreScroll = () => { if (keepScroll) rail.scrollTo({ left: prevScrollLeft, behavior: 'instant' }); };
 
   if (tab === 'references') {
     $('filmstripStats').textContent = references.length ? '点击任意定妆/参考图即可在上方大屏高清查看' : '暂无定妆图';
@@ -1370,6 +1522,7 @@ function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusi
       card.append(thumb, title, sub);
       rail.append(card);
     }
+    restoreScroll();
     return;
   }
 
@@ -1446,6 +1599,7 @@ function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusi
       card.append(thumb, title, foot);
       rail.append(card);
     }
+    restoreScroll();
     return;
   }
 
@@ -1528,6 +1682,7 @@ function renderDockMediaRail(tab, { references, audioAll, audioVoices, audioMusi
       card.append(thumb, title, sub);
       rail.append(card);
     }
+    restoreScroll();
   }
 }
 
@@ -2200,7 +2355,7 @@ function renderStage(force = false) {
   }
 
   if (shot.asset) {
-    const key = 'shot:' + shot.asset.id;
+    const key = 'shot:' + shot.asset.id + ':' + (projectTracksSig || '0');
     if (!force && renderedStageMediaKey === key) return;
     renderedStageMediaKey = key;
     cleanupStagePreview();
@@ -4116,17 +4271,32 @@ function stepFilmItem(delta) {
 
 async function loadAssetsAndScript(epoch) {
   const dir = projectDir;
-  const [assetsResult, scriptResult] = await Promise.all([
+  const [assetsResult, scriptResult, tracksResult] = await Promise.all([
     api('/api/assets').catch(() => null),
     fetch('/api/script', { headers: { [WORKSPACE_HEADER]: workspaceHeader() } })
       .then(async res => ({ ok: res.ok, text: res.ok ? await res.text() : '' }))
       .catch(() => ({ ok: false, text: '' })),
+    api('/api/tracks').catch(() => null),
     loadVersions().catch(() => null),
   ]);
   if (epoch !== pageEpoch || projectDir !== dir) return;
   void loadStorageInfo().catch(() => null);
 
   if (assetsResult) assetsView = organizeAssets(assetsResult.assets ?? [], assetsResult.context || {});
+  if (tracksResult?.ok) {
+    projectTracks = tracksResult;
+    projectTracksSig = JSON.stringify([
+      tracksResult.revision ?? '',
+      tracksResult.audio?.dialogueAssetId ?? '',
+      tracksResult.audio?.bgmAssetId ?? '',
+      tracksResult.audio?.mixAssetId ?? '',
+      Object.keys(tracksResult.audio?.byShot ?? {}).length,
+      tracksResult.hasSubtitles ? Object.keys(tracksResult.subtitlesByShot ?? {}).length : 0,
+    ]);
+  } else {
+    projectTracks = null;
+    projectTracksSig = '';
+  }
   directorScript = scriptResult.text?.trim() ? splitDirectorScript(scriptResult.text) : null;
 
   rebuildUnifiedModel();
@@ -5016,12 +5186,12 @@ function saveLayout() {
   try { localStorage.setItem(layoutKey,JSON.stringify(prefs)); } catch { /* session only */ }
 }
 function arrangeReview() {
-  const key = 'minireel.layout.' + projectDir;
+  const key = 'actria.layout.' + projectDir;
   if (key !== layoutKey) {
     $('currentStage').setAttribute('aria-expanded','false');
     layoutKey = key;
     measuredMaster = null;
-    try { prefs = JSON.parse(localStorage.getItem(key)) || {}; } catch { prefs = {}; }
+    try { prefs = JSON.parse(localStorage.getItem(key) || localStorage.getItem('minireel.layout.' + projectDir)) || {}; } catch { prefs = {}; }
     updateSafeAreaOverlayUI();
   }
   const asset = currentMasterItem?.asset;
@@ -5203,7 +5373,11 @@ function updateBoardMetrics() {
   $('boardDuration').textContent = Number.isFinite(Number(seconds)) && seconds > 0
     ? formatClock(Math.round(seconds)).padStart(5,'0') : '—';
   $('boardShots').textContent = unifiedShots.length || '—';
-  $('boardEstimate').textContent = lastStatus?.estimatedCost == null ? '—' : '¥'+lastStatus.estimatedCost;
+  const usage = formatUsageDisplay(lastStatus);
+  const estLabel = $('boardEstimateLabel');
+  if (estLabel) estLabel.textContent = usage.metricLabel;
+  $('boardEstimate').textContent = usage.metricValue;
+  $('boardEstimate').title = usage.title;
 }
 
 function syncProgress() {
@@ -5232,7 +5406,9 @@ function syncProgress() {
   $('boardPhases').hidden = !released;
   $('boardMetrics').hidden = !released;
   $('boardCost').hidden = released;
-  $('boardCost').textContent = $('budget').textContent;
+  const usage = formatUsageDisplay(lastStatus);
+  $('boardCost').textContent = usage.boardLine || $('budget').textContent;
+  $('boardCost').title = usage.title;
   $('boardDetailLabel').textContent = details.open ? '收起制作明细' : '查看制作明细';
   updateBoardMetrics();
   positionBoard();
@@ -5584,10 +5760,23 @@ if (filmstripEl) {
   }, { passive: true });
 }
 
+function getShotTrackPrefs() {
+  const saved = (typeof prefs !== 'undefined' && prefs?.shotTracks) ? prefs.shotTracks : {};
+  return {
+    dialogue: saved.dialogue !== false,
+    bgm: saved.bgm !== false,
+    subtitles: saved.subtitles !== false,
+    nativeAudio: saved.nativeAudio !== false,
+  };
+}
+
 // Keep the same video node for timeline sync, seeking and fullscreen.
-function mountTransport(video) {
+function mountTransport(video, opts = {}) {
   const stage = video.parentElement;
   if (!stage || !window.ResizeObserver) return;
+  const isShotMode = opts.mode === 'shot' && Boolean(opts.shotId);
+  const shotId = isShotMode ? opts.shotId : null;
+
   const bar = document.createElement('div');
   bar.className = 'transport glass-pill';
   bar.setAttribute('role','group');
@@ -5605,18 +5794,226 @@ function mountTransport(video) {
       <option value="1" selected>1×</option><option value="1.25">1.25×</option>
       <option value="1.5">1.5×</option><option value="2">2×</option>
     </select>
+    <button type="button" class="tracks-btn" aria-expanded="false" title="单镜多轨叠加（配音 / 配乐 / 字幕）" hidden><span class="tracks-dot" aria-hidden="true"></span><span>轨道</span></button>
     <button type="button" class="revise" title="暂停并复制当前镜头修改话术" aria-label="改这镜">✎<span>改这镜</span></button>
     <button type="button" class="full"></button>
     <button type="button" class="more" aria-expanded="false"></button>
+    <div class="tracks-popover" role="group" aria-label="单镜轨道开关"></div>
     <div class="more-tools"><button type="button" class="native">原生控件</button></div>`;
   const find = s => bar.querySelector(s);
   const seek = find('.seek'), volume = find('.volume');
+  const tracksBtn = find('.tracks-btn'), tracksPop = find('.tracks-popover');
   const icon = (selector,label,path) => {
     const btn = find(selector);
     btn.title = label;
     btn.setAttribute('aria-label',label);
     btn.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"><path d="'+path+'"/></svg>';
   };
+
+  // Unified volume/mute state so disabling native video audio never mutes synced voiceover/BGM.
+  let uiMuted = Boolean(video.muted);
+  let uiVolume = Number.isFinite(video.volume) ? video.volume : 1;
+  let trackPrefs = getShotTrackPrefs();
+  let auxAudios = []; // { el: HTMLAudioElement, offsetSec: number, gain: number }
+  let subOverlay = null;
+  let subPill = null;
+  let subCues = [];
+  let lastSubText = '';
+  let syncRaf = 0;
+
+  const seg = shotId
+    ? ((projectTracks?.timeline ?? []).find(s => s.shotId === shotId) ?? timelineModel.segments.find(s => s.shotId === shotId) ?? null)
+    : null;
+  const shotDialogueId = shotId ? (projectTracks?.audio?.byShot?.[shotId]?.dialogueAssetId ?? null) : null;
+  const fullDialogueId = projectTracks?.audio?.dialogueAssetId ?? null;
+  const bgmId = projectTracks?.audio?.bgmAssetId ?? null;
+  const mixId = projectTracks?.audio?.mixAssetId ?? null;
+  const hasDialogueTrack = Boolean(shotId && (shotDialogueId || (fullDialogueId && seg)));
+  const hasBgmTrack = Boolean(shotId && bgmId && seg);
+  const shotCues = shotId ? (projectTracks?.subtitlesByShot?.[shotId] ?? []) : [];
+  const hasSubTrack = Boolean(shotId && shotCues.length);
+  const hasAnyAuxTrack = hasDialogueTrack || hasBgmTrack || hasSubTrack;
+
+  function applyAudioGains() {
+    const muteNative = isShotMode && hasAnyAuxTrack && !trackPrefs.nativeAudio;
+    video.muted = uiMuted || muteNative;
+    video.volume = uiVolume;
+    for (const item of auxAudios) {
+      item.el.muted = uiMuted;
+      item.el.volume = Math.max(0, Math.min(1, uiVolume * item.gain));
+    }
+  }
+
+  function clearAuxAudios() {
+    for (const item of auxAudios) {
+      try { item.el.pause(); item.el.removeAttribute('src'); item.el.load(); } catch { /* ignore */ }
+    }
+    auxAudios = [];
+  }
+
+  function syncAuxPositions({ force = false, play = false } = {}) {
+    const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    for (const item of auxAudios) {
+      const target = Math.max(0, item.offsetSec + t);
+      const dur = Number.isFinite(item.el.duration) && item.el.duration > 0 ? item.el.duration : null;
+      const clamped = dur !== null ? Math.min(dur, target) : target;
+      item.el.playbackRate = video.playbackRate || 1;
+      if (force || Math.abs((item.el.currentTime || 0) - clamped) > 0.14) {
+        try {
+          if (item.el.readyState >= 1) item.el.currentTime = clamped;
+        } catch { /* ignore */ }
+      }
+      if (play && !video.paused && !video.ended && (dur === null || clamped < dur - 0.05)) {
+        if (item.el.paused) item.el.play().catch(() => {});
+      }
+    }
+  }
+
+  function updateSubtitleAt(timeSec) {
+    if (!subOverlay || !subPill) return;
+    if (!trackPrefs.subtitles || !subCues.length) {
+      if (!subOverlay.hidden) subOverlay.hidden = true;
+      lastSubText = '';
+      return;
+    }
+    const t = Number.isFinite(timeSec) ? timeSec : 0;
+    let active = '';
+    for (let i = 0; i < subCues.length; i++) {
+      const cue = subCues[i];
+      if (t >= cue.startSec - 0.04 && t <= cue.endSec + 0.08) {
+        active = cue.text;
+        break;
+      }
+    }
+    if (active !== lastSubText) {
+      lastSubText = active;
+      subPill.textContent = active;
+    }
+    subOverlay.hidden = !active;
+  }
+
+  function rebuildShotTracks() {
+    clearAuxAudios();
+    if (!isShotMode || !hasAnyAuxTrack) {
+      if (subOverlay) subOverlay.hidden = true;
+      return;
+    }
+    subCues = shotCues;
+    if (hasSubTrack && !subOverlay) {
+      subOverlay = document.createElement('div');
+      subOverlay.className = 'stage-subtitle-overlay';
+      subOverlay.id = 'stageSubtitleOverlay';
+      subOverlay.setAttribute('aria-live', 'off');
+      subOverlay.hidden = true;
+      subPill = document.createElement('span');
+      subPill.className = 'stage-subtitle-pill';
+      subOverlay.append(subPill);
+      stage.append(subOverlay);
+    }
+
+    const wantDialogue = hasDialogueTrack && trackPrefs.dialogue;
+    const wantBgm = hasBgmTrack && trackPrefs.bgm;
+    const attachAudio = (assetId, offsetSec, gain) => {
+      const el = document.createElement('audio');
+      el.preload = 'auto';
+      el.src = assetMediaSrc({ id: assetId });
+      el.playbackRate = video.playbackRate || 1;
+      const item = { el, offsetSec, gain };
+      el.addEventListener('loadedmetadata', () => {
+        const target = Math.max(0, item.offsetSec + (video.currentTime || 0));
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
+        const clamped = dur !== null ? Math.min(dur, target) : target;
+        try { el.currentTime = clamped; } catch { /* ignore */ }
+        if (!video.paused && !video.ended && (dur === null || clamped < dur - 0.05)) {
+          el.play().catch(() => {});
+        }
+      }, { once: true });
+      auxAudios.push(item);
+    };
+
+    if (wantDialogue && wantBgm && mixId && seg) {
+      // Exact studio-ducked mix slice for this shot's timeline segment
+      attachAudio(mixId, seg.startSec, 1);
+    } else {
+      if (wantDialogue) {
+        if (shotDialogueId) attachAudio(shotDialogueId, 0, 1);
+        else if (fullDialogueId && seg) attachAudio(fullDialogueId, seg.startSec, 1);
+      }
+      if (wantBgm && bgmId && seg) {
+        attachAudio(bgmId, seg.startSec, wantDialogue ? 0.28 : 0.85);
+      }
+    }
+
+    applyAudioGains();
+    syncAuxPositions({ force: true, play: !video.paused && !video.ended });
+    updateSubtitleAt(video.currentTime);
+    renderTracksPopover();
+  }
+
+  function renderTracksPopover() {
+    if (!tracksBtn || !tracksPop) return;
+    if (!isShotMode || !hasAnyAuxTrack) {
+      tracksBtn.hidden = true;
+      return;
+    }
+    tracksBtn.hidden = false;
+    const activeCount = (hasDialogueTrack && trackPrefs.dialogue ? 1 : 0) +
+      (hasBgmTrack && trackPrefs.bgm ? 1 : 0) +
+      (hasSubTrack && trackPrefs.subtitles ? 1 : 0);
+    const dot = tracksBtn.querySelector('.tracks-dot');
+    if (dot) dot.hidden = activeCount === 0;
+    tracksPop.replaceChildren();
+    const title = document.createElement('div');
+    title.className = 'tracks-pop-title';
+    title.textContent = '单镜多轨叠加（不改原片）';
+    tracksPop.append(title);
+
+    const rows = [
+      { key: 'dialogue', label: '配音轨', available: hasDialogueTrack },
+      { key: 'bgm', label: '配乐轨', available: hasBgmTrack },
+      { key: 'subtitles', label: '字幕轨', available: hasSubTrack },
+      { key: 'nativeAudio', label: '视频原声', available: true },
+    ];
+    for (const row of rows) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tracks-pop-item';
+      btn.dataset.shotTrackToggle = row.key;
+      btn.disabled = !row.available;
+      const on = row.available && Boolean(trackPrefs[row.key]);
+      btn.setAttribute('aria-pressed', String(on));
+      const left = document.createElement('span');
+      left.textContent = row.label;
+      const pill = document.createElement('span');
+      pill.className = 'tracks-pop-pill';
+      pill.textContent = !row.available ? '暂无' : (on ? '开启' : '关闭');
+      btn.append(left, pill);
+      btn.onclick = () => {
+        if (!row.available) return;
+        trackPrefs[row.key] = !trackPrefs[row.key];
+        prefs.shotTracks = { ...trackPrefs };
+        saveLayout();
+        rebuildShotTracks();
+      };
+      tracksPop.append(btn);
+    }
+  }
+
+  function startSyncLoop() {
+    if (syncRaf || !isShotMode || !hasAnyAuxTrack) return;
+    const tick = () => {
+      syncRaf = 0;
+      if (video.paused || video.ended) return;
+      updateSubtitleAt(video.currentTime);
+      syncAuxPositions({ force: false, play: false });
+      syncRaf = requestAnimationFrame(tick);
+    };
+    syncRaf = requestAnimationFrame(tick);
+  }
+  function stopSyncLoop() {
+    if (syncRaf) { cancelAnimationFrame(syncRaf); syncRaf = 0; }
+  }
+
   let timer;
   function wake() {
     clearTimeout(timer);
@@ -5629,9 +6026,9 @@ function mountTransport(video) {
     wake();
   }
   function audio() {
-    const muted = video.muted || !video.volume;
+    const muted = uiMuted || !uiVolume;
     icon('.sound',muted?'取消静音':'静音','M3 9H7L12 5V19L7 15H3Z '+(muted?'M16 9L22 15M16 15L22 9':'M16 9Q19 12 16 15M19 5Q26 12 19 19'));
-    volume.value = muted ? 0 : video.volume;
+    volume.value = muted ? 0 : uiVolume;
     volume.style.setProperty('--fill',volume.value * 100 + '%');
   }
   function progress() {
@@ -5643,6 +6040,7 @@ function mountTransport(video) {
     seek.setAttribute('aria-valuetext',formatClock(video.currentTime));
     find('.clock').textContent = formatClock(video.currentTime);
     find('.total').textContent = duration ? formatClock(duration) : '–:––';
+    if (isShotMode && hasAnyAuxTrack) updateSubtitleAt(video.currentTime);
   }
   const toggle = () => {
     if (!video.paused) video.pause();
@@ -5658,15 +6056,52 @@ function mountTransport(video) {
   on(stage,'pointermove',wake);
   on(stage,'pointerdown',wake);
   on(video,'click',toggle);
-  on(video,'volumechange',audio);
-  for (const event of ['play','pause','ended']) on(video,event,playback);
+  on(video,'play', () => {
+    playback();
+    if (isShotMode && hasAnyAuxTrack) {
+      syncAuxPositions({ force: true, play: true });
+      startSyncLoop();
+    }
+  });
+  on(video,'pause', () => {
+    playback();
+    stopSyncLoop();
+    for (const item of auxAudios) { try { item.el.pause(); } catch { /* ignore */ } }
+  });
+  on(video,'ended', () => {
+    playback();
+    stopSyncLoop();
+    for (const item of auxAudios) { try { item.el.pause(); } catch { /* ignore */ } }
+  });
+  on(video,'seeking', () => {
+    if (isShotMode && hasAnyAuxTrack) {
+      syncAuxPositions({ force: true, play: false });
+      updateSubtitleAt(video.currentTime);
+    }
+  });
+  on(video,'seeked', () => {
+    if (isShotMode && hasAnyAuxTrack) {
+      syncAuxPositions({ force: true, play: !video.paused && !video.ended });
+      updateSubtitleAt(video.currentTime);
+    }
+  });
+  on(video,'ratechange', () => {
+    for (const item of auxAudios) item.el.playbackRate = video.playbackRate || 1;
+  });
   for (const event of ['timeupdate','durationchange','loadedmetadata']) on(video,event,progress);
   find('.play').onclick = toggle;
   find('.sound').onclick = () => {
-    if (!video.volume) { video.volume = 0.5; video.muted = false; }
-    else video.muted = !video.muted;
+    if (!uiVolume) { uiVolume = 0.5; uiMuted = false; }
+    else uiMuted = !uiMuted;
+    applyAudioGains();
+    audio();
   };
-  volume.oninput = () => { video.volume = Number(volume.value); video.muted = !video.volume; };
+  volume.oninput = () => {
+    uiVolume = Number(volume.value);
+    uiMuted = !uiVolume;
+    applyAudioGains();
+    audio();
+  };
   seek.oninput = () => { video.currentTime = Number(seek.value); };
   find('select').onchange = e => { video.playbackRate = Number(e.target.value); };
   find('.full').onclick = async () => {
@@ -5680,18 +6115,34 @@ function mountTransport(video) {
   function expand(open) {
     bar.classList.toggle('expanded',open);
     more.setAttribute('aria-expanded',String(open));
+    if (open) expandTracks(false);
+    wake();
+  }
+  function expandTracks(open) {
+    bar.classList.toggle('tracks-open', open);
+    tracksBtn.setAttribute('aria-expanded', String(open));
+    if (open) expand(false);
     wake();
   }
   more.onclick = () => expand(!bar.classList.contains('expanded'));
+  tracksBtn.onclick = () => expandTracks(!bar.classList.contains('tracks-open'));
   find('.revise').onclick = () => copyRevision(video);
-  on(document,'pointerdown',e=>{if (!bar.contains(e.target) && bar.classList.contains('expanded')) expand(false);});
+  on(document,'pointerdown',e=>{
+    if (!bar.contains(e.target) && bar.classList.contains('expanded')) expand(false);
+    if (!bar.contains(e.target) && bar.classList.contains('tracks-open')) expandTracks(false);
+  });
   const compact = new ResizeObserver(([entry])=>{
     const narrow = entry.contentRect.width <= 490;
     if (narrow && speed.parentNode !== tools) tools.prepend(volume,speed);
-    if (!narrow && speed.parentNode === tools) find('.revise').before(volume,speed);
+    if (!narrow && speed.parentNode === tools) tracksBtn.before(volume,speed);
   });
   compact.observe(bar);
   function dispose() {
+    stopSyncLoop();
+    clearAuxAudios();
+    subOverlay?.remove();
+    subOverlay = null;
+    subPill = null;
     compact.disconnect();
     clearTimeout(timer);
     events.abort();
@@ -5700,15 +6151,18 @@ function mountTransport(video) {
   }
   find('.native').onclick = () => {
     dispose();
+    video.muted = uiMuted;
+    video.volume = uiVolume;
     video.controls = true;
     if (selectedFilmId !== '__master__') $('copyReviseShot').hidden = false;
     video.focus();
   };
   on(video,'error',find('.native').onclick);
-  bar.onkeydown = e => { if (e.key === 'Escape') expand(false); e.stopPropagation(); };
+  bar.onkeydown = e => { if (e.key === 'Escape') { expand(false); expandTracks(false); } e.stopPropagation(); };
   playback(); audio(); progress(); fullscreen();
   stage.append(bar);
   video.controls = false;
+  rebuildShotTracks();
   requestAnimationFrame(refreshLiquidGlass);
   activeStageCleanup = dispose;
 }

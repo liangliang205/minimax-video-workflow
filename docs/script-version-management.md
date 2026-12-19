@@ -1,10 +1,6 @@
 ﻿# 工作台剧本版本管理
 
-**产品与实施设计**　｜　已实装（MiniReel `v0.2.4`）
-
-> **现行实装口径说明**：
-> - 页面保持严格只读、不提供前端直接恢复按钮；版本修订入口收敛在审阅台「概览」页内的 **`修订 · Vn`**（先展开审阅台内联「剧本修订」行内对比，再通过「版本记录与恢复」进入只读完整历史页）。
-> - 恢复历史剧本统一走 MiniMax Code 原生对话审批：`mvw_request_approval`（`type=restore_script`）生成 15 分钟有效预览 → 贴出 `reviewMarkdown` 并由宿主原生 `ask_user` 确认 → `mvw_apply_approval` 创建新修订并停在 `script_checkpoint`。详见 [miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/script-versions.md](../miniapps/minimax-video-workbench/skills/minimax-video-workbench/references/script-versions.md)。
+**交付给 MiniMax Code 的产品与实施设计**　｜　基于工作台 0.1.21　｜　待实现
 
 ## 1. 用户要完成的事
 
@@ -134,7 +130,12 @@ s22  代码镜头  ·  画面说明变化                          [定位到导
 ### 3.4 恢复后的制作影响
 
 - 保留当前审核偏好。恢复后先进入专用待确认状态，或在 script_checkpoint 加一次性人工确认标记。全局 autoApprove 不能绕过本次确认。
-- 按镜头 ID 和实际制作输入计算依赖。对白变化优先复核音频、字幕与混音。画面内容变化复核对应镜头和后期衍生物。尾帧引用、角色锚点或风格变化需沿依赖传递。只改备注不要求重做媒体。
+- 按镜头 ID 和实际制作输入计算依赖（日常修订 `revise()` 与历史版本恢复统一口径）：
+  - 仅备注/标题/验收说明变化：不重做任何媒体与音频。
+  - 仅 `kind: 'voice'` 音色锚点或 `tts_voiceover` 旁白台词变化（未改画面与时长）：保留全部视觉定妆与已定稿画面镜头，直接进入 `tts` 重配音；仅 BGM/字幕/后期参数变化分别直达 `bgm` / `asr` / `master_composition`，不清空上游已生成的音频或视频。
+  - 单镜画面或时长变化：只失效该镜头及通过 `tail_frame` / `video_extend` 显式依赖它的下游镜头，绝不连坐清空后续互不依赖的 `hard_cut` 镜头。
+  - 单个视觉锚点变化：保留未变动的定妆参考图与音色绑定，仅失效引用该锚点的镜头及其连戏下游；`approve_references` 通过后自动跳过已标记 `resumeReady` 的未受影响镜头。
+  - 仅当 `global.style_bible` 等全片视觉规范变化时，才全量失效画面镜头。
 - 已删除镜头从新时间线移除，素材保留。新增镜头标记待制作。历史代码镜头需要核对源代码与恢复后文案，避免沿用不匹配的渲染结果。
 - 已有 AI 素材先验证来源、文件是否存在及哈希。能复用就列出，无法判断的列为待复核。没有可靠依据时不承诺费用或复用数量。
 - 导演确认新稿后，从首个需要处理的阶段继续，跳过已验证可复用项。恢复本身不得调用付费 API、提交本地渲染、启动后台任务或发布成片。

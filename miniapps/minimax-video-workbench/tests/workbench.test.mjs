@@ -1336,3 +1336,64 @@ test('script restore is prepared in chat, requires explicit approval and refuses
   assert.equal(engine.projects.get(projectDir).restores.length, 1);
   await close();
 });
+
+test('tracks endpoint serves per-shot dialogue audio, bgm/mix refs and time-aligned shot subtitles without altering shot MP4s', async () => {
+  const engine = mockEngine();
+  const { base, dataDir, close } = await boot(engine.module);
+  try {
+    const projectDir = join(dataDir, 'tracks-demo');
+    await mkdir(join(projectDir, 'ledger'), { recursive: true });
+    await mkdir(join(projectDir, 'assets/audio/r3'), { recursive: true });
+    await mkdir(join(projectDir, 'assets/shots/history'), { recursive: true });
+    await writeFile(join(projectDir, 'project.yaml'), 'project_id: tracks-demo\ntitle: 多轨测试\n');
+    await writeFile(join(projectDir, 'assets/shots/history/shot-s01-1.mp4'), 'clean-mp4');
+    await writeFile(join(projectDir, 'assets/audio/r3/dialogue-s01.wav'), 'wav-s01');
+    await writeFile(join(projectDir, 'assets/audio/r3/dialogue.wav'), 'wav-all');
+    await writeFile(join(projectDir, 'assets/audio/r3/bgm.wav'), 'wav-bgm');
+    await writeFile(join(projectDir, 'assets/audio/r3/mix.wav'), 'wav-mix');
+    await writeFile(join(projectDir, 'assets/audio/r3/tts-s01-1.subtitles.json'), JSON.stringify({
+      type: 'sentence',
+      subtitles: [
+        { text: '第一句测试字幕。', time_begin: 0, time_end: 1800 },
+        { text: '第二句测试字幕。', time_begin: 1800, time_end: 4000 },
+      ],
+    }));
+    await writeFile(join(projectDir, 'assets/audio/r3/subtitles.json'), JSON.stringify({
+      format: 'tts_timestamps',
+      tracks: [
+        { localPath: 'assets/audio/r3/tts-s01-1.subtitles.json', offset: 2, start: 0, end: 8, shotId: 's01', text: '第一句测试字幕。第二句测试字幕。' },
+      ],
+    }));
+    await writeFile(join(projectDir, 'ledger/state.json'), JSON.stringify({
+      stage: 'released',
+      revision: 3,
+      index: 1,
+      shots: { s01: { file: 'assets/shots/history/shot-s01-1.mp4', range: { in: 0, out: 8 } } },
+      audio: {
+        dialogue: 'assets/audio/r3/dialogue.wav',
+        bgm: 'assets/audio/r3/bgm.wav',
+        mix: 'assets/audio/r3/mix.wav',
+        subtitles: 'assets/audio/r3/subtitles.json',
+      },
+    }));
+    const headers = wsHeaders(projectDir);
+    const res = await call(base, '/api/tracks', undefined, headers);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.audio.dialogueAssetId, 'live-dialogue');
+    assert.equal(res.body.audio.bgmAssetId, 'live-bgm');
+    assert.equal(res.body.audio.mixAssetId, 'live-mix');
+    assert.equal(res.body.audio.byShot.s01.dialogueAssetId, 'live-dialogue-s01');
+    assert.equal(res.body.hasSubtitles, true);
+    assert.deepEqual(res.body.subtitlesByShot.s01, [
+      { startSec: 2, endSec: 3.8, text: '第一句测试字幕。' },
+      { startSec: 3.8, endSec: 6, text: '第二句测试字幕。' },
+    ]);
+
+    const mediaRes = await fetch(base + '/api/media?assetId=' + encodeURIComponent('live-dialogue-s01') + '&workspace=' + encodeURIComponent(projectDir));
+    assert.equal(mediaRes.status, 200);
+    assert.equal(await mediaRes.text(), 'wav-s01');
+  } finally {
+    await close();
+  }
+});

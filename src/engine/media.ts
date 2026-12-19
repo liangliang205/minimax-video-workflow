@@ -111,6 +111,23 @@ export class MediaTools {
       '-c:v', 'libx264', '-c:a', 'aac', '-movflags', '+faststart'], output);
   }
 
+  /** Build a lightweight MP4 audition/review wrapper (anchor image or dark slate + audio track) for M4 multimodal audio+visual inspection. */
+  buildAuditionClip(audioPath: string, output: string, imagePath?: string) {
+    if (imagePath && existsSync(imagePath)) {
+      return this.ffmpegOutput([
+        '-loop', '1', '-i', imagePath, '-i', audioPath,
+        '-vf', 'scale=640:-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2',
+        '-c:v', 'libx264', '-tune', 'stillimage', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart',
+      ], output);
+    }
+    return this.ffmpegOutput([
+      '-f', 'lavfi', '-i', 'color=c=0x161b26:s=640x360:r=4', '-i', audioPath,
+      '-c:v', 'libx264', '-tune', 'stillimage', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart',
+    ], output);
+  }
+
   concatenateAudio(paths: string[], output: string) {
     const filters = paths.map((_, index) =>
       '[' + index + ':a]aresample=48000,aformat=channel_layouts=stereo[a' + index + ']');

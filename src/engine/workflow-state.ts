@@ -9,26 +9,97 @@ const checkpoint = [
   'script_checkpoint', 'references_checkpoint', 'style_checkpoint', 'human_checkpoint', 'code_qa_failed', 'release_checkpoint',
 ] as const;
 export const humanStages: ReadonlySet<string> = new Set(checkpoint);
+const reviewIssue = z.object({
+  severity: z.enum(['minor', 'severe']),
+  targetId: nonempty.optional(),
+  description: nonempty,
+}).strict();
+const timelineObservation = z.object({
+  atSec: z.number().finite().nonnegative(),
+  visual: nonempty,
+  audio: nonempty.optional(),
+}).strict();
+const inspectionMethodSchema = z.enum(['m4_video_native', 'mm_file_video_understanding', 'frames_and_video']);
+
 export const submitSchemas = {
   script_author: z.object({ script: scriptSchema }).strict(),
   script_sync: z.object({ script: scriptSchema }).strict(),
   script_sync_from_md: z.object({ script: scriptSchema }).strict(),
   references_author: z.object({
     assets: z.array(z.object({ anchorId: id, localPath: path }).strict()).default([]),
-    voices: z.array(z.object({ anchorId: id, voiceId: nonempty }).strict()).default([]),
+    voices: z.array(z.object({ anchorId: id, voiceId: nonempty, samplePath: path.optional() }).strict()).default([]),
     images: z.array(z.object({ anchorId: id, request: z.record(z.unknown()) }).strict()).default([]),
+  }).strict(),
+  references_review: z.object({
+    summary: nonempty,
+    anchorsReviewed: z.boolean(),
+    voicesReviewed: z.boolean(),
+    observations: z.array(z.object({ targetId: nonempty, mediaChecked: nonempty, finding: nonempty }).strict()).min(1),
+    issues: z.array(reviewIssue),
   }).strict(),
   video_prompt: z.object({ prompt: nonempty, firstFrame: path.optional(), lastFrame: path.optional(), resolution: h3ResolutionSchema.optional() }).strict(),
   host_media: z.union([
-    z.object({ claim: z.literal(true), provider: z.literal('minimax'), tool: nonempty.max(200) }).strict(),
-    z.object({ assets: z.array(z.object({ id, localPath: path, subtitlesPath: path.optional(), voiceId: nonempty.optional() }).strict()).min(1) }).strict(),
+    z.object({
+      claim: z.literal(true), provider: z.literal('minimax'), tool: nonempty.max(200),
+      defer: z.boolean().optional(), taskId: nonempty.max(200).optional(),
+    }).strict(),
+    z.object({ defer: z.literal(true), taskId: nonempty.max(200).optional() }).strict(),
+    z.object({
+      assets: z.array(z.object({
+        id, localPath: path, subtitlesPath: path.optional(), voiceId: nonempty.optional(),
+        speed: z.number().finite().positive().optional(),
+        voiceConversion: z.boolean().optional(),
+        provider: nonempty.optional(),
+      }).strict()).min(1),
+    }).strict(),
   ]),
   code_video_author: z.object({ entryHtml: path, quality: z.enum(['draft', 'delivery']).default('delivery') }).strict(),
   shot_review: z.object({
-    summary: nonempty, videoReviewed: z.boolean(), framesReviewed: z.boolean(),
-    issues: z.array(z.object({ severity: z.enum(['minor', 'severe']), description: nonempty }).strict()),
+    summary: nonempty,
+    videoReviewed: z.boolean(),
+    framesReviewed: z.boolean(),
+    inspectionMethod: inspectionMethodSchema,
+    observedTimeline: z.array(timelineObservation).min(2),
+    issues: z.array(reviewIssue),
+  }).strict(),
+  post_review: z.object({
+    summary: nonempty,
+    videoReviewed: z.boolean(),
+    framesReviewed: z.boolean(),
+    inspectionMethod: inspectionMethodSchema,
+    observedTimeline: z.array(timelineObservation).min(2),
+    issues: z.array(reviewIssue),
+  }).strict(),
+  audio_review: z.object({
+    summary: nonempty,
+    audioReviewed: z.boolean(),
+    subtitlesReviewed: z.boolean(),
+    inspectionMethod: z.enum(['m4_video_native', 'mm_file_video_understanding', 'audio_and_subtitles']),
+    observedTimeline: z.array(z.object({
+      atSec: z.number().finite().nonnegative(),
+      audio: nonempty,
+      subtitle: nonempty.optional(),
+    }).strict()).min(1),
+    issues: z.array(z.object({
+      severity: z.enum(['minor', 'severe']),
+      target: z.enum(['tts', 'bgm', 'asr']).optional(),
+      description: nonempty,
+    }).strict()),
   }).strict(),
   master_composition: z.object({ entryHtml: path, materials: z.array(path).default([]) }).strict(),
+  master_review: z.object({
+    summary: nonempty,
+    videoReviewed: z.boolean(),
+    framesReviewed: z.boolean(),
+    audioReviewed: z.boolean(),
+    inspectionMethod: inspectionMethodSchema,
+    observedTimeline: z.array(timelineObservation).min(2),
+    issues: z.array(z.object({
+      severity: z.enum(['minor', 'severe']),
+      returnTo: z.enum(['master_composition', 'tts', 'bgm', 'asr', 'upscale', 'interpolate_master']).optional(),
+      description: nonempty,
+    }).strict()),
+  }).strict(),
 };
 export type TicketStage = keyof typeof submitSchemas;
 export const workerStages = [
@@ -63,6 +134,10 @@ export const decisionSchema = z.discriminatedUnion('type', [
 ]);
 export type Decision = z.infer<typeof decisionSchema>;
 export type Review = z.infer<typeof submitSchemas.shot_review>;
+export type ReferencesReview = z.infer<typeof submitSchemas.references_review>;
+export type PostReview = z.infer<typeof submitSchemas.post_review>;
+export type AudioReview = z.infer<typeof submitSchemas.audio_review>;
+export type MasterReview = z.infer<typeof submitSchemas.master_review>;
 export type Prompt = z.infer<typeof submitSchemas.video_prompt>;
 export type Code = z.infer<typeof submitSchemas.code_video_author>;
 export type Composition = z.infer<typeof submitSchemas.master_composition>;
@@ -94,6 +169,21 @@ export interface ShotRuntime {
   codeFeedback?: string;
   /** Set by a script restore so stage-flow skips a verified reusable shot after the director confirms the new draft. */
   resumeReady?: boolean;
+  /** Set when a code shot is completed via lookahead while an earlier AI shot is generating in the background. */
+  lookaheadCompleted?: boolean;
+}
+export interface BackgroundVideoState {
+  shotId: string;
+  shotIndex: number;
+  kind: 'platform' | 'host';
+  returnStage: 'video_poll' | 'video_submit' | 'video_regeneration';
+  startedAt: string;
+  lastPolledAt?: string;
+  hostTicketId?: string;
+  tool?: string;
+  taskId?: string;
+  readyForQa?: boolean;
+  failedStatus?: string;
 }
 export interface ArtifactRecord {
   status: 'completed' | 'failed' | 'unverified';
@@ -143,6 +233,17 @@ export interface StyleGroupRecord {
   sampleFrames?: string[];
   approvedBy: 'director';
 }
+export interface CloudUsageState {
+  videoCalls: number;
+  videoSec: number;
+  videoByRes: Record<string, { calls: number; sec: number }>;
+  imageCalls: number;
+  imageCount: number;
+  speechCalls: number;
+  speechChars: number;
+  musicCalls: number;
+  asrCalls: number;
+}
 export interface WorkflowState {
   stage: Stage;
   initMode: 'external_script' | 'm4_default';
@@ -162,12 +263,32 @@ export interface WorkflowState {
   shots: Record<string, ShotRuntime>;
   anchors: Record<string, string>;
   voices: Record<string, string>;
+  /** Optional 3-5s preview audio samples per voice anchor for director sign-off at references_checkpoint. */
+  voiceSamples?: Record<string, string>;
+  /** Lightweight FFmpeg MP4 audition clips (anchor image or color slate + voice sample) for M4 multimodal references_review. */
+  voiceAuditions?: Record<string, { videoPath: string; videoRef?: string }>;
+  referencesReview?: ReferencesReview;
+  audioReview?: AudioReview;
+  audioReviewMedia?: { videoPath?: string; videoRef?: string };
+  pendingPostReview?: {
+    kind: 'vsr' | 'upscale_shot' | 'interpolate';
+    shotId: string;
+    sourceFile: string;
+    file: string;
+    frames: string[];
+    videoRef?: string;
+    returnStage: Stage;
+  };
+  masterReview?: MasterReview;
+  masterReviewMedia?: { file: string; frames: string[]; videoRef?: string };
   imageQueue: { anchorId: string; request: Record<string, unknown> }[];
   feedback?: string;
   composition?: Composition;
   audio: { dialogue?: string; bgm?: string; mix?: string; subtitles?: string; ttsSubtitles?: string[] };
   hostClaim?: { ticketId: string; tool?: string };
   hostEstimatedSpend?: number;
+  /** Real cloud-generation usage counters (video seconds/calls, images, speech chars, music/ASR) independent of currency estimates. */
+  cloudUsage?: CloudUsageState;
   explicitRequests: {
     vsrShots: string[];
     upscale2k: boolean;
@@ -177,6 +298,10 @@ export interface WorkflowState {
     interpolateMultiplier: number;
   };
   drainingVideo?: { shot: Shot; runtime: ShotRuntime; resumeStage: Stage };
+  /** Active lookahead code shot authored/rendered while an earlier AI video shot is generating. */
+  lookaheadShotId?: string;
+  /** Earlier AI video shot currently generating in the background during code-shot lookahead. */
+  backgroundVideo?: BackgroundVideoState;
   master?: string;
   masterAssetId?: string;
   output?: string;

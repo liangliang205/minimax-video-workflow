@@ -1,6 +1,6 @@
-# MiniReel（视频制作工作台 · MiniMax Code Mini App）
+# 幕序 · Actria（视频制作工作台 · MiniMax Code Mini App）
 
-把本机 `minimax_video_workflow` 接入 MiniMax Code 桌面端，以纯阅览液态玻璃制作台（`MiniReel`）查看和审阅本地视频项目，并在对话中通过 Agent 推进制作。
+把本机 `minimax_video_workflow` 接入 MiniMax Code 桌面端，以纯阅览液态玻璃制作台（`幕序 · Actria`）查看和审阅本地视频项目，并在对话中通过 Agent 推进制作。
 
 ## 页面能做什么
 

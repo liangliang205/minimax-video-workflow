@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MiniReel · 视频制作工作台</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff2e6a'/%3E%3Cstop offset='55%25' stop-color='%23ff5a52'/%3E%3Cstop offset='100%25' stop-color='%23ff8144'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Crect x='13' y='17' width='38' height='30' rx='6' fill='rgba(255,255,255,0.16)' stroke='rgba(255,255,255,0.45)' stroke-width='1.5'/%3E%3Crect x='18' y='10' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Crect x='29' y='10' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Crect x='40' y='10' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Crect x='18' y='51' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Crect x='29' y='51' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Crect x='40' y='51' width='6' height='3' rx='1.5' fill='rgba(255,255,255,0.88)'/%3E%3Cpath d='M27 23.5c0-1.4 1.5-2.2 2.7-1.5l12.2 7.5c1.1.7 1.1 2.3 0 3l-12.2 7.5c-1.2.7-2.7-.1-2.7-1.5v-15z' fill='%23fff'/%3E%3C/svg%3E">
+<title>幕序 · Actria · 视频制作工作台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='.22' x2='1' y2='.78'%3E%3Cstop stop-color='%23ff1169'/%3E%3Cstop offset='.52' stop-color='%23ff464d'/%3E%3Cstop offset='1' stop-color='%23ff8b0a'/%3E%3C/linearGradient%3E%3CclipPath id='t'%3E%3Crect width='128' height='128' rx='30'/%3E%3C/clipPath%3E%3C/defs%3E%3Cg clip-path='url(%23t)'%3E%3Crect width='128' height='128' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='14' stroke-linecap='round'%3E%3Cpath d='M24 49H31 M53 49H65 M87 49H104'/%3E%3Cpath d='M24 79H48 M70 79H104'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E">
 <style>
   /* ======================== Liquid Glass + MiniMax Design Tokens ======================== */
   :root {
@@ -3611,7 +3611,31 @@
   #viewerMain {position:relative;grid-template-columns:minmax(0,1fr) var(--reader,40%)}
   #reviewGrid #rightGrip {display:block;right:var(--reader,40%)}
   .transport .revise {display:flex;align-items:center;justify-content:center;gap:3px;width:auto;min-width:50px;padding-inline:6px;white-space:nowrap}
-  .transport {bottom:calc(var(--stage-y, 0px) + 16px);width:min(640px,calc(100% - var(--stage-x, 0px) * 2 - 24px))}
+  .transport .tracks-btn {display:flex;align-items:center;justify-content:center;gap:4px;width:auto;min-width:46px;padding-inline:7px;white-space:nowrap;font-weight:600;position:relative}
+  .transport .tracks-btn[hidden] {display:none}
+  .transport .tracks-btn:hover,.transport.tracks-open .tracks-btn {background:#ffffff25}
+  .transport .tracks-dot {width:6px;height:6px;border-radius:50%;background:var(--mm-coral);flex:none}
+  .transport .tracks-popover {display:none;position:absolute;bottom:calc(100% + 7px);right:0;border-radius:14px;
+    background:#111927f2;color:#fff;box-shadow:var(--shadow-md);padding:8px 10px;min-width:176px;
+    flex-direction:column;gap:4px;z-index:12;border:1px solid rgba(255,255,255,0.12)}
+  .transport.tracks-open .tracks-popover {display:flex}
+  .transport.tracks-open {opacity:1!important;pointer-events:auto!important}
+  .tracks-pop-title {font-size:11px;font-weight:700;color:rgba(255,255,255,0.62);padding:2px 4px 4px;letter-spacing:0.02em}
+  .tracks-pop-item {display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;
+    padding:5px 6px;border-radius:8px;border:0;background:transparent;color:#fff;font-size:12px;font-weight:500;cursor:pointer;text-align:left}
+  .tracks-pop-item:hover {background:rgba(255,255,255,0.12)}
+  .tracks-pop-item:disabled {opacity:0.4;cursor:default}
+  .tracks-pop-pill {font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,0.14);color:rgba(255,255,255,0.75)}
+  .tracks-pop-item[aria-pressed="true"] .tracks-pop-pill {background:var(--mm-grad);color:#fff}
+  .stage-subtitle-overlay {position:absolute;left:50%;transform:translateX(-50%);bottom:calc(var(--stage-y, 0px) + 64px);
+    max-width:calc(100% - var(--stage-x, 0px) * 2 - 36px);z-index:6;pointer-events:none;text-align:center;
+    display:flex;justify-content:center;padding:0 8px}
+  .stage-subtitle-overlay[hidden] {display:none}
+  .stage-subtitle-pill {display:inline-block;padding:5px 14px;border-radius:10px;background:rgba(15,23,42,0.78);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-size:clamp(13px,2.1cqw,18px);
+    font-weight:600;line-height:1.45;letter-spacing:0.01em;text-shadow:0 1px 2px rgba(0,0,0,0.45);
+    box-shadow:0 4px 16px rgba(0,0,0,0.28),inset 0 0 0 1px rgba(255,255,255,0.12);overflow-wrap:anywhere}
+  .transport {bottom:calc(var(--stage-y, 0px) + 16px);width:min(660px,calc(100% - var(--stage-x, 0px) * 2 - 24px))}
   #viewerStageCard {container-type:inline-size}
   @container (max-width:535px) {
     #viewerStage .transport {gap:3px;padding:5px 7px}
@@ -3634,13 +3658,14 @@
   .columns #filmstripDock {overscroll-behavior:contain}
   #progressRibbon #journey {overflow:auto;scrollbar-width:none}
   #progressRibbon #journeyPhases {width:max-content}
-  #progressRibbon .phase-chip.is-in_progress {color:var(--mm-coral)}
-  #progressRibbon .phase-chip.is-in_progress::before {content:"";display:inline-block;background:var(--mm-grad);width:6px;height:6px;border-radius:50%;margin-right:4px}
+  #progressRibbon .phase-chip.is-in_progress {color:#fff}
+  #progressRibbon .phase-chip.is-in_progress::before {content:"";display:inline-block;background:rgba(255,255,255,0.92);width:6px;height:6px;border-radius:50%;margin-right:4px}
   @container (max-width:490px) {
     .transport button {flex:none;width:26px}
     .transport > .volume,.transport > select,.transport > .total {display:none}
     .transport .revise {min-width:28px}
-    .transport .revise span {display:none}
+    .transport .revise span,.transport .tracks-btn span:not(.tracks-dot) {display:none}
+    .transport .tracks-btn {min-width:28px;padding-inline:5px}
     .transport .more-tools select,.transport .more-tools .volume {display:block}
   }
   @container (min-width:491px) {
@@ -3754,29 +3779,28 @@
   <!-- ======================== Top Glass Bar ======================== -->
   <header class="topbar">
     <div class="brand-cluster">
-      <div class="brand-mark" title="MiniReel" aria-hidden="true">
-        <svg viewBox="0 0 64 64" width="28" height="28" style="display:block;border-radius:9px;">
+      <div class="brand-mark" title="幕序 · Actria" aria-hidden="true">
+        <svg viewBox="0 0 128 128" width="28" height="28" style="display:block;border-radius:8px;">
           <defs>
-            <linearGradient id="mrLogoGrad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#ff2e6a"/>
-              <stop offset="55%" stop-color="#ff5a52"/>
-              <stop offset="100%" stop-color="#ff8144"/>
+            <linearGradient id="actriaLogoGrad" x1="0" y1=".22" x2="1" y2=".78">
+              <stop stop-color="#ff1169"/>
+              <stop offset=".52" stop-color="#ff464d"/>
+              <stop offset="1" stop-color="#ff8b0a"/>
             </linearGradient>
+            <clipPath id="actriaLogoTile"><rect width="128" height="128" rx="30"/></clipPath>
           </defs>
-          <rect width="64" height="64" rx="16" fill="url(#mrLogoGrad)"/>
-          <rect x="12" y="17" width="40" height="30" rx="6" fill="rgba(255,255,255,0.16)" stroke="rgba(255,255,255,0.45)" stroke-width="1.6"/>
-          <rect x="17" y="9.5" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <rect x="28.5" y="9.5" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <rect x="40" y="9.5" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <rect x="17" y="51.3" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <rect x="28.5" y="51.3" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <rect x="40" y="51.3" width="7" height="3.2" rx="1.6" fill="rgba(255,255,255,0.88)"/>
-          <path d="M27 23.2c0-1.5 1.6-2.4 2.9-1.6l12.6 7.8c1.2.7 1.2 2.5 0 3.2l-12.6 7.8c-1.3.8-2.9-.1-2.9-1.6V23.2z" fill="#fff"/>
+          <g clip-path="url(#actriaLogoTile)">
+            <rect width="128" height="128" fill="url(#actriaLogoGrad)"/>
+            <g fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round">
+              <path d="M24 49H31 M53 49H65 M87 49H104"/>
+              <path d="M24 79H48 M70 79H104"/>
+            </g>
+          </g>
         </svg>
       </div>
       <div class="title-block">
-        <span class="app-brand-label">MiniReel · 视频制作工作台</span>
-        <h1 id="projectState">MiniReel</h1>
+        <span class="app-brand-label">幕序 · Actria</span>
+        <h1 id="projectState">幕序</h1>
         <button type="button" id="currentStage" class="pill" aria-controls="productionBoard" aria-expanded="false" disabled>等待项目</button>
         <span id="engineState" class="pill" hidden>检测中…</span>
       </div>
@@ -3795,7 +3819,7 @@
     <dl class="board-metrics" id="boardMetrics">
       <div><dt>成片时长</dt><dd id="boardDuration"></dd></div>
       <div><dt>分镜数量</dt><dd id="boardShots"></dd></div>
-      <div><dt>预估费用</dt><dd id="boardEstimate"></dd></div>
+      <div><dt id="boardEstimateLabel">MiniMax 额度</dt><dd id="boardEstimate"></dd></div>
     </dl>
     <details id="boardDetails">
       <summary id="boardDetailLabel">查看制作明细</summary>
@@ -3826,7 +3850,7 @@
   <main id="overview" class="panel" aria-label="制作台">
     <!-- Empty State: Beginner Starter Cards -->
     <section id="starterCard" class="glass" hidden>
-      <h2>欢迎来到 MiniReel</h2>
+      <h2>欢迎来到 幕序 · Actria</h2>
       <p>你的 MiniMax 纯阅览视频制作工作台：成片预览、自然剧本与全部素材都在同一屏联动查看。只需复制下面任意一句话发给对话里的 Agent，即可立即开拍。</p>
       <div class="starter-grid">
         <button type="button" class="starter-tile" data-copy-prompt="帮我新建项目，做一个 45 秒的产品宣传片，16:9 横屏，1080P 分辨率，预算上限 50 元。">
@@ -4122,7 +4146,7 @@
       <div class="subpage-topbar">
         <div class="subpage-topbar-left">
           <button type="button" class="btn btn-xs btn-back" data-back-to-viewer="true" aria-label="返回制作台" title="返回制作台"><svg class="ri"><use href="#ri-back"/></svg></button>
-          <h2>3 步上手 MiniReel</h2>
+          <h2>3 步上手 幕序</h2>
         </div>
       </div>
       <p class="help-intro">工作台专注于直观预览成片、分镜、剧本与素材；所有新建、修改、生成与审批都在 MiniMax Code 对话框里完成，点下面卡片即可一键复制常用指令。</p>

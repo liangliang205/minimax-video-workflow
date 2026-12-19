@@ -101,15 +101,16 @@ jobs:
             exit 0
           fi
           tag="v$VERSION"
+          title="幕序 · Actria $VERSION"
           name="MiniReel-$VERSION-install-bundle.zip"
           zip="miniapps/dist/$name"
           hash=$(sha256sum "$zip" | cut -d ' ' -f1)
           printf '\n[本次构建的轻应用目录](%s/%s/tree/%s/miniapps/minimax-video-workbench)\n\nSHA-256: `%s`\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_SHA" "$hash" >> notes.md
           if gh release view "$tag" --json tagName > /dev/null; then
             gh release upload "$tag" "$zip" --clobber
-            gh release edit "$tag" --notes-file notes.md
+            gh release edit "$tag" --title "$title" --notes-file notes.md
           else
-            gh release create "$tag" "$zip" --target "$GITHUB_SHA" --title "MiniReel $VERSION" --notes-file notes.md
+            gh release create "$tag" "$zip" --target "$GITHUB_SHA" --title "$title" --notes-file notes.md
           fi
           gh api "repos/$GH_REPO/releases/tags/$tag" | jq -e --arg name "$name" --arg hash "$hash" \
             '(.body | contains($hash)) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == ("sha256:" + $hash))'

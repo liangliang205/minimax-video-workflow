@@ -15,7 +15,7 @@ import {
 import type { Project } from '../schemas/project.js';
 import { sourceBriefMetadataSchema, type SourceBriefMetadata } from '../schemas/ledger.js';
 import { SOURCE_BRIEF_METADATA_RELATIVE } from './dirty-check.js';
-import { speechPauseSeconds, speechPlan, speechReadingText, stripSpeechMarkers } from '../guards/narration.js';
+import { speechPauseSeconds, speechPlan, speechReadingText, speechUnits, stripSpeechMarkers } from '../guards/narration.js';
 import { isInsideProject, readJson, sha256, WorkflowError } from '../storage/fs-store.js';
 
 export const PLAN_AUDIT_RELATIVE = 'ledger/plan-audit.json';
@@ -173,6 +173,109 @@ function effectiveShotRatio(shot: Shot, context: Context): string | undefined {
   return 'adaptive';
 }
 
+/** Hard and soft speech-rate limits (effective spoken units per second, docs/speech-generation-guide.md §3). */
+export const SPEECH_RATE_WARN_UPS = 5.5;
+export const SPEECH_RATE_ERROR_UPS = 6.5;
+export const SPEECH_RATE_MIN_UNITS = 12;
+
+function dialogueWindowSec(timing: Shot['beats'][number]['dialogue'][number]['timing']): number | undefined {
+  if (!timing) return undefined;
+  if (typeof timing === 'object') return timing.end_sec > timing.start_sec ? timing.end_sec - timing.start_sec : undefined;
+  const match = timing.match(/^\s*(\d+(?:\.\d+)?)\s*(?:-|–|~|to)\s*(\d+(?:\.\d+)?)/u);
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  return Number.isFinite(start) && Number.isFinite(end) && end > start ? end - start : undefined;
+}
+
+/** Validate speech duration and speaking rate across ALL engines (h3_video and hyperframes_code) and per-beat windows. */
+function checkShotSpeechTiming(shot: Shot, path: string, record: AuditRecorder, warn: AuditRecorder) {
+  const pause = shot.timing.action_pause_sec ?? 0;
+  let totalSpeechSec = 0;
+  let totalUnits = 0;
+  let hasRateError = false;
+  let hasRateWarn = false;
+
+  shot.beats.forEach((beat, beatIndex) => {
+    if (!beat.dialogue.length) return;
+    let beatUnboundedUnits = 0;
+    beat.dialogue.forEach((line, lineIndex) => {
+      const reading = speechReadingText(line);
+      const clean = stripSpeechMarkers(reading);
+      const linePause = speechPauseSeconds(reading);
+      const units = speechUnits(reading);
+      totalUnits += units;
+      totalSpeechSec += countSpeech(clean) + linePause;
+      const lineWindow = dialogueWindowSec(line.timing);
+      if (lineWindow !== undefined) {
+        const rate = units / lineWindow;
+        if (units >= SPEECH_RATE_MIN_UNITS && rate > SPEECH_RATE_ERROR_UPS) {
+          hasRateError = true;
+          record({
+            severity: 'error', code: 'PLAN_AUDIT_SPEECH_RATE_EXCEEDED',
+            message: `镜头 ${shot.shot_id} 节拍 ${beat.beat_id} 台词在 ${lineWindow.toFixed(1)}s 窗口内约 ${Math.round(units)} 有效字（${rate.toFixed(1)} 字/秒 > ${SPEECH_RATE_ERROR_UPS}），正常语速无法念完；请精简台词或拉长窗口`,
+            path: `${path}.beats.${beatIndex}.dialogue.${lineIndex}`,
+          });
+        } else if (units >= SPEECH_RATE_MIN_UNITS && rate > SPEECH_RATE_WARN_UPS) {
+          hasRateWarn = true;
+          warn({
+            severity: 'warning', code: 'PLAN_AUDIT_SPEECH_RATE_TOO_HIGH',
+            message: `镜头 ${shot.shot_id} 节拍 ${beat.beat_id} 台词在 ${lineWindow.toFixed(1)}s 窗口内约 ${Math.round(units)} 有效字（${rate.toFixed(1)} 字/秒），语速偏赶`,
+            path: `${path}.beats.${beatIndex}.dialogue.${lineIndex}`,
+          });
+        }
+      } else {
+        beatUnboundedUnits += units;
+      }
+    });
+    if (beatUnboundedUnits >= SPEECH_RATE_MIN_UNITS && beat.start_sec !== undefined && beat.end_sec !== undefined && beat.end_sec > beat.start_sec) {
+      const beatWindow = beat.end_sec - beat.start_sec;
+      const rate = beatUnboundedUnits / beatWindow;
+      if (rate > SPEECH_RATE_ERROR_UPS) {
+        hasRateError = true;
+        record({
+          severity: 'error', code: 'PLAN_AUDIT_SPEECH_RATE_EXCEEDED',
+          message: `镜头 ${shot.shot_id} 节拍 ${beat.beat_id}（${beat.start_sec}–${beat.end_sec}s，窗口 ${beatWindow.toFixed(1)}s）塞入约 ${Math.round(beatUnboundedUnits)} 有效字（${rate.toFixed(1)} 字/秒 > ${SPEECH_RATE_ERROR_UPS}），会逼迫配音暴力加速或被截断；请精简台词、提前入词或拉长镜头`,
+          path: `${path}.beats.${beatIndex}`,
+        });
+      } else if (rate > SPEECH_RATE_WARN_UPS) {
+        hasRateWarn = true;
+        warn({
+          severity: 'warning', code: 'PLAN_AUDIT_SPEECH_RATE_TOO_HIGH',
+          message: `镜头 ${shot.shot_id} 节拍 ${beat.beat_id}（${beatWindow.toFixed(1)}s）约 ${Math.round(beatUnboundedUnits)} 有效字（${rate.toFixed(1)} 字/秒），语速偏赶`,
+          path: `${path}.beats.${beatIndex}`,
+        });
+      }
+    }
+  });
+
+  const speechEstimate = Math.max(shot.timing.speech_sec ?? 0, totalSpeechSec);
+  if (speechEstimate + pause > shot.timing.duration_sec + 0.5) {
+    warn({
+      severity: 'warning', code: 'PLAN_AUDIT_SPEECH_OVERFLOW',
+      message: `Speech/pauses need ~${(speechEstimate + pause).toFixed(1)}s inside a ${shot.timing.duration_sec}s shot`,
+      path: `${path}.timing`,
+    });
+  }
+  const speakingSec = shot.timing.speech_sec && totalUnits ? shot.timing.speech_sec : shot.timing.duration_sec;
+  if (totalUnits >= SPEECH_RATE_MIN_UNITS && speakingSec > 0) {
+    const wholeRate = totalUnits / speakingSec;
+    if (wholeRate > SPEECH_RATE_ERROR_UPS && !hasRateError) {
+      record({
+        severity: 'error', code: 'PLAN_AUDIT_SPEECH_RATE_EXCEEDED',
+        message: `镜头 ${shot.shot_id} 全镜 ${speakingSec}s 约 ${Math.round(totalUnits)} 有效字（${wholeRate.toFixed(1)} 字/秒 > ${SPEECH_RATE_ERROR_UPS}），正常语速无法念完；请精简台词或拉长镜头`,
+        path: `${path}.beats`,
+      });
+    } else if (wholeRate > SPEECH_RATE_WARN_UPS && !hasRateError && !hasRateWarn) {
+      warn({
+        severity: 'warning', code: 'PLAN_AUDIT_SPEECH_RATE_TOO_HIGH',
+        message: `镜头 ${shot.shot_id} 全镜 ${speakingSec}s 约 ${Math.round(totalUnits)} 有效字（${wholeRate.toFixed(1)} 字/秒），语速偏赶`,
+        path: `${path}.beats`,
+      });
+    }
+  }
+}
+
 /** H3 duration: 4–15s (5–15s for Max / Max-Turbo), integer seconds, honouring the model override. */
 function checkShotH3(shot: Shot, context: Context, path: string, record: AuditRecorder, warn: AuditRecorder) {
   const route = shot.video_route!;
@@ -186,25 +289,6 @@ function checkShotH3(shot: Shot, context: Context, path: string, record: AuditRe
   }
   if (!Number.isInteger(shot.timing.duration_sec)) {
     record({ severity: 'error', code: 'PLAN_AUDIT_NON_INTEGER_DURATION', message: `H3 shots require integer seconds; got ${shot.timing.duration_sec}s`, path: `${path}.timing.duration_sec` });
-  }
-  const pause = shot.timing.action_pause_sec ?? 0;
-  let speechEstimate = shot.timing.speech_sec ?? 0;
-  let dialogueChars = 0;
-  for (const beat of shot.beats) {
-    // Estimate from the reading text: strip pause/tone markers for rate, then add explicit pause seconds.
-    const lines = beat.dialogue.map(line => {
-      const reading = speechReadingText(line);
-      return { clean: stripSpeechMarkers(reading), pause: speechPauseSeconds(reading) };
-    });
-    dialogueChars += lines.reduce((sum, line) => sum + [...line.clean].length, 0);
-    speechEstimate = Math.max(speechEstimate, lines.reduce((sum, line) => sum + countSpeech(line.clean) + line.pause, 0));
-  }
-  if (speechEstimate + pause > shot.timing.duration_sec + 0.5) {
-    warn({ severity: 'warning', code: 'PLAN_AUDIT_SPEECH_OVERFLOW', message: `Speech/pauses need ~${(speechEstimate + pause).toFixed(1)}s inside a ${shot.timing.duration_sec}s shot`, path: `${path}.timing` });
-  }
-  const speakingSec = shot.timing.speech_sec && dialogueChars ? shot.timing.speech_sec : shot.timing.duration_sec;
-  if (dialogueChars > 0 && dialogueChars / speakingSec >= 8) {
-    warn({ severity: 'warning', code: 'PLAN_AUDIT_SPEECH_RATE_TOO_HIGH', message: `${dialogueChars} dialogue chars over ${speakingSec}s (${(dialogueChars / speakingSec).toFixed(1)}/s) risks rushed delivery`, path: `${path}.beats` });
   }
   // h3-storyboard (docs/h3-storyboard-guide.md): dense expression beats get averaged out, and a post-speech beat
   // inside the same native-speech clip makes lip movement fill the frame. Warnings only — they never reject a plan.
@@ -222,7 +306,7 @@ function checkShotH3(shot: Shot, context: Context, path: string, record: AuditRe
 function countSpeech(text: string): number {
   const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/gu) ?? []).length;
   const words = (text.replace(/[\u3400-\u9fff\uf900-\ufaff]/gu, ' ').match(/[A-Za-z0-9]+/gu) ?? []).length;
-  return Math.max(cjk / 4.67, words / 2.5);
+  return cjk / 4.67 + words / 2.5;
 }
 
 type AuditRecorder = (issue: Omit<AuditIssue, 'dimension'>) => void;
@@ -239,6 +323,7 @@ function checkTiming(context: Context, record: AuditRecorder, warn: AuditRecorde
   }
   script.shots.forEach((shot, index) => {
     const path = `shots.${index}`;
+    checkShotSpeechTiming(shot, path, record, warn);
     if (shot.engine === 'h3_video') {
       checkShotH3(shot, context, path, record, warn);
       const max = H3_MODEL_MATRIX[(shot.video_route?.model_override ?? context.model) as H3Model].maxDurationSec;

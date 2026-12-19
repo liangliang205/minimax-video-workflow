@@ -62,7 +62,7 @@ export function zipBuffer(entries) {
   return Buffer.concat([...locals, centralBuffer, end]);
 }
 
-const include = ['.minimax-plugin', 'package.json', 'icon.png', 'minireel-icon.png', 'servers.mcp.json', 'skills', 'miniapp', 'README.md', 'INSTALL.md'];
+const include = ['.minimax-plugin', 'package.json', 'icon.png', 'actria-icon.png', 'servers.mcp.json', 'skills', 'miniapp', 'README.md', 'INSTALL.md'];
 
 await rm(target, { recursive: true, force: true });
 await mkdir(target, { recursive: true });
@@ -83,7 +83,8 @@ console.log(JSON.stringify({ directory: target, zip, entries: names.length }, nu
 if (process.argv.includes('--bundle')) {
   const { execFileSync } = await import('node:child_process');
   const version = manifest.version;
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid MiniReel version');
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid Actria version');
+  // Keep existing GitHub Release download URLs stable after the rebrand.
   const root = `MiniReel-${version}`;
   const files = execFileSync('git', ['ls-files', '-z', '--',
     'README.md', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json',

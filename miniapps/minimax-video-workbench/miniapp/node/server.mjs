@@ -111,14 +111,36 @@ async function readAssetContext(projectDir) {
       const list = state.audio.ttsSubtitles.map(safeProjectRelative).filter(Boolean);
       if (list.length) audio.ttsSubtitles = list;
     }
+    const shotRanges = {};
+    for (const [id, shot] of Object.entries(state.shots ?? {})) {
+      const rIn = Number(shot?.range?.in);
+      const rOut = Number(shot?.range?.out);
+      if (Number.isFinite(rIn) && Number.isFinite(rOut) && rOut > rIn) {
+        shotRanges[id] = { in: rIn, out: rOut };
+      }
+    }
+    const audioRef = audio.dialogue ?? audio.mix ?? audio.subtitles ?? audio.ttsSubtitles?.[0] ?? null;
+    const audioDir = audioRef && audioRef.includes('/') ? audioRef.slice(0, audioRef.lastIndexOf('/')) : null;
+    const shotDialogue = {};
+    if (audioDir) {
+      for (const id of Object.keys(state.shots ?? {})) {
+        const candidate = safeProjectRelative(audioDir + '/dialogue-' + id + '.wav');
+        if (!candidate) continue;
+        const resolved = await resolveInside(projectDir, candidate).catch(() => null);
+        if (resolved) shotDialogue[id] = candidate;
+      }
+    }
     const master = safeProjectRelative(state.master) ?? safeProjectRelative(state.output);
     const timeline = await readCompositionTimeline(projectDir, state);
     return {
       revision: typeof state.revision === 'number' ? state.revision : null,
       stage: typeof state.stage === 'string' ? state.stage : null,
       shots,
+      shotRanges,
       anchors,
       audio,
+      audioDir,
+      shotDialogue,
       master: master ?? null,
       masterAssetId: typeof state.masterAssetId === 'string' ? state.masterAssetId : null,
       timeline,
@@ -149,6 +171,178 @@ function liveAudioCandidates(context) {
   push('mix', 'other', context.audio.mix, 'mix');
   push('subtitles', 'subtitle', context.audio.subtitles, 'subtitles');
   return list;
+}
+
+function resolveLiveAudioAsset(context, assetId) {
+  const direct = liveAudioCandidates(context).find(item => item.id === assetId) ?? null;
+  if (direct) return direct;
+  if (context?.shotDialogue && assetId.startsWith(LIVE_AUDIO_PREFIX + 'dialogue-')) {
+    const shotId = assetId.slice((LIVE_AUDIO_PREFIX + 'dialogue-').length);
+    const localPath = safeProjectRelative(context.shotDialogue[shotId]);
+    if (localPath) return { id: assetId, kind: 'voiceover', localPath, metadata: { current: true, role: 'shot-dialogue', shotId } };
+  }
+  return null;
+}
+
+function parsePerLineSubtitleCues(raw) {
+  const items = Array.isArray(raw) ? raw : Array.isArray(raw?.subtitles) ? raw.subtitles : Array.isArray(raw?.segments) ? raw.segments : [];
+  const cues = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const text = String(item.text ?? '').trim();
+    if (!text) continue;
+    let startSec = null;
+    let endSec = null;
+    if (Number.isFinite(Number(item.time_begin)) && Number.isFinite(Number(item.time_end))) {
+      startSec = Number(item.time_begin) / 1000;
+      endSec = Number(item.time_end) / 1000;
+    } else if (Number.isFinite(Number(item.start_ms)) && Number.isFinite(Number(item.end_ms))) {
+      startSec = Number(item.start_ms) / 1000;
+      endSec = Number(item.end_ms) / 1000;
+    } else if (Number.isFinite(Number(item.start_sec)) && Number.isFinite(Number(item.end_sec))) {
+      startSec = Number(item.start_sec);
+      endSec = Number(item.end_sec);
+    }
+    if (startSec !== null && endSec !== null && endSec > startSec) {
+      cues.push({ startSec, endSec, text });
+    }
+  }
+  return cues;
+}
+
+/** Merge word-level cues into readable phrase lines (<=16 chars or <=3.5s) while keeping sentence cues untouched. */
+function coalesceSubtitleCues(cues) {
+  if (cues.length <= 1) return cues;
+  const avgLen = cues.reduce((sum, c) => sum + c.text.length, 0) / cues.length;
+  if (avgLen >= 5) return cues;
+  const merged = [];
+  let buf = null;
+  const flush = () => { if (buf) { merged.push(buf); buf = null; } };
+  for (const c of cues) {
+    const gap = buf ? c.startSec - buf.endSec : 0;
+    const nextText = buf ? buf.text + c.text : c.text;
+    const span = buf ? c.endSec - buf.startSec : c.endSec - c.startSec;
+    if (!buf) {
+      buf = { startSec: c.startSec, endSec: c.endSec, text: c.text };
+    } else if (gap > 0.45 || nextText.length > 16 || span > 3.6) {
+      flush();
+      buf = { startSec: c.startSec, endSec: c.endSec, text: c.text };
+    } else {
+      buf.endSec = c.endSec;
+      buf.text = nextText;
+    }
+    if (buf && /[。！？!?；;，,]$/.test(buf.text) && buf.text.length >= 6) flush();
+  }
+  flush();
+  return merged;
+}
+
+async function readProjectTracks(projectDir) {
+  const context = await readAssetContext(projectDir);
+  if (!context) return { revision: null, timeline: [], audio: { dialogueAssetId: null, bgmAssetId: null, mixAssetId: null, byShot: {} }, subtitlesByShot: {}, hasSubtitles: false };
+
+  let timeline = context.timeline ?? [];
+  if (!timeline.length && Object.keys(context.shotRanges ?? {}).length) {
+    let cursor = 0;
+    timeline = Object.entries(context.shotRanges).map(([shotId, r]) => {
+      const durationSec = Math.max(0, r.out - r.in);
+      const entry = { shotId, startSec: cursor, durationSec };
+      cursor += durationSec;
+      return entry;
+    });
+  }
+
+  const audio = {
+    dialogueAssetId: context.audio?.dialogue ? LIVE_AUDIO_PREFIX + 'dialogue' : null,
+    bgmAssetId: context.audio?.bgm ? LIVE_AUDIO_PREFIX + 'bgm' : null,
+    mixAssetId: context.audio?.mix ? LIVE_AUDIO_PREFIX + 'mix' : null,
+    byShot: {},
+  };
+  for (const [shotId, localPath] of Object.entries(context.shotDialogue ?? {})) {
+    if (localPath) audio.byShot[shotId] = { dialogueAssetId: LIVE_AUDIO_PREFIX + 'dialogue-' + shotId };
+  }
+
+  const subtitlesByShot = {};
+  const pushCue = (shotId, startSec, endSec, text) => {
+    const clean = String(text ?? '').trim();
+    if (!shotId || !clean || !Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return;
+    (subtitlesByShot[shotId] ??= []).push({
+      startSec: Number(Math.max(0, startSec).toFixed(3)),
+      endSec: Number(Math.max(0, endSec).toFixed(3)),
+      text: clean,
+    });
+  };
+
+  const readJsonRel = async rel => {
+    const safe = safeProjectRelative(rel);
+    if (!safe) return null;
+    const resolved = await resolveInside(projectDir, safe).catch(() => null);
+    if (!resolved) return null;
+    try { return JSON.parse(await readFile(resolved.path, 'utf8')); } catch { return null; }
+  };
+
+  const mainSubData = context.audio?.subtitles
+    ? await readJsonRel(context.audio.subtitles)
+    : (context.audioDir ? await readJsonRel(context.audioDir + '/tts-timeline.json') : null);
+
+  const trackEntries = Array.isArray(mainSubData)
+    ? mainSubData
+    : (mainSubData?.format === 'tts_timestamps' && Array.isArray(mainSubData.tracks) ? mainSubData.tracks : null);
+
+  if (trackEntries) {
+    for (const tr of trackEntries) {
+      if (!tr || typeof tr !== 'object' || !tr.shotId) continue;
+      const shotId = String(tr.shotId);
+      const shotStart = Number.isFinite(Number(tr.start)) ? Number(tr.start) : 0;
+      const lineOffset = Number.isFinite(Number(tr.offset)) ? Number(tr.offset) : shotStart;
+      const localLineOffset = Math.max(0, lineOffset - shotStart);
+      const perLine = tr.localPath ? await readJsonRel(tr.localPath) : null;
+      const parsed = coalesceSubtitleCues(parsePerLineSubtitleCues(perLine));
+      if (parsed.length) {
+        for (const cue of parsed) {
+          pushCue(shotId, localLineOffset + cue.startSec, localLineOffset + cue.endSec, cue.text);
+        }
+      } else if (tr.text) {
+        const shotEnd = Number.isFinite(Number(tr.end)) ? Number(tr.end) : lineOffset + 3;
+        pushCue(shotId, localLineOffset, Math.max(localLineOffset + 0.5, shotEnd - shotStart), tr.text);
+      }
+    }
+  } else if (Array.isArray(mainSubData?.segments)) {
+    const segs = coalesceSubtitleCues(parsePerLineSubtitleCues(mainSubData));
+    for (const seg of segs) {
+      const mid = (seg.startSec + seg.endSec) / 2;
+      const hit = timeline.find(t => mid >= t.startSec && mid < t.startSec + t.durationSec)
+        ?? timeline.find(t => seg.startSec < t.startSec + t.durationSec && seg.endSec > t.startSec);
+      if (!hit) continue;
+      pushCue(
+        hit.shotId,
+        Math.max(0, seg.startSec - hit.startSec),
+        Math.min(hit.durationSec, seg.endSec - hit.startSec),
+        seg.text,
+      );
+    }
+  } else if (Array.isArray(context.audio?.ttsSubtitles) && context.audio.ttsSubtitles.length) {
+    for (const subPath of context.audio.ttsSubtitles) {
+      const m = /tts-([a-zA-Z0-9_-]+)-\d+\.subtitles\.json$/i.exec(subPath);
+      if (!m?.[1]) continue;
+      const parsed = coalesceSubtitleCues(parsePerLineSubtitleCues(await readJsonRel(subPath)));
+      for (const cue of parsed) pushCue(m[1], cue.startSec, cue.endSec, cue.text);
+    }
+  }
+
+  let totalCues = 0;
+  for (const list of Object.values(subtitlesByShot)) {
+    list.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+    totalCues += list.length;
+  }
+
+  return {
+    revision: context.revision,
+    timeline,
+    audio,
+    subtitlesByShot,
+    hasSubtitles: totalCues > 0,
+  };
 }
 
 
@@ -816,7 +1010,7 @@ export function createRequestHandler(context, deps = {}) {
       response.end(await readFile(join(context.pluginRoot, 'miniapp/client', path.slice(1))));
       return;
     }
-    if (request.method === 'GET' && ['/favicon.ico', '/icon.png', '/minireel-icon.png'].includes(path)) {
+    if (request.method === 'GET' && ['/favicon.ico', '/icon.png', '/actria-icon.png', '/minireel-icon.png'].includes(path)) {
       response.writeHead(200, { 'Content-Type': 'image/png' });
       response.end(await readFile(join(context.pluginRoot, 'icon.png')));
       return;
@@ -1022,6 +1216,11 @@ export function createRequestHandler(context, deps = {}) {
       const result = await runOperation(engine, 'script-diff', { projectDir: resolved.projectDir, from, to }, ['script-diff']);
       return json(response, 200, { ok: true, result, workspaceEpoch: resolved.epoch });
     }
+    if (request.method === 'GET' && path === '/api/tracks') {
+      const { projectDir } = await requireCurrentProject(workspace);
+      const tracks = await readProjectTracks(projectDir);
+      return json(response, 200, { ok: true, ...tracks });
+    }
     if (request.method === 'GET' && path === '/api/media') {
       const { projectDir } = await requireCurrentProject(workspace);
       const assetId = url.searchParams.get('assetId');
@@ -1029,7 +1228,7 @@ export function createRequestHandler(context, deps = {}) {
       let asset = (await readManifestAssets(projectDir)).find(item => item.id === assetId) ?? null;
       if (!asset) {
         const context = await readAssetContext(projectDir);
-        asset = liveAudioCandidates(context).find(item => item.id === assetId) ?? null;
+        asset = resolveLiveAudioAsset(context, assetId);
       }
       if (!asset) throw new PathError('ASSET_NOT_FOUND', assetId);
       const file = await resolveInside(projectDir, asset.localPath);

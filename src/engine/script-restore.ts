@@ -204,12 +204,6 @@ function contentFingerprint(script: Script): string {
   return canonicalJson(clone);
 }
 
-function anchorsFingerprint(script: Script): string {
-  const entities = [...script.anchors.entities].sort((a, b) => a.anchor_id.localeCompare(b.anchor_id));
-  const exclusions = [...script.anchors.exclusions].sort((a, b) => a.subject.localeCompare(b.subject));
-  return canonicalJson({ entities, exclusions });
-}
-
 function markdownExtraLines(stored: string, rebuilt: string): string | undefined {
   const rebuiltSet = new Set(rebuilt.split(/\r?\n/).map(line => line.trim()));
   const extra = stored.split(/\r?\n/).filter(line => line.trim() && !rebuiltSet.has(line.trim()));
@@ -377,6 +371,7 @@ export async function buildRestorePreview(
       '先在对话中让 Agent 处理这些任务；恢复不会清除任务锁');
   }
   if (state.drainingVideo) addBlock('RESTORE_TASK_PENDING', '存在进行中的视频任务，请先完成或处理该任务');
+  if (state.backgroundVideo) addBlock('RESTORE_TASK_PENDING', '存在后台进行中的视频生成任务，请先完成或处理该任务');
   if (state.hostClaim) addBlock('RESTORE_TASK_PENDING', '存在待完成的宿主生成任务，请先完成或取消该任务');
   if (state.stage === 'video_poll' || state.stage === 'video_regeneration') {
     addBlock('RESTORE_TASK_PENDING', '当前有进行中的视频生成或轮询任务，请先完成或处理该任务');
@@ -547,7 +542,9 @@ export async function buildRestorePreview(
     targetDurationSec: targetScript ? totalDurationSec(targetScript) : 0,
     modified: 0, added: 0, removed: 0, moved: 0, redo: 0, review: 0, reusable: 0, pendingReview: 0,
   };
-  let anchorsChanged = false;
+  let visualAnchorsChanged = false;
+  let voiceAnchorsChanged = false;
+  let needsAnchorsWorkflow = false;
   let styleChanged = false;
   let audioStrategyChanged = false;
   let audioTracksChanged = false;
@@ -566,7 +563,35 @@ export async function buildRestorePreview(
     counts.moved = analysis.stats.moved;
     timelineChanged = analysis.stats.added > 0 || analysis.stats.removed > 0 || analysis.stats.moved > 0;
 
-    anchorsChanged = anchorsFingerprint(currentScript) !== anchorsFingerprint(targetScript);
+    const currentVisualMap = new Map(currentScript.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+    const targetVisualMap = new Map(targetScript.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+    const currentVoiceMap = new Map(currentScript.anchors.entities.filter(e => e.kind === 'voice').map(e => [e.anchor_id, e]));
+    const targetVoiceMap = new Map(targetScript.anchors.entities.filter(e => e.kind === 'voice').map(e => [e.anchor_id, e]));
+    const allVoiceIds = new Set([...currentVoiceMap.keys(), ...targetVoiceMap.keys()]);
+    const changedVisualAnchorIds = new Set<string>();
+    for (const [id, entity] of targetVisualMap) {
+      const prev = currentVisualMap.get(id);
+      if (!prev || canonicalJson(prev) !== canonicalJson(entity)) changedVisualAnchorIds.add(id);
+    }
+    for (const id of currentVisualMap.keys()) {
+      if (!targetVisualMap.has(id)) changedVisualAnchorIds.add(id);
+    }
+    const exclusionsChanged = canonicalJson([...currentScript.anchors.exclusions].sort((a, b) => a.subject.localeCompare(b.subject))) !==
+      canonicalJson([...targetScript.anchors.exclusions].sort((a, b) => a.subject.localeCompare(b.subject)));
+    visualAnchorsChanged = changedVisualAnchorIds.size > 0 || exclusionsChanged;
+    voiceAnchorsChanged = canonicalJson([...currentVoiceMap.values()].sort((a, b) => a.anchor_id.localeCompare(b.anchor_id))) !==
+      canonicalJson([...targetVoiceMap.values()].sort((a, b) => a.anchor_id.localeCompare(b.anchor_id)));
+    const voiceNeedsAuth = [...targetVoiceMap.values()].some(entity => {
+      const prev = currentVoiceMap.get(entity.anchor_id);
+      const hadExplicit = Boolean(prev?.voice_spec?.voice_id);
+      const resolvedId = entity.voice_spec?.voice_id ?? (hadExplicit ? undefined : state.voices[entity.anchor_id]);
+      return !resolvedId && entity.required_for_generation;
+    });
+    const visualNeedsAuth = [...targetVisualMap.values()].some(
+      entity => entity.required_for_generation && (changedVisualAnchorIds.has(entity.anchor_id) || !state.anchors[entity.anchor_id]),
+    );
+    needsAnchorsWorkflow = visualNeedsAuth || voiceNeedsAuth;
+
     styleChanged = currentScript.global.style_bible !== targetScript.global.style_bible;
     audioStrategyChanged = currentScript.global.audio_strategy !== targetScript.global.audio_strategy;
     targetDurationChanged = currentScript.global.target_duration_sec !== targetScript.global.target_duration_sec ||
@@ -600,10 +625,17 @@ export async function buildRestorePreview(
         });
         continue;
       }
-      const classes = changedFields.map(field => classifyShotField(field.key, shot));
-      const codeAudioAsMedia = shot.engine === 'hyperframes_code' && changedFields.some((field, index) =>
-        classes[index] === 'audio' && !field.key.startsWith('timing.'));
-      const hasMedia = classes.includes('media') || codeAudioAsMedia;
+      const prevShot = currentShotMap.get(item.shotId)!;
+      const classes = changedFields.map(field => {
+        if (field.key === 'anchor_refs' && shot.audio.mode === 'tts_voiceover') {
+          const prevVisualRefs = prevShot.anchor_refs.filter(id => !allVoiceIds.has(id));
+          const nextVisualRefs = shot.anchor_refs.filter(id => !allVoiceIds.has(id));
+          if (JSON.stringify(prevVisualRefs) === JSON.stringify(nextVisualRefs)) return 'audio' as const;
+        }
+        return classifyShotField(field.key, shot);
+      });
+      const hitVisualAnchor = shot.anchor_refs.some(id => changedVisualAnchorIds.has(id)) || (exclusionsChanged && shot.engine === 'h3_video');
+      const hasMedia = classes.includes('media') || hitVisualAnchor;
       const hasAudio = classes.includes('audio');
       const hasAcceptance = classes.includes('acceptance');
       const labels = [...new Set(changedFields.map(field => field.label))];
@@ -614,7 +646,9 @@ export async function buildRestorePreview(
       if (hasMedia) {
         redo = true;
         action = shot.engine === 'hyperframes_code' ? 'redo-code' : 'redo-video';
-        if (action === 'redo-code') {
+        if (hitVisualAnchor && !classes.includes('media')) {
+          reasons.push('引用的角色/场景/道具视觉锚点变化，需要重做本镜');
+        } else if (action === 'redo-code') {
           reasons.push('代码镜头内容变化，需要按新文案复核并重做渲染（恢复不会覆盖 shots/' + shot.shot_id + '/code/ 现有代码）');
         } else {
           reasons.push('制作内容变化（' + (labels.slice(0, 4).join('、') || '镜头参数') + '），需要重做视频');
@@ -634,8 +668,6 @@ export async function buildRestorePreview(
         redo = true;
         action = shot.engine === 'hyperframes_code' ? 'redo-code' : 'redo-video';
         if (!reasons.some(text => text.includes('风格设定'))) reasons.push('风格设定变化，需要按新风格重做');
-      } else if (anchorsChanged) {
-        // All shots are reset by the anchors workflow; media is not reused directly.
       } else if (action !== 'redo-code' && action !== 'redo-video') {
         const runtime = state.shots[shot.shot_id];
         const fileOk = Boolean(runtime?.file && existsSync(store.path(runtime.file)));
@@ -648,7 +680,6 @@ export async function buildRestorePreview(
           reasons.push('当前项目没有完整可复用的审片素材（未生成或文件缺失），需要重新制作');
         }
       }
-      if (anchorsChanged) reusable = false;
       impacts.push({
         shotId: shot.shot_id, title: shot.title, index: item.indexAfter, change: item.change,
         action, redo, reusable, moved: item.moved, engine: shot.engine,
@@ -658,31 +689,30 @@ export async function buildRestorePreview(
     }
 
     // Tail-frame / video-extend dependencies propagate redo to dependent shots.
-    if (!anchorsChanged) {
-      for (let pass = 0; pass < targetScript.shots.length + 2; pass++) {
-        let changed = false;
-        const byId = new Map(impacts.map(impact => [impact.shotId, impact]));
-        for (const shot of targetScript.shots) {
-          const continuity = shot.continuity;
-          if (continuity.mode !== 'tail_frame' && continuity.mode !== 'video_extend') continue;
-          const fromId = continuity.from_shot_id;
-          if (!fromId || fromId === shot.shot_id) continue;
-          const source = byId.get(fromId);
-          if (!source || !source.redo) continue;
-          const dependent = byId.get(shot.shot_id);
-          if (!dependent || dependent.redo) continue;
-          dependent.redo = true;
-          dependent.reusable = false;
-          dependent.action = shot.engine === 'hyperframes_code' ? 'redo-code' : 'redo-video';
-          dependent.reasons.push('依赖镜头 ' + fromId + ' 需要重做（尾帧/延续衔接）');
-          changed = true;
-        }
-        if (!changed) break;
+    for (let pass = 0; pass < targetScript.shots.length + 2; pass++) {
+      let changed = false;
+      const byId = new Map(impacts.map(impact => [impact.shotId, impact]));
+      for (const shot of targetScript.shots) {
+        const continuity = shot.continuity;
+        if (continuity.mode !== 'tail_frame' && continuity.mode !== 'video_extend') continue;
+        const fromId = continuity.from_shot_id;
+        if (!fromId || fromId === shot.shot_id) continue;
+        const source = byId.get(fromId);
+        if (!source || !source.redo) continue;
+        const dependent = byId.get(shot.shot_id);
+        if (!dependent || dependent.redo) continue;
+        dependent.redo = true;
+        dependent.reusable = false;
+        dependent.action = shot.engine === 'hyperframes_code' ? 'redo-code' : 'redo-video';
+        dependent.reasons.push('依赖镜头 ' + fromId + ' 需要重做（尾帧/延续衔接）');
+        changed = true;
       }
+      if (!changed) break;
     }
 
     // Summary lists.
-    if (anchorsChanged) needsReview.push('角色/场景/道具锚点变化：需要重新确认定妆，并重做全部镜头');
+    if (visualAnchorsChanged) needsReview.push('视觉锚点变化：需要重新确认受影响的定妆参考，并仅重做引用它的镜头');
+    if (voiceAnchorsChanged) needsReview.push('音色锚点变化：保留已定稿画面镜头，重做配音与混音');
     if (styleChanged) needsReview.push('风格设定变化：全部镜头需要按新风格重做或复核');
     if (audioStrategyChanged) needsReview.push('声音策略变化：需要重做配音、字幕与混音');
     if (audioTracksChanged) needsReview.push('配音与音乐设置变化：需要重做音频');
@@ -690,7 +720,7 @@ export async function buildRestorePreview(
     if (overlaysChanged || transitionsChanged || masterChanged) needsReview.push('后期浮层/转场/交付参数变化：需要重做总剪辑');
     if (targetDurationChanged) needsReview.push('目标时长或容差变化：需复核总时长与镜头节奏');
 
-    const bulkRedo = anchorsChanged || styleChanged;
+    const bulkRedo = styleChanged;
     for (const impact of impacts) {
       if (impact.action === 'removed') {
         needsReview.push('已删除镜头 ' + impact.shotId + '：素材保留，已从新时间线移除，音频与字幕需要重排');
@@ -732,14 +762,13 @@ export async function buildRestorePreview(
     if (released && !latestRecord) pendingReviewList.push('该项目此前没有发布记录，恢复时会按当前成片补建归档，发布时间未知。');
 
     // Resume plan.
-    const targetOrder = targetScript.shots.map(shot => shot.shot_id);
     const reviewShotIds = impacts.filter(impact => impact.index !== null && (impact.action === 'review' || impact.action === 'review-audio')).map(impact => impact.shotId);
     const recheckShotIds = impacts.filter(impact => impact.index !== null && (impact.redo || impact.action === 'review' || impact.action === 'review-audio')).map(impact => impact.shotId);
-    const audioDirty = timelineChanged || audioStrategyChanged || audioTracksChanged || subtitlesChanged || impacts.some(impact => impact.index !== null && impact.action === 'review-audio');
+    const audioDirty = timelineChanged || voiceAnchorsChanged || audioStrategyChanged || audioTracksChanged || subtitlesChanged || impacts.some(impact => impact.index !== null && impact.action === 'review-audio');
     const postDirty = overlaysChanged || transitionsChanged || masterChanged;
     const anyRedo = impacts.some(impact => impact.index !== null && impact.redo);
     let mode: RestoreResume['mode'];
-    if (anchorsChanged) mode = 'anchors';
+    if (needsAnchorsWorkflow) mode = 'anchors';
     else if (anyRedo) mode = 'shots';
     else if (audioDirty) mode = 'audio';
     else if (postDirty) mode = 'post';
@@ -750,7 +779,7 @@ export async function buildRestorePreview(
     if (mode === 'anchors') {
       resumeStage = 'references_author';
       resumeIndex = 0;
-      resetShots = targetOrder;
+      resetShots = targetScript.shots.filter(shot => impacts.some(impact => impact.shotId === shot.shot_id && impact.redo)).map(shot => shot.shot_id);
     } else if (mode === 'shots') {
       const first = impacts.find(impact => impact.index !== null && impact.redo);
       resumeIndex = first?.index ?? 0;
@@ -772,13 +801,13 @@ export async function buildRestorePreview(
       resumeStage = state.stage;
       resumeIndex = state.index;
     }
-    const reusableShots = anchorsChanged ? [] : targetScript.shots.filter(shot =>
+    const reusableShots = targetScript.shots.filter(shot =>
       impacts.some(impact => impact.shotId === shot.shot_id && impact.reusable)).map(shot => shot.shot_id);
     resume = {
       mode, stage: resumeStage, index: resumeIndex,
       resetShots, reusableShots, reviewShotIds, recheckShotIds,
     };
-    counts.redo = anchorsChanged || styleChanged
+    counts.redo = styleChanged
       ? targetScript.shots.length
       : impacts.filter(impact => impact.index !== null && impact.redo).length;
     counts.review = reviewShotIds.length;
@@ -966,7 +995,7 @@ function duplicateResult(root: string, planId: string, record: RestoreLogRecord)
 }
 
 function applyRestoreState(
-  store: ProjectStore, state: WorkflowState, validatedScript: Script, preview: RestorePreview,
+  store: ProjectStore, state: WorkflowState, currentScript: Script, validatedScript: Script, preview: RestorePreview,
   meta: { planId: string; targetCommit: string; note?: string },
 ): void {
   const targetShots = validatedScript.shots;
@@ -985,11 +1014,36 @@ function applyRestoreState(
     if (runtime && runtime.resumeReady !== undefined) delete runtime.resumeReady;
   }
 
+  // Keep unchanged visual anchors & voices; update voice bindings for target script.
+  const curVisual = new Map(currentScript.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+  const nextVisual = new Map(validatedScript.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+  for (const id of Object.keys(state.anchors)) {
+    const prev = curVisual.get(id);
+    const next = nextVisual.get(id);
+    if (!next || !prev || canonicalJson(prev) !== canonicalJson(next)) delete state.anchors[id];
+  }
+  const curVoice = new Map(currentScript.anchors.entities.filter(e => e.kind === 'voice').map(e => [e.anchor_id, e]));
+  const nextVoices: Record<string, string> = {};
+  for (const entity of validatedScript.anchors.entities.filter(e => e.kind === 'voice')) {
+    const prev = curVoice.get(entity.anchor_id);
+    const changed = !prev || canonicalJson(prev) !== canonicalJson(entity);
+    const hadExplicit = Boolean(prev?.voice_spec?.voice_id);
+    const resolvedId = entity.voice_spec?.voice_id ?? (hadExplicit ? undefined : state.voices[entity.anchor_id]);
+    if (resolvedId) {
+      Object.defineProperty(nextVoices, entity.anchor_id, { value: resolvedId, enumerable: true, configurable: true, writable: true });
+      if (changed && state.voiceSamples) delete state.voiceSamples[entity.anchor_id];
+    }
+  }
+  state.voices = nextVoices;
+
   if (mode === 'anchors') {
-    state.anchors = {};
-    state.voices = {};
     state.imageQueue = [];
     for (const shot of targetShots) {
+      if (!resetShots.has(shot.shot_id)) {
+        const runtime = state.shots[shot.shot_id];
+        if (runtime?.file && runtime.probe && runtime.range) runtime.resumeReady = true;
+        continue;
+      }
       const previous = state.shots[shot.shot_id];
       invalidateShotDerived(state, shot.shot_id, 'script_restored', { vsr: true, keepMaster: true });
       state.shots[shot.shot_id] = { attempt: (previous?.attempt ?? 0) + 1 };
@@ -1162,7 +1216,7 @@ export async function applyScriptRestore(store: ProjectStore, input: RestoreAppl
 
   const fromRevision = state.revision;
   const targetRevision = preview.target.revision ?? 0;
-  applyRestoreState(store, state, validated.script, preview, { planId, targetCommit, ...(note ? { note } : {}) });
+  applyRestoreState(store, state, currentScript, validated.script, preview, { planId, targetCommit, ...(note ? { note } : {}) });
 
   const newRecord: RestoreLogRecord = {
     plan_id: planId,

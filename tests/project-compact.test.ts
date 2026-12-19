@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -129,19 +129,47 @@ describe('project-compact', () => {
     const preview = compactProject(store, state, { level: 'l1', dryRun: true });
     expect(preview.dryRun).toBe(true);
     expect(preview.deletedFiles).toBe(1); // master.rendered.mp4
-    expect(preview.dedupedFiles).toBeGreaterThanOrEqual(3); // 2 dup fonts + dup master-r15 + dup comp s01
+    expect(preview.dedupedFiles).toBeGreaterThanOrEqual(2); // dup font + dup comp s01 (never links mutable master.mp4 to history)
     expect(existsSync(join(root, 'exports/master.rendered.mp4'))).toBe(true);
 
     const applied = compactProject(store, state, { level: 'l1', dryRun: false });
     expect(applied.dryRun).toBe(false);
-    expect(applied.reclaimedBytes).toBeGreaterThan(1000 * 1024);
+    expect(applied.reclaimedBytes).toBeGreaterThan(700 * 1024);
     expect(existsSync(join(root, 'exports/master.rendered.mp4'))).toBe(false);
-    // All deduplicated paths remain readable!
+    // All deduplicated paths remain readable, AND history master stays isolated from mutable master.mp4!
     expect(existsSync(join(root, 'exports/master.mp4'))).toBe(true);
     expect(existsSync(join(root, 'exports/history/master-r15.mp4'))).toBe(true);
+    expect(statSync(join(root, 'exports/master.mp4')).ino)
+      .not.toBe(statSync(join(root, 'exports/history/master-r15.mp4')).ino);
     expect(existsSync(join(root, 'shots/s02/code/assets/fonts/NotoSans.otf'))).toBe(true);
     expect(statSync(join(root, 'shots/s01/code/assets/fonts/NotoSans.otf')).ino)
       .toBe(statSync(join(root, 'shots/s02/code/assets/fonts/NotoSans.otf')).ino);
+  });
+
+  it('L2 keepShotHistory groups hyphenated shot IDs accurately from the right without cross-shot misgrouping', () => {
+    const { root, store, state } = makeTempProject();
+    // Add 2 unselected history takes for each of 3 hyphenated shot IDs
+    const addTake = (name: string, mtimeOffsetSec: number) => {
+      const p = join(root, 'assets/shots/history', name);
+      writeFileSync(p, Buffer.alloc(64 * 1024, name.charCodeAt(name.length - 5)));
+      const t = new Date(Date.now() + mtimeOffsetSec * 1000);
+      utimesSync(p, t, t);
+    };
+    addTake('shot-scene-01-1.mp4', -20);
+    addTake('shot-scene-01-2.mp4', -10);
+    addTake('shot-scene-02-1.mp4', -18);
+    addTake('shot-scene-02-2.mp4', -8);
+    addTake('shot-hero-close-1.mp4', -15);
+    addTake('shot-hero-close-2.mp4', -5);
+
+    compactProject(store, state, { level: 'l2', dryRun: false, keepShotHistory: 1 });
+    // Oldest take of each hyphenated shot is deleted; newest take of each shot is preserved!
+    expect(existsSync(join(root, 'assets/shots/history/shot-scene-01-1.mp4'))).toBe(false);
+    expect(existsSync(join(root, 'assets/shots/history/shot-scene-01-2.mp4'))).toBe(true);
+    expect(existsSync(join(root, 'assets/shots/history/shot-scene-02-1.mp4'))).toBe(false);
+    expect(existsSync(join(root, 'assets/shots/history/shot-scene-02-2.mp4'))).toBe(true);
+    expect(existsSync(join(root, 'assets/shots/history/shot-hero-close-1.mp4'))).toBe(false);
+    expect(existsSync(join(root, 'assets/shots/history/shot-hero-close-2.mp4'))).toBe(true);
   });
 
   it('L2 blocks unreleased projects unless allowUnreleased is set, protects published & active files, and soft-prunes manifest', () => {

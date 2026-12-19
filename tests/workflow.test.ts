@@ -111,7 +111,8 @@ function setup(opts: {
       else {
         const audioOnly = file.endsWith('.wav');
         const png = file.endsWith('.png');
-        const duration = mediaDuration.get(file) ?? (file.includes('master') ? 8 : 4);
+        const defaultDur = (p: string) => p.includes('master') ? 8 : p.endsWith('.wav') && !p.includes('bgm') && !p.includes('dialogue') ? 1.5 : 4;
+        const duration = mediaDuration.get(file) ?? defaultDur(file);
         stdout = JSON.stringify({
           format: { duration: String(duration) },
           streams: [
@@ -128,7 +129,11 @@ function setup(opts: {
       else if (name === 'mock-interpolate') {
         interpolated.add(output);
         mediaDuration.set(output, mediaDuration.get(argv[0]) ?? (output.includes('master') ? 8 : 4));
-      } else if (argv.includes('-i')) mediaDuration.set(output, mediaDuration.get(argv[argv.indexOf('-i') + 1]) ?? (output.includes('master') ? 8 : 4));
+      } else if (argv.includes('-i')) {
+        const src = argv[argv.indexOf('-i') + 1];
+        const fallback = output.includes('master') ? 8 : output.endsWith('.wav') && !output.includes('bgm') && !output.includes('dialogue') ? 1.5 : 4;
+        mediaDuration.set(output, mediaDuration.get(src) ?? fallback);
+      }
     } else throw new Error('Unexpected executable ' + name);
     return { stdout, stderr: '' };
   };
@@ -170,7 +175,55 @@ async function plan(engine: Orchestrator, root: string, rawScript = script(), au
   if (!autoApprove) await engine.humanDecide(root, { type: 'approve_references' });
 }
 
-const review = { summary: '画面如稿', videoReviewed: true, framesReviewed: true, issues: [] };
+const review = {
+  summary: '画面如稿',
+  videoReviewed: true,
+  framesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '首段构图清晰稳定' },
+    { atSec: 3.5, visual: '尾段画面自然无崩解' },
+  ],
+  issues: [],
+};
+const okRefReview = {
+  summary: '定妆图复查通过',
+  anchorsReviewed: true,
+  voicesReviewed: true,
+  observations: [{ targetId: 'portrait', mediaChecked: 'assets/anchors/portrait.png', finding: '造型符合设定' }],
+  issues: [],
+};
+const okPostReview = {
+  summary: '后处理清晰无伪影',
+  videoReviewed: true,
+  framesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '首段无糊边' },
+    { atSec: 3.5, visual: '尾段流畅自然' },
+  ],
+  issues: [],
+};
+const okAudioReview = {
+  summary: '音频与字幕对齐无异常',
+  audioReviewed: true,
+  subtitlesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [{ atSec: 0.5, audio: '音轨电平正常', subtitle: '字幕对齐' }],
+  issues: [],
+};
+const okMasterReview = {
+  summary: '成片音画同步、字幕无遮挡、无闪白截断',
+  videoReviewed: true,
+  framesReviewed: true,
+  audioReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '开场画面正常' },
+    { atSec: 7.5, visual: '片尾自然收束' },
+  ],
+  issues: [],
+};
 async function videoToReview(engine: Orchestrator, root: string) {
   await ticket(engine, root, 'video_prompt', { prompt: '树影在静谧庭院中缓缓移动。' });
   for (const worker of ['video_submit', 'video_poll', 'media_qa'] as const) await engine.runWorkers(root, worker);
@@ -262,6 +315,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     expect(shotFiles).toEqual([{ label: '待审镜头 chart', localPath: 'assets/shots/history/shot-chart-1.mp4' }]);
     await engine.humanDecide(root, { type: 'approve_shot', shotId: 'chart', in: 0, out: 4 });
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+    if ((await engine.next(root)).ticket?.role === 'audio_review') await ticket(engine, root, 'audio_review', okAudioReview);
     put(root, 'composition/master.html', '<html></html>');
     const masterTicket = await engine.next(root);
     expect(masterTicket.ticket?.role).toBe('master_composition');
@@ -283,6 +337,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     });
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
+    await ticket(engine, root, 'master_review', okMasterReview);
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'release_checkpoint' });
     const releaseStatus = await engine.status(root);
     expect(releaseStatus.master).toBe('exports/master.mp4');
@@ -291,7 +346,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
       .rejects.toMatchObject({ code: 'APPROVAL_STALE' });
     expect(await engine.humanDecide(root, { type: 'release' }, releaseStatus.serial))
       .toMatchObject({ code: 'RELEASED', output: 'exports/master.mp4' });
-    expect(calls.filter(call => call.path === '/v1/files/upload')).toHaveLength(1);
+    expect(calls.filter(call => call.path === '/v1/files/upload').length).toBeGreaterThanOrEqual(2);
     expect(commands.filter(call => call.name === 'mock-hyperframes')).toHaveLength(2);
   });
 
@@ -314,16 +369,20 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['first'] });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await ticket(engine, root, 'post_review', okPostReview);
     expect(commands.filter(entry => entry.name === 'mock-interpolate')).toHaveLength(1);
     expect(await engine.next(root)).toMatchObject({ operation: 'tts' });
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+    if ((await engine.next(root)).ticket?.role === 'audio_review') await ticket(engine, root, 'audio_review', okAudioReview);
     put(root, 'composition/master.html', '<html></html>');
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
+    await ticket(engine, root, 'master_review', okMasterReview);
     expect((await engine.status(root)).stage).toBe('release_checkpoint');
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2, allowStacking: true });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
+    await ticket(engine, root, 'master_review', okMasterReview);
     const status = await engine.status(root);
     expect(status.output).toBe('exports/master.x2.mp4');
     expect(status.reviewFiles).toEqual([{ label: '待发布成片', localPath: 'exports/master.x2.mp4' }]);
@@ -645,6 +704,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     });
     expect((await engine.next(root)).ticket?.context).toMatchObject({ kind: 'image', outputs: ['portrait'] });
     await ticket(engine, root, 'host_media', { assets: [{ id: 'portrait', localPath: put(root, 'imports/portrait.png', 'mock image') }] });
+    await ticket(engine, root, 'references_review', okRefReview);
     await ticket(engine, root, 'video_prompt', { prompt: '浅灰外套的演员站在庭院中，树影缓慢移动' });
     const video = await engine.runWorkers(root, 'video_submit');
     expect(video.ticket?.context).toMatchObject({ kind: 'video', outputs: ['first'], claimed: false });
@@ -699,6 +759,7 @@ describe('workflow integration with injected MiniMax and tool mocks', () => {
     await ticket(engine, root, 'host_media', { assets: [{ id: 'bgm', localPath: put(root, 'imports/bgm.wav', 'mock music') }] });
     const subtitle = put(root, 'imports/transcript.json', JSON.stringify({ segments: [{ start_sec: 0, end_sec: 1, text: '树影' }] }));
     await ticket(engine, root, 'host_media', { assets: [{ id: 'subtitles', localPath: subtitle }] });
+    await ticket(engine, root, 'audio_review', okAudioReview);
     expect((await engine.next(root)).ticket?.role).toBe('master_composition');
     expect(calls).toEqual([]);
   });

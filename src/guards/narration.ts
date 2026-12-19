@@ -79,6 +79,14 @@ export function stripSpeechMarkers(text: string): string {
   return text.replace(PAUSE_MARKER, '').replace(TONE_TAG, '');
 }
 
+/** Effective spoken units (1 per CJK character + 1.5 per Latin/numeric word, ignoring punctuation). */
+export function speechUnits(text: string): number {
+  const clean = stripSpeechMarkers(text);
+  const cjk = (clean.match(/[\u3400-\u9fff\uf900-\ufaff]/gu) ?? []).length;
+  const words = (clean.replace(/[\u3400-\u9fff\uf900-\ufaff]/gu, ' ').match(/[A-Za-z0-9]+/gu) ?? []).length;
+  return cjk + words * 1.5;
+}
+
 /** Billing characters (platform pricing): each CJK ideograph counts as 2, everything else as 1. */
 export function speechBillingChars(text: string): number {
   let total = 0;

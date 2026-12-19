@@ -22,7 +22,7 @@
 | 视频 | MiniMax-H3、H3-Highspeed、H3-Lite；H3-Max、Max-Turbo、MG、NC、RH；旧款 Hailuo-2.3、Hailuo-2.3-Fast、Hailuo-02 | 定稿优先工单要求的 H3，草稿按批准的质量与成本用 Highspeed/Lite。H3 Max 可通过官方宿主插件使用。平台部分扩展款标注第三方供给方，当前项目默认使用 MiniMax 官方宿主和官方通道。H3-RH 发布页按 H3 480P 请求，不拼接模型 ID。 |
 | 视频再生与提示增强 | H3 Regeneration、H3 Context-IR | 再生针对符合条件的 H3 768P 源，按需生成 2K。Context-IR 独立计费。只有工单要求且实际工具支持时启用。 |
 | 图像 | MiniMax-H3-Image、H3-Image-Highspeed、H3-Image-Context-IR；旧款 image-01、image-01-live | 定妆、首尾帧和参考图默认使用 H3 Image。确认真实工具支持所需参考图数量与尺寸。 |
-| 配音与音色 | speech-2.8-hd、speech-2.8-turbo，旧款 speech-2.6-hd、speech-2.6-turbo、speech-02-hd、speech-02-turbo；另有音色设计和快速克隆 | 优先保留导演已经确认的 MiniMax 音色和工单指定版本；中文项目显式指定中文音色（mmx 默认英文旁白）。Turbo 试读、HD 定稿，换模型后重算字幕与卡点。短旁白用同步能力，长稿视工具支持选择异步。音色设计或克隆另行确认，并使用有权处理的声音素材。 |
+| 配音与音色 | speech-2.8-hd、speech-2.8-turbo，旧款 speech-2.6-hd、speech-2.6-turbo、speech-02-hd、speech-02-turbo；官方音色管理 `/v1/get_voice`、快速声音复刻 `/v1/voice_clone`、音色设计 `/v1/voice_design` | 优先复用已有音色（`/v1/get_voice` 查 `system` / `voice_cloning` / `voice_generation`）；用户提供 10s–5min 干声参考时走官方 `/v1/files/upload` (`purpose="voice_clone"`) → `/v1/voice_clone`；需新造角色声线时走 `/v1/voice_design`。中文项目显式指定中文音色（mmx 默认英文旁白）。Turbo 试读、HD 定稿，换模型后重算字幕与卡点。严禁未经用户明确同意使用本机 RVC/变声器或伪造 `voiceId`。 |
 | 转写与视觉工具 | Speech-to-Text（ASR）、API-vlm、服务端 web_search | ASR 负责真实对白和时间戳，优先宿主 MiniMax 转写或已有 MiniMax TTS 时间戳。视觉理解优先用宿主 MiniMax 模型；公开资料检索优先使用 MiniMax Code 当前提供的检索能力。 |
 | 音乐 | MiniMax-Music3 官方开源权重；平台曾提供 Music 3.0 | 先检查宿主当前是否有官方音乐工具。官方文档注明中国大陆平台音乐模型自 2026-08-20 起不再向新用户开放、免费接口停服，旧模型名无需自动验证或试调用。宿主缺项时，优先已配置的本机 `MiniMaxAI/MiniMax-Music3` 或用户已有素材；ComfyUI 在这条路线上负责运行 MiniMax 权重。 |
 
@@ -39,8 +39,10 @@
 
 ## 语音与字幕约束
 
+- 音色管理与官方复刻优先级：① `POST /v1/get_voice` 复用已有音色（`system` / `voice_cloning` / `voice_generation`）；② 用户有 10s–5min 干声参考音频时，先 `POST /v1/files/upload`（`purpose="voice_clone"`）再 `POST /v1/voice_clone`（可选 `clone_prompt` 增强、支持 `text`+`model` 试听；若未实际在 TTS 中使用将在 7 天后自动过期）；③ 无参考音频需造新声线时用 `POST /v1/voice_design`。**严禁未经用户明确同意使用本机 RVC / Applio 等声线转换工具，或为绕过重做伪造 `voice_id`**。
 - 中文项目必须显式指定中文 voice ID（mmx 默认 `English_expressive_narrator` 是英文）；`speech-2.8-turbo` 试读、`speech-2.8-hd` 定稿，换模型必须用新音频重算字幕和卡点。
 - 显示稿与送读稿分离：屏幕字幕用 `text`，送读稿用 `speech_text`（中文读法、停顿、行内纠音、语气标签）。`<#x#>` 只能放在两段可发音文字之间，0.01–99.99 秒、最多两位小数、不叠加；`fluent`/`whisper` 仅 2.6。
+- 语速与防截断硬门禁：全片所有引擎（含 `hyperframes_code` 与 `h3_video`）的剧本审核拦截 > 6.5 字/秒（单镜与单拍均测）；TTS 配音阶段引擎拦截 `speed > 1.35`、实测语速 > 6.5 字/秒、音频溢出镜头时长 > 0.35s；超长必须精简台词或调镜头时长。
 - 字幕配置 `subtitleEnable`/`subtitleType` 生效：`word` 用于逐词动效，`sentence` 用于整句字幕；回传 `subtitlesPath` 为 JSON。时间缺失先定位问题段，必要时用 ASR 或退回句级，不能平分整句时长冒充逐词时间。
 - 计费字符：汉字 2、其他 1，以响应 `usage_characters` 为准；中国大陆按量价参考：Turbo ¥2/万、HD ¥3.5/万，音色设计/复刻 ¥9.9/音色，ASR ¥2.5/小时。
 - H3 原生开口镜头先审原声；只给画外音单独生成 TTS，避免重复念词。

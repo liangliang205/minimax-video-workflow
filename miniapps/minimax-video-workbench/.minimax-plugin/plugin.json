@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "name": "minimax-video-workbench",
-  "displayName": "MiniReel",
+  "displayName": "幕序 · Actria",
   "version": "0.2.4",
   "description": "在本机查看并推进 MiniMax 视频工作流项目：帮助说明、制作进度、导演稿审阅与只读剧本版本历史、分阶段素材、环境核查结果、审核与发布。项目绑定按工作区隔离。",
   "author": "minimax_video_workflow",
-  "icon": "minireel-icon.png",
+  "icon": "actria-icon.png",
   "category": "Studio",
   "exampleQueries": [
-    "打开 MiniReel 视频制作工作台",
+    "打开视频制作工作台",
     "查看当前视频项目的进度和预算"
   ],
   "apps": [],

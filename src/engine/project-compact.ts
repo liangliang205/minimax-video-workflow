@@ -214,10 +214,15 @@ function collectProtectedPaths(root: string, state: WorkflowState | null, level:
   return keep;
 }
 
-function inferShotIdFromHistoryRel(rel: string): string {
+function inferShotIdFromHistoryRel(rel: string, assetMeta?: Record<string, unknown>): string {
+  if (typeof assetMeta?.shotId === 'string' && assetMeta.shotId.trim()) return assetMeta.shotId.trim();
   const base = rel.split('/').pop() ?? rel;
-  const match = /^(?:shot-)?([a-zA-Z0-9_]+?)(?:-\d+|_r\d+|\.mp4$)/i.exec(base);
-  return match?.[1] ?? base;
+  // Parse attempt number from the right so hyphenated shot IDs (e.g. shot-scene-01-2.mp4, shot-hero-close-1.mp4) group accurately.
+  const shotMatch = /^shot-(.+)-(\d+)(?:-[a-z0-9]+)?\.mp4$/i.exec(base);
+  if (shotMatch?.[1]) return shotMatch[1];
+  const revMatch = /^(.+?)(?:_r\d+|-\d+)\.mp4$/i.exec(base);
+  if (revMatch?.[1]) return revMatch[1];
+  return base;
 }
 
 function buildCompactionPlan(
@@ -307,18 +312,8 @@ function buildCompactionPlan(
     }
   }
 
-  // 1c. Exact duplicate between exports/master.mp4 and exports/history/master-*.mp4 (hard-link so both stay valid)
-  const masterFile = byRel.get('exports/master.mp4');
-  if (masterFile) {
-    for (const f of allFiles) {
-      if (!f.rel.startsWith('exports/history/') || !f.rel.endsWith('.mp4')) continue;
-      if (f.bytes !== masterFile.bytes) continue;
-      if (fileSha(f) === fileSha(masterFile)) {
-        // Dedupe the history copy onto exports/master.mp4 (or vice versa) so zero extra disk bytes remain.
-        addDedupe(f, masterFile, 'duplicate_copies');
-      }
-    }
-  }
+  // 1c. Never hard-link mutable pointer files (exports/master.mp4) against immutable history archives (exports/history/*.mp4),
+  // so subsequent re-renders can never mutate archived history via a shared inode.
 
   // 1d. For L1 only: hard-link duplicate staging files under composition/assets/ that match assets/
   if (level === 'l1') {
@@ -356,7 +351,9 @@ function buildCompactionPlan(
   for (const f of allFiles) {
     if (!f.rel.startsWith('assets/shots/history/')) continue;
     if (protectedPaths.has(f.rel)) continue;
-    const shotKey = inferShotIdFromHistoryRel(f.rel);
+    const assetId = assetByPath.get(f.rel);
+    const assetMeta = assetId ? manifest.assets[assetId]?.metadata : undefined;
+    const shotKey = inferShotIdFromHistoryRel(f.rel, assetMeta);
     const list = shotHistoryGroups.get(shotKey) ?? [];
     list.push(f);
     shotHistoryGroups.set(shotKey, list);
@@ -483,7 +480,9 @@ function removeEmptyParentDirs(root: string, parents: Iterable<string>) {
 }
 
 function replaceWithHardLink(dupAbs: string, canonAbs: string): boolean {
-  const tmpAbs = dupAbs + '.dedup-' + process.pid + '.tmp';
+  const suffix = process.pid + '-' + Date.now();
+  const tmpAbs = dupAbs + '.dedup-' + suffix + '.tmp';
+  const bakAbs = dupAbs + '.dedup-' + suffix + '.bak';
   try {
     rmSync(tmpAbs, { force: true });
     linkSync(canonAbs, tmpAbs);
@@ -491,10 +490,17 @@ function replaceWithHardLink(dupAbs: string, canonAbs: string): boolean {
       renameSync(tmpAbs, dupAbs);
       return true;
     } catch {
-      // Windows NTFS sometimes rejects rename over existing file; remove then rename.
-      rmSync(dupAbs, { force: true });
-      renameSync(tmpAbs, dupAbs);
-      return true;
+      // Windows NTFS can reject rename over an existing file; move original to backup first so any failure rolls back safely.
+      renameSync(dupAbs, bakAbs);
+      try {
+        renameSync(tmpAbs, dupAbs);
+        rmSync(bakAbs, { force: true });
+        return true;
+      } catch {
+        try { renameSync(bakAbs, dupAbs); } catch { /* best-effort rollback */ }
+        rmSync(tmpAbs, { force: true });
+        return false;
+      }
     }
   } catch {
     rmSync(tmpAbs, { force: true });

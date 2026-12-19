@@ -4,6 +4,60 @@ import type { ArtifactRecord, InterpolationTarget, ShotRuntime, Stage, WorkflowS
 
 export const startShot = (shot: Shot): Stage => shot.engine === 'h3_video' ? 'video_prompt' : 'code_video_author';
 
+/** Foreground shot index: points to the active lookahead code shot when present, else the sequential frontier. */
+export function activeShotIndex(state: WorkflowState, script?: Script): number {
+  if (state.lookaheadShotId && script) {
+    const idx = script.shots.findIndex(shot => shot.shot_id === state.lookaheadShotId);
+    if (idx >= 0) return idx;
+  }
+  return state.index;
+}
+
+/** Foreground shot currently being authored, rendered, QA'd or reviewed. */
+export function activeShot(state: WorkflowState, script?: Script): Shot | undefined {
+  if (!script) return undefined;
+  return script.shots[activeShotIndex(state, script)];
+}
+
+/** Whether a subsequent code shot has no unresolved dependencies and can be produced ahead of a generating AI shot. */
+export function isCodeShotEligibleForLookahead(state: WorkflowState, shot: Shot, shotIndex: number): boolean {
+  if (shotIndex <= state.index) return false;
+  if (shot.engine !== 'hyperframes_code') return false;
+  const runtime = state.shots[shot.shot_id];
+  if (runtime?.lookaheadCompleted || runtime?.resumeReady || runtime?.range) return false;
+  if (shot.continuity.mode === 'tail_frame') {
+    const from = shot.continuity.from_shot_id;
+    if (!from || !state.shots[from]?.tail) return false;
+  } else if (shot.continuity.mode === 'video_extend') {
+    const from = shot.continuity.from_shot_id;
+    const prior = from ? state.shots[from] : undefined;
+    if (!prior?.file || !prior.range) return false;
+  }
+  return true;
+}
+
+/** All upcoming code shots eligible for lookahead production in script order. */
+export function eligibleLookaheadCodeShots(state: WorkflowState, script?: Script): Shot[] {
+  if (!script) return [];
+  return script.shots.filter((shot, idx) => isCodeShotEligibleForLookahead(state, shot, idx));
+}
+
+/** Next upcoming code shot eligible for lookahead production while the frontier AI shot is generating. */
+export function findNextLookaheadCodeShot(state: WorkflowState, script?: Script): Shot | undefined {
+  return eligibleLookaheadCodeShots(state, script)[0];
+}
+
+/** Return foreground execution to the frontier AI video shot that was running in the background. */
+export function resumeFromBackgroundVideo(state: WorkflowState) {
+  const bg = state.backgroundVideo;
+  delete state.lookaheadShotId;
+  delete state.backgroundVideo;
+  if (!bg) return;
+  if (bg.readyForQa) state.stage = 'media_qa';
+  else if (bg.failedStatus) state.stage = 'video_prompt';
+  else state.stage = bg.returnStage;
+}
+
 export function runtimeFor(state: WorkflowState, id: string): ShotRuntime {
   if (!Object.hasOwn(state.shots, id)) Object.defineProperty(state.shots, id, {
     value: { attempt: 1 }, enumerable: true, writable: true, configurable: true,
@@ -62,20 +116,41 @@ export function postShotStage(state: WorkflowState): Stage {
 }
 
 export function advance(state: WorkflowState, script: Script) {
+  if (state.lookaheadShotId) {
+    delete state.lookaheadShotId;
+    if (state.backgroundVideo) {
+      if (state.backgroundVideo.readyForQa || state.backgroundVideo.failedStatus) {
+        resumeFromBackgroundVideo(state);
+        return;
+      }
+      const nextCode = findNextLookaheadCodeShot(state, script);
+      if (nextCode) {
+        state.lookaheadShotId = nextCode.shot_id;
+        state.stage = 'code_video_author';
+        return;
+      }
+      resumeFromBackgroundVideo(state);
+      return;
+    }
+    const frontier = script.shots[state.index];
+    state.stage = frontier ? startShot(frontier) : postShotStage(state);
+    return;
+  }
   let next: Shot | undefined;
   for (;;) {
     next = script.shots[++state.index];
     if (!next) break;
     const runtime = state.shots[next.shot_id];
     if (runtime?.resumeReady) { delete runtime.resumeReady; continue; }
+    if (runtime?.lookaheadCompleted) { delete runtime.lookaheadCompleted; continue; }
     break;
   }
   state.stage = next ? startShot(next) : postShotStage(state);
 }
 
-/** Adopt an approved [in, out] range for the current shot and move to tail extraction or the next shot. */
+/** Adopt an approved [in, out] range for the current foreground shot and move to tail extraction or the next shot. */
 export function adoptShot(state: WorkflowState, script: Script, range: { in: number; out: number }, autoReason?: string) {
-  const shot = script.shots[state.index];
+  const shot = activeShot(state, script);
   if (!shot) throw new WorkflowError('STAGE_MISMATCH', 'No active shot');
   const runtime = runtimeFor(state, shot.shot_id);
   if (!runtime.probe) throw new WorkflowError('REVIEW_INCOMPLETE', 'Shot media has not passed technical QA');
@@ -84,13 +159,15 @@ export function adoptShot(state: WorkflowState, script: Script, range: { in: num
   }
   runtime.range = { in: range.in, out: range.out };
   if (autoReason) runtime.autoApproved = { reason: autoReason, at: new Date().toISOString() };
-  if (script.shots.slice(state.index + 1).some(next => next.continuity.mode === 'tail_frame' &&
+  if (state.lookaheadShotId && shot.shot_id === state.lookaheadShotId) runtime.lookaheadCompleted = true;
+  if (script.shots.some(next => next.shot_id !== shot.shot_id && next.continuity.mode === 'tail_frame' &&
       next.continuity.from_shot_id === shot.shot_id)) state.stage = 'tail';
   else advance(state, script);
 }
 
 export function approveShot(state: WorkflowState, script: Script, range: { in: number; out: number }) {
-  const shot = script.shots[state.index];
+  const shot = activeShot(state, script);
+  if (!shot) throw new WorkflowError('STAGE_MISMATCH', 'No active shot');
   const runtime = runtimeFor(state, shot.shot_id);
   if (!runtime.review?.videoReviewed || !runtime.review.framesReviewed || !runtime.probe) {
     throw new WorkflowError('REVIEW_INCOMPLETE', 'Both video and frames need review');
@@ -98,15 +175,28 @@ export function approveShot(state: WorkflowState, script: Script, range: { in: n
   adoptShot(state, script, range);
 }
 
+/** Advance from references_checkpoint to the first incomplete shot (skipping preserved resumeReady shots) or post-shot stage. */
+export function resumeFromReferences(state: WorkflowState, script: Script) {
+  let idx = Math.max(0, state.index);
+  while (idx < script.shots.length) {
+    const runtime = state.shots[script.shots[idx]!.shot_id];
+    if (runtime?.resumeReady) { delete runtime.resumeReady; idx++; continue; }
+    if (runtime?.lookaheadCompleted) { delete runtime.lookaheadCompleted; idx++; continue; }
+    break;
+  }
+  state.index = idx;
+  state.stage = idx < script.shots.length ? startShot(script.shots[idx]!) : postShotStage(state);
+}
+
 /** Resolve automatic confirmations after a script change, worker, or decision. Explicit final release is never automatic. */
 export function autoAdvance(state: WorkflowState, script?: Script) {
   if (!script) return;
   if (state.autoApprove) {
     if (state.stage === 'script_checkpoint' && !state.pendingRestoreConfirmation) state.stage = 'references_author';
-    else if (state.stage === 'references_checkpoint') state.stage = startShot(script.shots[0]);
+    else if (state.stage === 'references_checkpoint') resumeFromReferences(state, script);
   }
   if (state.stage === 'human_checkpoint') {
-    const shot = script.shots[state.index];
+    const shot = activeShot(state, script);
     const candidate = shot && runtimeFor(state, shot.shot_id);
     if (!shot || !candidate?.review?.videoReviewed || !candidate.review.framesReviewed || !candidate.probe) return;
     const hasSevere = candidate.review.issues.some(issue => issue.severity === 'severe');
@@ -121,7 +211,7 @@ export function autoAdvance(state: WorkflowState, script?: Script) {
     }
   }
   if (state.stage === 'style_checkpoint' && state.reviewPolicy?.codeVideo === 'full_auto') {
-    const shot = script.shots[state.index];
+    const shot = activeShot(state, script);
     const candidate = shot && runtimeFor(state, shot.shot_id);
     if (shot?.engine === 'hyperframes_code' && candidate?.probe && candidate.plannedRange) {
       adoptShot(state, script, candidate.plannedRange, 'full_auto');

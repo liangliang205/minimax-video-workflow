@@ -193,10 +193,65 @@ async function authorCode(engine: Orchestrator, root: string, shotId: string, ht
   expect(next.ticket?.role).toBe('code_video_author');
   await engine.submit(root, next.ticket!.ticketId, { entryHtml: 'shots/' + shotId + '/code/index.html' });
 }
+const review = {
+  summary: '画面如稿',
+  videoReviewed: true,
+  framesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '首段画面清晰' },
+    { atSec: 3.5, visual: '尾段画面完整无崩解' },
+  ],
+  issues: [],
+};
+const okPostReview = {
+  summary: '后处理画面清晰无伪影',
+  videoReviewed: true,
+  framesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '首段无涂抹或果冻效应' },
+    { atSec: 3.5, visual: '尾段锐利平滑' },
+  ],
+  issues: [],
+};
+const okAudioReview = {
+  summary: '音频与字幕复查通过',
+  audioReviewed: true,
+  subtitlesReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [{ atSec: 0.5, audio: '音轨电平正常' }],
+  issues: [],
+};
+const okMasterReview = {
+  summary: '最终成片音画同步无异常',
+  videoReviewed: true,
+  framesReviewed: true,
+  audioReviewed: true,
+  inspectionMethod: 'm4_video_native' as const,
+  observedTimeline: [
+    { atSec: 0.5, visual: '开场清晰正常' },
+    { atSec: 3.5, visual: '尾段平滑收束' },
+  ],
+  issues: [],
+};
+async function passPostReview(engine: Orchestrator, root: string) {
+  const next = await engine.next(root);
+  if (next.ticket?.role === 'post_review') return engine.submit(root, next.ticket.ticketId, okPostReview);
+  return next;
+}
+async function passMasterReview(engine: Orchestrator, root: string) {
+  const next = await engine.next(root);
+  if (next.ticket?.role === 'master_review') return engine.submit(root, next.ticket.ticketId, okMasterReview);
+  return next;
+}
 async function renderCodeShot(engine: Orchestrator, root: string, shotId: string, html?: string) {
   await authorCode(engine, root, shotId, html);
   await engine.runWorkers(root, 'code_render');
-  await engine.runWorkers(root, 'media_qa');
+  const qa = await engine.runWorkers(root, 'media_qa');
+  if (qa.ticket?.role === 'shot_review') {
+    return engine.submit(root, qa.ticket.ticketId, review);
+  }
   return engine.next(root);
 }
 async function videoToReview(engine: Orchestrator, root: string) {
@@ -205,11 +260,12 @@ async function videoToReview(engine: Orchestrator, root: string) {
 }
 async function finishAudioAndMaster(engine: Orchestrator, root: string) {
   for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+  if ((await engine.next(root)).ticket?.role === 'audio_review') await ticket(engine, root, 'audio_review', okAudioReview);
   put(root, 'composition/master.html', '<html><body>master</body></html>');
   await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
   await engine.runWorkers(root, 'master_render');
+  await passMasterReview(engine, root);
 }
-const review = { summary: '画面如稿', videoReviewed: true, framesReviewed: true, issues: [] };
 const ledger = (root: string) => readJson<Record<string, any>>(join(root, 'ledger/state.json'));
 
 describe('review policy, frame interpolation and invalidation regressions', () => {
@@ -288,6 +344,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.submit(root, next.ticket!.ticketId, { entryHtml: 'shots/c1/code/index.html' });
     await engine.runWorkers(root, 'code_render');
     await engine.runWorkers(root, 'media_qa');
+    await ticket(engine, root, 'shot_review', review);
     expect(await engine.next(root)).toMatchObject({ code: 'BLOCKED_BY_HUMAN_CHECKPOINT', stage: 'style_checkpoint' });
     await engine.humanDecide(root, { type: 'approve_style' });
     expect(await engine.next(root)).toMatchObject({ code: 'WORKER_REQUIRED', operation: 'tts' });
@@ -336,6 +393,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     for (const op of ['vsr', 'upscale_shot', 'interpolate'] as const) {
       expect(await engine.next(root)).toMatchObject({ operation: op });
       await engine.runWorkers(root, op);
+      await passPostReview(engine, root);
     }
     const state = ledger(root);
     expect(state.shotUpscales.a1.completed.sourcePath).toBe(state.shots.a1.vsr);
@@ -396,11 +454,13 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     const request = { type: 'request_interpolate', master: true, multiplier: 2 };
     await engine.humanDecide(root, request);
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     writeFileSync(join(root, 'exports/master.mp4'), 'changed source');
     await expect(engine.humanDecide(root, { type: 'release' })).rejects.toMatchObject({ code: 'INTERPOLATION_STALE' });
     await engine.humanDecide(root, request);
     expect((await engine.status(root)).stage).toBe('interpolate_master');
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.interpolate).toBe(2);
   });
 
@@ -422,7 +482,8 @@ describe('review policy, frame interpolation and invalidation regressions', () =
       engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2 }),
     ]);
     expect(counters.interpolate).toBe(1);
-    expect(afterWork.stage).toBe('release_checkpoint');
+    expect(afterWork.ticket?.role).toBe('master_review');
+    await passMasterReview(engine, root);
     const status2 = await engine.status(root);
     expect(status2.output).toBe('exports/master.x2.mp4');
     expect((await engine.media.probe(join(root, 'exports/master.x2.mp4'))).fps).toBeCloseTo(48, 2);
@@ -439,12 +500,14 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 4 });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.interpolate).toBe(2);
     expect((await engine.media.probe(join(root, 'exports/master.x4.mp4'))).fps).toBeCloseTo(96, 2);
     const x4History = (await engine.status(root)).interpolation!.master!.completed!.outputPath!;
     expect(x4History).not.toBe(firstHistory);
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2 });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.interpolate).toBe(2); // ×2 reused from history without executing the adapter again
     const reused = await engine.status(root);
     expect(reused.output).toBe('exports/master.x2.mp4');
@@ -464,8 +527,10 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['a', 'b'], multiplier: 2, shotMultipliers: { b: 4 } });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(await engine.next(root)).toMatchObject({ operation: 'tts' });
     expect(counters.interpolate).toBe(2);
     let status = await engine.status(root);
@@ -482,6 +547,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['a'], multiplier: 4 });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(counters.interpolate).toBe(3);
     status = await engine.status(root);
     expect(status.interpolation!.shots.a.completed!.multiplier).toBe(4);
@@ -497,6 +563,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 3, allowStacking: true });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     status = await engine.status(root);
     expect(status.output).toBe('exports/master.x3.mp4');
     const master = status.interpolation!.master!.completed!;
@@ -512,7 +579,10 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await start(engine, root, makeScript([codeShot('c1')]), { codeVideo: 'full_auto' });
     expect(await renderCodeShot(engine, root, 'c1')).toMatchObject({ operation: 'tts' });
     await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['c1'], multiplier: 2 });
-    for (let i = 0; i < 3 && (await engine.next(root)).operation === 'interpolate'; i++) await engine.runWorkers(root, 'interpolate');
+    for (let i = 0; i < 3 && (await engine.next(root)).operation === 'interpolate'; i++) {
+      await engine.runWorkers(root, 'interpolate');
+      await passPostReview(engine, root);
+    }
     expect(counters.interpolate).toBe(1);
     let status = await engine.status(root);
     const oldInterpolated = ledger(root).shots.c1.interpolated!;
@@ -531,8 +601,10 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     expect(ledger(root).shots.c1.interpolated).toBeUndefined();
     expect(status.master).toBeUndefined();
     await engine.runWorkers(root, 'vsr');
+    await passPostReview(engine, root);
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(counters.vsr).toBe(1);
     expect(counters.interpolate).toBe(2);
     status = await engine.status(root);
@@ -543,10 +615,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     const lastInterpolate = commands.filter(entry => entry.name === 'mock-interpolate').at(-1)!;
     expect(lastInterpolate.argv[0].replace(/\\/g, '/')).toContain('assets/vsr/');
     // Rebuild audio/master composition, then request both upscale and master interpolation together.
-    for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
-    put(root, 'composition/master.html', '<html><body>master</body></html>');
-    await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
-    await engine.runWorkers(root, 'master_render');
+    await finishAudioAndMaster(engine, root);
     expect((await engine.status(root)).stage).toBe('release_checkpoint');
     await engine.humanDecide(root, { type: 'request_upscale', master: true, model: 'seedvr2' });
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2, allowStacking: true });
@@ -554,6 +623,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     await engine.runWorkers(root, 'upscale');
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.upscale).toBe(1);
     status = await engine.status(root);
     expect(status.stage).toBe('release_checkpoint');
@@ -582,15 +652,19 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     expect(status.output).toBeUndefined();
     expect(status.interpolation!.master!.previous?.some(item => item.outputPath === oldMasterInterp && item.stale)).toBe(true);
     await engine.runWorkers(root, 'vsr');
+    await passPostReview(engine, root);
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     for (const operation of ['tts', 'bgm', 'asr'] as const) await engine.runWorkers(root, operation);
+    if ((await engine.next(root)).ticket?.role === 'audio_review') await ticket(engine, root, 'audio_review', okAudioReview);
     await ticket(engine, root, 'master_composition', { entryHtml: 'composition/master.html' });
     await engine.runWorkers(root, 'master_render');
     expect(await engine.next(root)).toMatchObject({ operation: 'upscale' });
     await engine.runWorkers(root, 'upscale');
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate_master' });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     status = await engine.status(root);
     expect(counters.upscale).toBe(2);
     expect(status.upscale!.outputPath).not.toBe(oldUpscalePath);
@@ -618,6 +692,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     expect(status.interpolation!.shots.c1.completed).toMatchObject({ status: 'unverified', outputPath: 'assets/interpolate/legacy-x2.mp4' });
     expect(await engine.next(root)).toMatchObject({ operation: 'interpolate' });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(counters.interpolate).toBe(0); // verified media is reused, never automatically reprocessed
     status = await engine.status(root);
     expect(status.interpolation!.shots.c1.completed).toMatchObject({ status: 'completed', multiplier: 2, outputPath: 'assets/interpolate/legacy-x2.mp4' });
@@ -636,12 +711,14 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     expect(status.interpolation!.shots.c1.previous?.some(item => item.outputPath === 'assets/interpolate/corrupt-x2.mp4' && item.stale)).toBe(true);
     await engine.humanDecide(root, { type: 'request_interpolate', shotIds: ['c1'], multiplier: 2 });
     await engine.runWorkers(root, 'interpolate');
+    await passPostReview(engine, root);
     expect(counters.interpolate).toBe(1);
     expect((await engine.status(root)).interpolation!.shots.c1.completed!.status).toBe('completed');
     // Master recompute failure preserves the previous valid artifact and does not repeat the failed call.
     await finishAudioAndMaster(engine, root);
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 2, allowStacking: true });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.interpolate).toBe(2);
     const validPath = (await engine.status(root)).interpolation!.master!.completed!.outputPath!;
     const validSha = readFileSync(join(root, validPath));
@@ -660,6 +737,7 @@ describe('review policy, frame interpolation and invalidation regressions', () =
     expect(counters.interpolate).toBe(3);
     await engine.humanDecide(root, { type: 'request_interpolate', master: true, multiplier: 4, allowStacking: true });
     await engine.runWorkers(root, 'interpolate_master');
+    await passMasterReview(engine, root);
     expect(counters.interpolate).toBe(4);
     status = await engine.status(root);
     expect(status.interpolation!.master!.completed!.multiplier).toBe(4);

@@ -25,19 +25,21 @@ import { ProjectStore } from './project-store.js';
 import { fileSha256 } from '../minimax/http-client.js';
 import {
   decisionSchema, humanStages, submitSchemas, workerSet,
-  type UpscaleRecord, type ArtifactRecord, type Decision, type InterpolationTarget, type Stage, type TicketStage, type WorkerStage, type WorkflowState, type ShotRuntime,
+  type CloudUsageState, type UpscaleRecord, type ArtifactRecord, type Decision, type InterpolationTarget, type Stage, type TicketStage, type WorkerStage, type WorkflowState, type ShotRuntime,
 } from './workflow-state.js';
 import {
-  adoptShot, advance, approveShot, autoAdvance, invalidateMasterDerived, invalidateShotDerived, pendingMasterInterpolation,
-  pendingShotInterpolationIds, pendingUpscale, postShotStage, pushPrevious, runtimeFor, shotInterpolationSatisfied, startShot, styleKey,
+  activeShot, activeShotIndex, adoptShot, advance, approveShot, autoAdvance, findNextLookaheadCodeShot,
+  invalidateMasterDerived, invalidateShotDerived, pendingMasterInterpolation, pendingShotInterpolationIds,
+  pendingUpscale, postShotStage, pushPrevious, resumeFromBackgroundVideo, resumeFromReferences, runtimeFor, shotInterpolationSatisfied,
+  startShot, styleKey,
 } from './stage-flow.js';
 import {
-  generateImage, pollVideo, prepareReview, recordCodeFailure, regenerateVideo, renderCode, renderResolution, shotAssetId, shotResolution, shotVideoModel, shotVideoRatio, submitVideo, videoPromptFrames, type WorkerContext,
+  enterReferencesReview, generateImage, pollVideo, prepareReview, recordCodeFailure, regenerateVideo, renderCode, renderResolution, shotAssetId, shotResolution, shotVideoModel, shotVideoRatio, submitVideo, videoPromptFrames, type WorkerContext,
 } from './video-workers.js';
 import { alignSubtitles, buildDialogue, buildMusic } from './audio-workers.js';
-import { hostWork, importHostWork, musicGuide } from './host-work.js';
+import { hostWork, importBackgroundHostVideo, importHostWork, musicGuide } from './host-work.js';
 import {
-  diffScriptVersions, ensurePublishedRelease, getScriptVersion, latestReleaseSummary, listScriptVersions,
+  analyzeScriptDiff, diffScriptVersions, ensurePublishedRelease, getScriptVersion, latestReleaseSummary, listScriptVersions,
   readStateSafe, RELEASE_LOG, serializeReleaseRecords,
 } from './script-history.js';
 import { applyScriptRestore, buildRestorePreview, type RestoreApplyInput, type RestoreInput } from './script-restore.js';
@@ -140,24 +142,35 @@ const aims: Record<TicketStage, string> = {
   script_sync: '将导演意见回写剧本并递增版本。内容修改遵守 context.scriptGuide，保留未涉及的原意与已完成事实，单列改动理由；分镜修改遵守 context.storyboardGuide。',
   script_sync_from_md: '同步导演稿修改及批注，递增剧本版本。内容修改遵守 context.scriptGuide；分镜修改遵守 context.storyboardGuide。',
   references_author: '登记或生成定妆图，并绑定音色。全片旁白必须绑定同一 voice_id。图像遵守 context.imageGuide（六步规划、任务先于风格、可见光影材质、引号逐字或显式禁字、行列网格、参考图按 <Picture N> 三段式编辑与连戏锁）。',
+  references_review: '使用 M4 多模态能力前置复查全部定妆图与音色试音卡 MP4：核对角色/场景画风与禁物、性别/语种/失真/静音/截断等明显硬伤；提交逐项实看/实听证据 observations，发现严重硬伤标 severity: "severe" 直接退回修复，干净后再呈给人类导演终审。',
   video_prompt: '按照分镜验收条件编写 H3 提示词：按官方结构字段组织（英文描述，保留原语言对白、歌词和画内文字）；遵守 context.promptCraft（含 SCLCAM 视听方向与模式时间线衔接）；项目或剧本未指定分辨率时，同时选择该镜头的生成分辨率（见 context.allowedResolutions）。',
   code_video_author: '在指定目录编写独立 HyperFrames 镜头，遵守 context.hyperframesGuide、context.motionGuide 与 context.soundGuide（确定性 seek、中文字体与安全区、矢量连续与反 PPT 动效、声画卡点、组件库检索），并在提交前自检（check/snapshot，或在无 CLI 时说明并静态核对）。',
-  shot_review: '观看完整视频与关键帧，逐项核对验收条件。完整视频判断动作，静帧只看构图与姿势；H3 镜头片尾约 1.5 秒易崩解，检查并收紧剪接区间（仅 H3 镜头 context 含 tailMarginSec）。',
+  shot_review: '使用 M4 原生视频理解能力完整观看本镜 MP4 与关键帧，提交 inspectionMethod 与至少 2 条不同时间点的 observedTimeline 实看证据（覆盖开场/中段/尾段）。代码镜头重点排查白屏、黑边、文字重叠、布局溢出、缺字与动效卡死；H3 镜头重点排查崩脸、闪烁、动作违稿及尾段约 1.5s 崩解。禁止未看视频直接填 true。',
+  post_review: '使用 M4 原生视频理解能力对比原片与后处理增强片（VSR 去字幕 / 2K 超分 / 插帧）及关键帧，提交 inspectionMethod 与至少 2 条 observedTimeline 实看证据，拦截擦糊脸、超分崩脸、插帧果冻拖影等硬伤。',
+  audio_review: '使用 M4 多模态视频理解能力播放试听 MP4（含混音轨）并核对字幕 JSON，提交 observedTimeline 实听证据，拦截多音字/专有名词念错、跨镜音色突变、花栗鼠暴速/电音、BGM 盖人声及字幕错别字。',
   master_composition: '按核准的剪辑区间、音轨和字幕编写总剪辑，遵守 context.hyperframesGuide、context.motionGuide、context.masterGuide、context.musicGuide 与 context.soundGuide（时间线对齐、#root 实底防白闪、J/L-cut 与节拍同步、音频独立 id、分层避让混音与 SFX 克制卡点，响度由渲染后 FFmpeg 处理）。',
+  master_review: '使用 M4 原生视频理解能力从头到尾完整观看并试听最终成片 MP4 及关键帧，提交 inspectionMethod 与至少 2 条跨全片时间戳的 observedTimeline 实看实听证据，拦截转场闪白、单镜黑屏、字幕遮挡正文、声画错位、跨镜变声、BGM 盖人声与片尾截断，确认无硬伤后再交人类导演终审交付。',
 };
 
 function snapshot(state: WorkflowState, script?: Script, blocked = false) {
   const pre = /^(script|references|images)/.test(state.stage);
-  const audio = ['upscale_shot', 'vsr', 'interpolate', 'tts', 'bgm', 'asr'].includes(state.stage);
-  const master = ['master_composition', 'master_render', 'upscale', 'interpolate_master'].includes(state.stage);
-  const step = (title: string, stage: string, active: boolean, done: boolean, shotId?: string) => ({
-    title, stage, status: active ? blocked ? 'blocked' : 'in_progress' : done ? 'done' : 'pending',
+  const audio = ['upscale_shot', 'vsr', 'interpolate', 'post_review', 'tts', 'bgm', 'asr', 'audio_review'].includes(state.stage);
+  const master = ['master_composition', 'master_render', 'upscale', 'interpolate_master', 'master_review'].includes(state.stage);
+  const fgIndex = activeShotIndex(state, script);
+  const bgShotId = state.backgroundVideo?.shotId;
+  const step = (title: string, stage: string, active: boolean, done: boolean, shotId?: string, allowBlocked = true) => ({
+    title, stage, status: active ? (allowBlocked && blocked ? 'blocked' : 'in_progress') : done ? 'done' : 'pending',
     ...(shotId ? { shotId } : {}),
   });
   return [
     step('剧本', 'script', state.stage.startsWith('script'), !state.stage.startsWith('script')),
     step('定妆与音色', 'references', /^(references|images)/.test(state.stage), !pre),
-    ...(script?.shots ?? []).map((shot, index) => step('镜头 ' + shot.shot_id, 'shot', !pre && index === state.index, index < state.index, shot.shot_id)),
+    ...(script?.shots ?? []).map((shot, index) => {
+      const isFg = !pre && index === fgIndex;
+      const isBg = !pre && bgShotId === shot.shot_id && !isFg;
+      const isDone = !pre && (index < state.index || Boolean(state.shots[shot.shot_id]?.lookaheadCompleted));
+      return step('镜头 ' + shot.shot_id, 'shot', isFg || isBg, isDone, shot.shot_id, isFg);
+    }),
     step('音频与字幕', 'audio', audio, master || ['release_checkpoint', 'released'].includes(state.stage)),
     step('总剪辑', 'master', master, ['release_checkpoint', 'released'].includes(state.stage)),
     step('交付', 'release', state.stage === 'release_checkpoint', state.stage === 'released'),
@@ -170,7 +183,11 @@ function checkpointReviewFiles(state: WorkflowState, shotId?: string) {
     case 'script_checkpoint':
       return [directorScript];
     case 'references_checkpoint':
-      return [directorScript, ...Object.entries(state.anchors).map(([id, localPath]) => ({ label: '定妆参考 ' + id, localPath }))];
+      return [
+        directorScript,
+        ...Object.entries(state.anchors).map(([id, localPath]) => ({ label: '定妆参考 ' + id, localPath })),
+        ...Object.entries(state.voiceSamples ?? {}).map(([id, localPath]) => ({ label: '音色试听 ' + id, localPath })),
+      ];
     case 'human_checkpoint':
     case 'style_checkpoint':
     case 'code_qa_failed': {
@@ -191,8 +208,68 @@ function checkpointReviewFiles(state: WorkflowState, shotId?: string) {
 }
 
 function ticketId(state: WorkflowState, stage: string, edit?: string) {
-  const hash = sha256([state.serial, state.revision, state.index, stage, edit].join(':'));
+  const parts = [state.serial, state.revision, state.index, ...(state.lookaheadShotId ? [state.lookaheadShotId] : []), stage, edit];
+  const hash = sha256(parts.join(':'));
   return hash.slice(0, 8) + '-' + hash.slice(8, 12) + '-4' + hash.slice(13, 16) + '-8' + hash.slice(17, 20) + '-' + hash.slice(20, 32);
+}
+
+function describeBackgroundVideo(state: WorkflowState) {
+  const bg = state.backgroundVideo;
+  if (!bg) return null;
+  const runtime = state.shots[bg.shotId];
+  return {
+    shotId: bg.shotId,
+    kind: bg.kind,
+    status: bg.readyForQa ? 'ready_for_qa' : bg.failedStatus ? 'failed' : 'generating',
+    taskId: bg.taskId ?? runtime?.taskId ?? null,
+    tool: bg.tool ?? null,
+    startedAt: bg.startedAt,
+    lastPolledAt: bg.lastPolledAt ?? null,
+    ...(bg.kind === 'host' && !bg.readyForQa && bg.hostTicketId ? { submitTicketId: bg.hostTicketId } : {}),
+  };
+}
+
+function emptyCloudUsage(): CloudUsageState {
+  return { videoCalls: 0, videoSec: 0, videoByRes: {}, imageCalls: 0, imageCount: 0, speechCalls: 0, speechChars: 0, musicCalls: 0, asrCalls: 0 };
+}
+
+function recordCloudUsage(
+  state: WorkflowState,
+  event:
+    | { kind: 'video'; durationSec: number; resolution?: string }
+    | { kind: 'image'; count: number }
+    | { kind: 'speech'; chars: number }
+    | { kind: 'music' | 'asr' },
+) {
+  const usage = state.cloudUsage ?? (state.cloudUsage = emptyCloudUsage());
+  if (event.kind === 'video') {
+    const sec = Math.max(0, Math.round(event.durationSec || 0));
+    const res = event.resolution || 'unknown';
+    usage.videoCalls++;
+    usage.videoSec += sec;
+    const bucket = usage.videoByRes[res] ?? (usage.videoByRes[res] = { calls: 0, sec: 0 });
+    bucket.calls++;
+    bucket.sec += sec;
+  } else if (event.kind === 'image') {
+    const count = Math.max(1, Math.round(event.count || 1));
+    usage.imageCalls++;
+    usage.imageCount += count;
+  } else if (event.kind === 'speech') {
+    usage.speechCalls++;
+    usage.speechChars += Math.max(0, Math.round(event.chars || 0));
+  } else if (event.kind === 'music') {
+    usage.musicCalls++;
+  } else if (event.kind === 'asr') {
+    usage.asrCalls++;
+  }
+}
+
+/** Keep a previously claimed host video ticket bound to the resumed foreground ticketId after lookahead returns. */
+function syncResumedHostClaim(state: WorkflowState) {
+  if (state.hostClaim && !state.backgroundVideo && !state.lookaheadShotId &&
+      ['video_submit', 'video_regeneration'].includes(state.stage)) {
+    state.hostClaim = { ...state.hostClaim, ticketId: ticketId(state, 'host_media') };
+  }
 }
 
 function unknownJobs(store: ProjectStore) {
@@ -210,6 +287,32 @@ function existingFile(store: ProjectStore, path: string, prefix?: string) {
     throw new WorkflowError('INVALID_INPUT_FILE', path);
   }
   return file;
+}
+
+/** Atomically replace a mutable pointer file (e.g. exports/master.mp4) via a fresh inode so hard-linked history is never mutated. */
+function atomicCopyFile(srcAbs: string, dstAbs: string) {
+  mkdirSync(dirname(dstAbs), { recursive: true });
+  const suffix = process.pid + '-' + Date.now();
+  const tmpAbs = dstAbs + '.ptr-' + suffix + '.tmp';
+  const bakAbs = dstAbs + '.ptr-' + suffix + '.bak';
+  try {
+    copyFileSync(srcAbs, tmpAbs);
+    try {
+      renameSync(tmpAbs, dstAbs);
+    } catch {
+      const hadDst = existsSync(dstAbs);
+      if (hadDst) renameSync(dstAbs, bakAbs);
+      try {
+        renameSync(tmpAbs, dstAbs);
+        if (hadDst) rmSync(bakAbs, { force: true });
+      } catch (err) {
+        if (hadDst) { try { renameSync(bakAbs, dstAbs); } catch { /* best-effort rollback */ } }
+        throw err;
+      }
+    }
+  } finally {
+    rmSync(tmpAbs, { force: true });
+  }
 }
 
 /** Resolve a unique project-relative artifact path and manifest asset id without overwriting history. */
@@ -286,18 +389,57 @@ export class Orchestrator {
     });
   }
 
+  private summarizeUsage(store: ProjectStore, state: WorkflowState, script?: Script) {
+    const codeShots = script?.shots.filter(s => s.engine === 'hyperframes_code').length ?? 0;
+    if (state.cloudUsage) {
+      return { source: 'ledger' as const, ...state.cloudUsage, codeShots };
+    }
+    const derived = emptyCloudUsage();
+    const project = store.project();
+    for (const shot of script?.shots ?? []) {
+      if (shot.engine !== 'h3_video') continue;
+      const runtime = state.shots[shot.shot_id];
+      if (!runtime?.file && !runtime?.taskId) continue;
+      const sec = Math.max(0, Math.round(shot.timing.duration_sec));
+      const res = shotResolution(shot, runtime, project) ?? '768P';
+      derived.videoCalls++;
+      derived.videoSec += sec;
+      const bucket = derived.videoByRes[res] ?? (derived.videoByRes[res] = { calls: 0, sec: 0 });
+      bucket.calls++;
+      bucket.sec += sec;
+    }
+    const spent = totalSpent(store.root) + (state.hostEstimatedSpend ?? 0);
+    const videoCost = derived.videoSec * (this.config.minimax.video.estimatedCostPerSec || 1);
+    const imgUnit = this.config.minimax.image.estimatedCost || 1;
+    const anchorCount = Object.keys(state.anchors ?? {}).length;
+    if (spent > videoCost && anchorCount > 0 && imgUnit > 0) {
+      const inferredImages = Math.min(anchorCount, Math.round((spent - videoCost) / imgUnit));
+      if (inferredImages > 0) {
+        derived.imageCalls = inferredImages;
+        derived.imageCount = inferredImages;
+      }
+    }
+    return { source: 'derived' as const, ...derived, codeShots };
+  }
+
   private describe(store: ProjectStore, state: WorkflowState) {
     const script = store.script(state);
     const unknown = unknownJobs(store);
     const blocker = store.dirty(state).dirty ? 'HUMAN_DOC_EDIT_DETECTED' : unknown.length ? 'UNKNOWN_JOB_LOCKED' :
       humanStages.has(state.stage) ? 'BLOCKED_BY_HUMAN_CHECKPOINT' : undefined;
-    const shotId = script?.shots[state.index]?.shot_id;
+    const shotId = activeShot(state, script)?.shot_id;
+    const budgetCap = store.project().budgetCap ?? null;
+    const billingMode: 'quota' | 'budget' = this.config.generationMode === 'host' && budgetCap === null ? 'quota' : 'budget';
     return {
       stage: state.stage, revision: state.revision, serial: state.serial, active_shot_id: shotId,
+      lookaheadShotId: state.lookaheadShotId ?? null,
+      backgroundVideo: describeBackgroundVideo(state),
       reviewFiles: checkpointReviewFiles(state, shotId),
       stepsSnapshot: snapshot(state, script, Boolean(blocker)), blocker,
       unknownJobs: unknown.map(({ jobId, targetId, kind }) => ({ jobId, targetId, kind })),
-      estimatedCost: totalSpent(store.root) + (state.hostEstimatedSpend ?? 0), budgetCap: store.project().budgetCap ?? null,
+      estimatedCost: totalSpent(store.root) + (state.hostEstimatedSpend ?? 0), budgetCap,
+      billingMode,
+      usageSummary: this.summarizeUsage(store, state, script),
       generationMode: this.config.generationMode,
       assetCount: Object.keys(readManifest(store.root).assets).length,
       autoApprove: state.autoApprove, master: state.master, output: state.output, explicitRequests: state.explicitRequests,
@@ -315,10 +457,11 @@ export class Orchestrator {
 
   private ticket(store: ProjectStore, state: WorkflowState, stage: TicketStage, script?: Script,
     edit?: ReturnType<ProjectStore['dirty']>) {
-    const shot = script?.shots[state.index];
+    const shot = activeShot(state, script);
     const runtime = shot && state.shots[shot.shot_id];
     const project = store.project();
     const context: Record<string, unknown> = { scriptRevision: state.revision };
+    if (state.backgroundVideo) context.backgroundVideo = describeBackgroundVideo(state);
     if (stage.startsWith('script')) Object.assign(context, {
       project, brief: store.brief(state), script, feedback: state.feedback, storyboardGuide, musicGuide, scriptGuide,
       restore: state.pendingRestoreConfirmation ?? null,
@@ -342,6 +485,12 @@ export class Orchestrator {
         maxAreaPx: IMAGE_MAX_AREA_PX,
         aspectRatioRange: '1:3..3:1',
         promptEnhancement: '平台文生图默认关闭扩写（disable_prompt_enhanced: true），云端编辑恒开启扩写；记录返回的扩写文本并检查 failed_count/failures。',
+      },
+      voiceGuide: {
+        priority: '1. 优先复用已有音色（GET/POST /v1/get_voice 查询 system / voice_cloning / voice_generation）；2. 用户提供 10s–5min 干声参考音频时，走官方快速声音复刻（/v1/files/upload purpose="voice_clone" → POST /v1/voice_clone）；3. 无参考音频需新造角色声线时，走官方音色设计（POST /v1/voice_design）。',
+        noUnauthorizedConversion: '严禁未经用户明确同意使用本机 RVC / Applio / 变声器等第三方工具做声线转换；禁止为绕过重做伪造或冒充 voice_id。',
+        samplePreview: '鼓励为每个角色 voice 锚点用选定 voice_id 生成 3–5 秒试听样音并通过 voices[].samplePath 提交，让导演在 references_checkpoint 直接试听定音色；无试听时需说明原因。',
+        losslessRedub: '后续若仅修改 kind: "voice" 的音色锚点，编排器会保留所有已生成的视觉定妆与分镜成片，只重走音频与总剪辑。',
       },
     });
     if (shot && ['video_prompt', 'code_video_author', 'shot_review'].includes(stage)) {
@@ -373,6 +522,7 @@ export class Orchestrator {
       });
       if (stage === 'shot_review') Object.assign(context, {
         video: runtime?.videoRef, localVideo: runtime?.file, frames: runtime?.frames, probe: runtime?.probe,
+        m4ReviewRule: '必须使用 M4 原生视频理解能力观看完整 MP4 与关键帧，并提交 inspectionMethod 与至少 2 条不同时间点的 observedTimeline 实看证据；严禁未看视频直接填 true。',
         ...(shot.engine === 'h3_video' ? { tailMarginSec: TAIL_MARGIN_SEC } : {}),
       });
       if (stage === 'shot_review' && runtime?.file) Object.assign(context, {
@@ -381,11 +531,69 @@ export class Orchestrator {
         localFramePaths: (runtime.frames ?? []).map(path => store.path(path)),
       });
     }
+    if (stage === 'references_review' && script) Object.assign(context, {
+      styleBible: script.global.style_bible,
+      exclusions: script.anchors.exclusions,
+      anchors: Object.entries(state.anchors).map(([anchorId, localPath]) => {
+        const entity = script.anchors.entities.find(e => e.anchor_id === anchorId);
+        return { anchorId, name: entity?.name, description: entity?.description, localPath, absolutePath: store.path(localPath) };
+      }),
+      voices: Object.entries(state.voices).map(([anchorId, voiceId]) => {
+        const entity = script.anchors.entities.find(e => e.anchor_id === anchorId);
+        const samplePath = state.voiceSamples?.[anchorId];
+        const audition = state.voiceAuditions?.[anchorId];
+        return {
+          anchorId, voiceId, name: entity?.name, description: entity?.description,
+          ...(samplePath ? { samplePath, sampleAbsolutePath: store.path(samplePath) } : {}),
+          ...(audition ? { auditionVideo: audition.videoPath, auditionVideoPath: store.path(audition.videoPath), videoRef: audition.videoRef } : {}),
+        };
+      }),
+      m4ReviewRule: '逐项核对定妆图画风/禁物/一致性，并用 M4 视频理解能力听审 auditionVideo MP4 检查性别错配、英文默认音色、电音/暴速/静音等硬伤；每项必须写入 observations 实看/实听证据。',
+    });
+    if (stage === 'post_review' && state.pendingPostReview) {
+      const p = state.pendingPostReview;
+      Object.assign(context, {
+        kind: p.kind, shotId: p.shotId,
+        sourceFile: p.sourceFile, sourceVideoPath: store.path(p.sourceFile),
+        file: p.file, localVideoPath: store.path(p.file),
+        frames: p.frames, localFramePaths: p.frames.map(f => store.path(f)),
+        video: p.videoRef,
+        reviewSource: p.videoRef ? 'minimax_file' : 'local',
+        m4ReviewRule: '用 M4 原生视频理解能力对比原片与后处理输出片，提交 inspectionMethod 与至少 2 条 observedTimeline 实看证据，拦截擦糊脸、超分伪影或补帧果冻拖影。',
+      });
+    }
+    if (stage === 'audio_review' && script) {
+      let subtitlePreview: unknown = null;
+      if (state.audio.subtitles && existsSync(store.path(state.audio.subtitles))) {
+        try { subtitlePreview = JSON.parse(readFileSync(store.path(state.audio.subtitles), 'utf8')); } catch { subtitlePreview = null; }
+      }
+      Object.assign(context, {
+        audio: state.audio,
+        reviewVideo: state.audioReviewMedia?.videoPath,
+        localVideoPath: state.audioReviewMedia?.videoPath ? store.path(state.audioReviewMedia.videoPath) : undefined,
+        video: state.audioReviewMedia?.videoRef,
+        reviewSource: state.audioReviewMedia?.videoRef ? 'minimax_file' : 'local',
+        subtitlePreview,
+        m4ReviewRule: '用 M4 原生视频理解能力播放 reviewVideo（含混音轨）并核对 subtitlePreview，提交 observedTimeline 实听证据，拦截多音字/专有名词念错、跨镜音色突变、电音/暴速、BGM 盖人声与字幕错字。',
+      });
+    }
     if (stage === 'master_composition' && script) Object.assign(context, {
       entryHtml: 'composition/master.html', timeline: this.timeline(state, script), audio: state.audio, postProduction: script.post_production,
       aspectRatio: project.aspectRatio, resolution: project.resolution ?? this.config.minimax.video.defaultResolution,
+      feedback: state.feedback,
       hyperframesGuide, motionGuide, masterGuide, musicGuide, soundGuide,
     });
+    if (stage === 'master_review' && state.masterReviewMedia) {
+      const m = state.masterReviewMedia;
+      Object.assign(context, {
+        file: m.file, localVideoPath: store.path(m.file),
+        frames: m.frames, localFramePaths: m.frames.map(f => store.path(f)),
+        video: m.videoRef,
+        reviewSource: m.videoRef ? 'minimax_file' : 'local',
+        audio: state.audio,
+        m4ReviewRule: '用 M4 原生视频理解能力完整看/听成片 MP4 及关键帧，提交 inspectionMethod 与至少 2 条跨全片时间戳的 observedTimeline 证据，拦截转场闪白、单镜黑屏、字幕遮挡正文、声画错位、跨镜变声、BGM 盖人声与片尾截断。',
+      });
+    }
     return {
       ticketId: ticketId(state, stage, edit?.sha256), role: stage, aim: aims[stage],
       stepsSnapshot: snapshot(state, script, Boolean(edit)), scriptRevision: state.revision || undefined,
@@ -404,7 +612,8 @@ export class Orchestrator {
     if (status.unknownJobs.length) return { code: 'UNKNOWN_JOB_LOCKED', ...status };
     if (state.stage === 'script_author' && state.initMode === 'external_script') return { code: 'EXTERNAL_SCRIPT_REQUIRED', ...status };
     if (humanStages.has(state.stage)) {
-      const runtime = script?.shots[state.index] ? state.shots[script.shots[state.index].shot_id] : undefined;
+      const fg = activeShot(state, script);
+      const runtime = fg ? state.shots[fg.shot_id] : undefined;
       return {
         code: 'BLOCKED_BY_HUMAN_CHECKPOINT', ...status,
         review: runtime?.review,
@@ -520,6 +729,33 @@ export class Orchestrator {
       const state = store.state();
       const script = store.script(state);
       const dirty = store.dirty(state);
+      if (!dirty.dirty && script && state.backgroundVideo?.kind === 'host' && !state.backgroundVideo.readyForQa &&
+          id === state.backgroundVideo.hostTicketId) {
+        if (unknownJobs(store).length) throw new WorkflowError('UNKNOWN_JOB_LOCKED', 'Resolve the pending paid submission first');
+        const submission = submitSchemas.host_media.parse(result);
+        if (!('assets' in submission)) {
+          throw new WorkflowError('HOST_WORK_ALREADY_CLAIMED', 'Supply the completed video asset for background shot ' + state.backgroundVideo.shotId);
+        }
+        const bgShot = script.shots[state.backgroundVideo.shotIndex];
+        if (!bgShot || bgShot.shot_id !== state.backgroundVideo.shotId) {
+          throw new WorkflowError('SHOT_MISMATCH', state.backgroundVideo.shotId);
+        }
+        const bgRuntime = runtimeFor(state, bgShot.shot_id);
+        await importBackgroundHostVideo(
+          this.context(store, state, script), bgShot, bgRuntime,
+          state.backgroundVideo.returnStage === 'video_regeneration', submission.assets,
+        );
+        state.hostClaim = undefined;
+        state.backgroundVideo.readyForQa = true;
+        if (!state.lookaheadShotId || state.stage === 'code_video_author') {
+          resumeFromBackgroundVideo(state);
+        }
+        state.serial++;
+        autoAdvance(state, script);
+        syncResumedHostClaim(state);
+        store.save(state, 'Receive background host video ' + bgShot.shot_id);
+        return this.nextResult(store, state);
+      }
       const work = !dirty.dirty && script ? hostWork(this.context(store, state, script)) : undefined;
       const stage = dirty.dirty ? 'script_sync_from_md' : work ? 'host_media' : state.stage;
       if (!Object.hasOwn(submitSchemas, stage)) throw new WorkflowError('NO_ACTIVE_TICKET', 'Current stage does not accept a submission');
@@ -527,7 +763,7 @@ export class Orchestrator {
         throw new WorkflowError('STALE_TICKET', 'Request the current work ticket');
       }
       if (unknownJobs(store).length) throw new WorkflowError('UNKNOWN_JOB_LOCKED', 'Resolve the pending paid submission first');
-      const shot = script?.shots[state.index];
+      const shot = activeShot(state, script);
       const runtime = shot && runtimeFor(state, shot.shot_id);
       switch (stage) {
         case 'host_media': {
@@ -536,6 +772,9 @@ export class Orchestrator {
           if ('claim' in submission) {
             if (task.kind === 'recover_video') throw new WorkflowError('HOST_RECOVERY_ONLY', 'Recover the existing task without submitting a new one');
             if (state.hostClaim?.ticketId === id) throw new WorkflowError('HOST_WORK_ALREADY_CLAIMED', 'Resume the existing host work without generating again');
+            if (submission.defer && task.kind !== 'video') {
+              throw new WorkflowError('INVALID_INPUT', 'Only video host work can be deferred for code-shot lookahead');
+            }
             const estimated = (state.hostEstimatedSpend ?? 0) + task.estimate;
             const cap = store.project().budgetCap;
             if (cap !== undefined && totalSpent(store.root) + estimated > cap) {
@@ -543,7 +782,58 @@ export class Orchestrator {
             }
             state.hostClaim = { ticketId: id, tool: submission.tool };
             state.hostEstimatedSpend = estimated;
+            const req = (task.request && typeof task.request === 'object' ? task.request : {}) as Record<string, unknown>;
+            if (task.kind === 'video') {
+              recordCloudUsage(state, {
+                kind: 'video',
+                durationSec: Number(req.duration ?? shot?.timing.duration_sec ?? 0),
+                resolution: typeof req.resolution === 'string' ? req.resolution : undefined,
+              });
+            } else if (task.kind === 'image') {
+              recordCloudUsage(state, { kind: 'image', count: Number(req.n ?? 1) || 1 });
+            } else if (task.kind === 'speech') {
+              recordCloudUsage(state, { kind: 'speech', chars: Number(req.speechChars ?? 0) || 0 });
+            } else if (task.kind === 'music') {
+              recordCloudUsage(state, { kind: 'music' });
+            } else if (task.kind === 'transcription') {
+              recordCloudUsage(state, { kind: 'asr' });
+            }
+            if (submission.defer) {
+              const nextCode = findNextLookaheadCodeShot(state, script!);
+              if (nextCode) {
+                state.backgroundVideo = {
+                  shotId: shot!.shot_id, shotIndex: state.index, kind: 'host',
+                  returnStage: state.stage as 'video_submit' | 'video_regeneration',
+                  hostTicketId: id, tool: submission.tool,
+                  ...(submission.taskId ? { taskId: submission.taskId } : {}),
+                  startedAt: new Date().toISOString(),
+                };
+                state.lookaheadShotId = nextCode.shot_id;
+                state.stage = 'code_video_author';
+                state.serial++;
+                store.save(state, 'Claim and defer host video ' + shot!.shot_id + ' for code lookahead');
+                return this.nextResult(store, state);
+              }
+            }
             store.save(state, 'Claim host media work');
+            return this.nextResult(store, state);
+          }
+          if ('defer' in submission) {
+            if (task.kind !== 'video') throw new WorkflowError('INVALID_INPUT', 'Only video host work can be deferred for code-shot lookahead');
+            if (state.hostClaim?.ticketId !== id) throw new WorkflowError('HOST_WORK_NOT_CLAIMED', 'Claim the host video ticket before deferring');
+            const nextCode = findNextLookaheadCodeShot(state, script!);
+            if (!nextCode) return this.nextResult(store, state);
+            state.backgroundVideo = {
+              shotId: shot!.shot_id, shotIndex: state.index, kind: 'host',
+              returnStage: state.stage as 'video_submit' | 'video_regeneration',
+              hostTicketId: id, tool: state.hostClaim.tool,
+              ...(submission.taskId ? { taskId: submission.taskId } : {}),
+              startedAt: new Date().toISOString(),
+            };
+            state.lookaheadShotId = nextCode.shot_id;
+            state.stage = 'code_video_author';
+            state.serial++;
+            store.save(state, 'Defer host video ' + shot!.shot_id + ' for code lookahead');
             return this.nextResult(store, state);
           }
           await importHostWork(this.context(store, state, script!), task, submission.assets);
@@ -564,8 +854,34 @@ export class Orchestrator {
           return this.nextResult(store, state);
         }
         case 'references_author':
-          this.submitReferences(this.context(store, state, script!), submitSchemas.references_author.parse(result));
+          await this.submitReferences(this.context(store, state, script!), submitSchemas.references_author.parse(result));
           break;
+        case 'references_review': {
+          const review = submitSchemas.references_review.parse(result);
+          const hasVisualAnchors = Object.keys(state.anchors).length > 0;
+          const hasVoiceSamples = Object.keys(state.voiceSamples ?? {}).length > 0;
+          if (hasVisualAnchors && !review.anchorsReviewed) {
+            throw new WorkflowError('REVIEW_INCOMPLETE', '请先用多模态能力复查全部定妆参考图后再提交 references_review');
+          }
+          if (hasVoiceSamples && !review.voicesReviewed) {
+            throw new WorkflowError('REVIEW_INCOMPLETE', '请先用 M4 视频理解能力听审音色试音卡 MP4 后再提交 references_review');
+          }
+          state.referencesReview = review;
+          const severe = review.issues.filter(item => item.severity === 'severe');
+          if (severe.length) {
+            state.feedback = '定妆与音色前置复查发现严重问题：' + severe.map(item => (item.targetId ? `[${item.targetId}] ` : '') + item.description).join('；');
+            for (const item of severe) {
+              if (item.targetId && state.anchors[item.targetId]) delete state.anchors[item.targetId];
+              if (item.targetId && state.voiceSamples?.[item.targetId]) delete state.voiceSamples[item.targetId];
+              if (item.targetId && state.voiceAuditions?.[item.targetId]) delete state.voiceAuditions[item.targetId];
+            }
+            state.stage = 'references_author';
+          } else {
+            state.feedback = undefined;
+            state.stage = 'references_checkpoint';
+          }
+          break;
+        }
         case 'video_prompt': {
           const prompt = submitSchemas.video_prompt.parse(result);
           validatePrompt(prompt.prompt, script!, { shotId: shot!.shot_id });
@@ -601,9 +917,114 @@ export class Orchestrator {
         case 'shot_review': {
           const review = submitSchemas.shot_review.parse(result);
           if (!review.videoReviewed || !review.framesReviewed) throw new WorkflowError('REVIEW_INCOMPLETE', 'Review video and screenshots first');
+          this.assertObservedTimeline(review.observedTimeline, runtime?.probe?.duration, '镜头 ' + shot!.shot_id);
+          const severe = review.issues.filter(item => item.severity === 'severe');
+          if (shot!.engine === 'hyperframes_code') {
+            if (severe.length) {
+              const desc = severe.map(item => item.description).join('；');
+              recordCodeFailure(this.context(store, state, script!), shot!, runtime!, 'shot_review', new WorkflowError('SHOT_REVIEW_SEVERE', desc));
+              break;
+            }
+            runtime!.review = review;
+            const policy = state.reviewPolicy?.codeVideo ?? 'style_once';
+            const key = runtime!.styleKey ?? styleKey(script!);
+            const planned = runtime!.plannedRange ?? { in: 0, out: runtime!.probe!.duration };
+            if (policy === 'per_shot') {
+              state.stage = 'human_checkpoint';
+            } else if (policy === 'full_auto' || state.styleGroups?.[key]) {
+              const hadPlatformBg = state.backgroundVideo?.kind === 'platform' &&
+                !state.backgroundVideo.readyForQa && !state.backgroundVideo.failedStatus;
+              adoptShot(state, script!, planned, policy === 'full_auto' ? 'full_auto' : 'style_approved');
+              discardReviewFrames(store.root, state);
+              if (hadPlatformBg) {
+                const ctx = this.context(store, state, script!);
+                if (state.backgroundVideo?.kind === 'platform' &&
+                    !state.backgroundVideo.readyForQa && !state.backgroundVideo.failedStatus &&
+                    state.stage === 'code_video_author') {
+                  const bg = state.backgroundVideo;
+                  const bgShot = script!.shots[bg.shotIndex];
+                  const bgRuntime = runtimeFor(state, bg.shotId);
+                  try {
+                    const outcome = await pollVideo(ctx, bgShot, bgRuntime, undefined, { background: true });
+                    bg.lastPolledAt = new Date().toISOString();
+                    if (outcome === 'succeeded') { bg.readyForQa = true; resumeFromBackgroundVideo(state); }
+                    else if (outcome === 'failed') { bg.failedStatus = 'failed'; resumeFromBackgroundVideo(state); }
+                  } catch { /* retry on next boundary */ }
+                } else if (!state.backgroundVideo && state.stage === 'video_poll' && !state.drainingVideo) {
+                  const frontierShot = script!.shots[state.index];
+                  const frontierRuntime = frontierShot && runtimeFor(state, frontierShot.shot_id);
+                  if (frontierShot && frontierRuntime?.taskId) {
+                    try { await pollVideo(ctx, frontierShot, frontierRuntime); } catch { /* retry on next poll */ }
+                  }
+                }
+              }
+            } else {
+              state.stage = 'style_checkpoint';
+            }
+            break;
+          }
+          // H3 AI shots keep review frames alive for human_checkpoint (and autoAdvance blocks auto-approve on severe issues).
           runtime!.review = review;
           state.stage = 'human_checkpoint';
-          if (runtime!.frames?.length) discardReviewFrames(store.root, state, runtime!.frames);
+          break;
+        }
+        case 'post_review': {
+          const review = submitSchemas.post_review.parse(result);
+          if (!review.videoReviewed || !review.framesReviewed) throw new WorkflowError('REVIEW_INCOMPLETE', 'Review enhanced video and keyframes first');
+          const pending = state.pendingPostReview;
+          if (!pending) throw new WorkflowError('STAGE_MISMATCH', 'No pending post-process review');
+          const spec = existsSync(store.path(pending.file)) ? await this.media.probe(store.path(pending.file)).catch(() => undefined) : undefined;
+          this.assertObservedTimeline(review.observedTimeline, spec?.duration, `后处理 ${pending.kind}/${pending.shotId}`);
+          if (pending.frames.length) discardReviewFrames(store.root, state, pending.frames);
+          const severe = review.issues.filter(item => item.severity === 'severe');
+          delete state.pendingPostReview;
+          if (severe.length) {
+            const desc = severe.map(item => item.description).join('；');
+            state.feedback = `后处理 ${pending.kind}（${pending.shotId}）复查发现严重画质问题：${desc}`;
+            const rt = state.shots[pending.shotId];
+            if (pending.kind === 'vsr') {
+              if (rt) rt.vsr = undefined;
+              state.explicitRequests.vsrShots = state.explicitRequests.vsrShots.filter(id => id !== pending.shotId);
+            } else if (pending.kind === 'upscale_shot') {
+              const plan = state.shotUpscales?.[pending.shotId];
+              if (plan?.completed) {
+                plan.history.push({ ...plan.completed, stale: true, staleReason: 'post_review_rejected' });
+                delete plan.completed;
+              }
+            } else if (pending.kind === 'interpolate') {
+              const target = state.interpolation?.shots?.[pending.shotId];
+              if (target?.completed) {
+                pushPrevious(target, target.completed, 'post_review_rejected');
+                target.completed = undefined;
+                target.failed = { multiplier: target.multiplier, error: desc, at: new Date().toISOString() };
+              }
+              if (rt) rt.interpolated = undefined;
+            }
+          }
+          state.stage = pending.returnStage;
+          break;
+        }
+        case 'audio_review': {
+          const review = submitSchemas.audio_review.parse(result);
+          const hasAudio = Boolean(state.audio.mix ?? state.audio.dialogue);
+          const hasSubs = Boolean(state.audio.subtitles);
+          if (hasAudio && !review.audioReviewed) throw new WorkflowError('REVIEW_INCOMPLETE', '请先通过试听 MP4 复查音频轨后再提交 audio_review');
+          if (hasSubs && !review.subtitlesReviewed) throw new WorkflowError('REVIEW_INCOMPLETE', '请先核对字幕时间轴与文案后再提交 audio_review');
+          state.audioReview = review;
+          const severe = review.issues.filter(item => item.severity === 'severe');
+          if (severe.length) {
+            state.feedback = '音频与字幕复查发现严重问题：' + severe.map(item => item.description).join('；');
+            const target = severe.some(item => !item.target || item.target === 'tts') ? 'tts'
+              : severe.some(item => item.target === 'bgm') ? 'bgm' : 'asr';
+            if (target === 'tts') state.audio = {};
+            else if (target === 'bgm') { delete state.audio.bgm; delete state.audio.mix; }
+            else delete state.audio.subtitles;
+            state.audioReviewMedia = undefined;
+            state.stage = target;
+          } else {
+            state.feedback = undefined;
+            state.stage = 'master_composition';
+          }
           break;
         }
         case 'master_composition': {
@@ -615,16 +1036,114 @@ export class Orchestrator {
           state.stage = 'master_render';
           break;
         }
+        case 'master_review': {
+          const review = submitSchemas.master_review.parse(result);
+          const hasAudio = Boolean(state.audio.mix ?? state.audio.dialogue);
+          if (!review.videoReviewed || !review.framesReviewed || (hasAudio && !review.audioReviewed)) {
+            throw new WorkflowError('REVIEW_INCOMPLETE', '请先完整观看并试听最终成片 MP4 及关键帧后再提交 master_review');
+          }
+          const media = state.masterReviewMedia;
+          const masterPath = media?.file ?? state.output ?? state.master;
+          const spec = masterPath && existsSync(store.path(masterPath))
+            ? await this.media.probe(store.path(masterPath)).catch(() => undefined)
+            : undefined;
+          this.assertObservedTimeline(review.observedTimeline, spec?.duration, '最终成片');
+          state.masterReview = review;
+          const severe = review.issues.filter(item => item.severity === 'severe');
+          if (severe.length) {
+            state.feedback = '成片复查发现严重问题：' + severe.map(item => item.description).join('；');
+            const returnTo = severe.find(item => item.returnTo)?.returnTo ?? 'master_composition';
+            if (returnTo === 'tts') { state.audio = {}; invalidateMasterDerived(state, 'master_review_rejected', { keepMaster: false }); state.composition = undefined; }
+            else if (returnTo === 'bgm') { delete state.audio.bgm; delete state.audio.mix; invalidateMasterDerived(state, 'master_review_rejected', { keepMaster: false }); state.composition = undefined; }
+            else if (returnTo === 'asr') { delete state.audio.subtitles; invalidateMasterDerived(state, 'master_review_rejected', { keepMaster: false }); state.composition = undefined; }
+            else if (returnTo === 'upscale') { state.upscale = undefined; state.output = state.master; }
+            else if (returnTo === 'interpolate_master') {
+              const mt = state.interpolation?.master;
+              if (mt?.completed) { pushPrevious(mt, mt.completed, 'master_review_rejected'); mt.completed = undefined; }
+              state.output = state.upscale?.outputPath ? 'exports/master.2k.mp4' : state.master;
+            } else {
+              invalidateMasterDerived(state, 'master_review_rejected', { keepMaster: false });
+              state.composition = undefined;
+            }
+            state.stage = returnTo;
+          } else {
+            if (media?.frames?.length) discardReviewFrames(store.root, state, media.frames);
+            state.masterReviewMedia = undefined;
+            state.feedback = undefined;
+            state.stage = 'release_checkpoint';
+          }
+          break;
+        }
       }
       state.serial++;
       autoAdvance(state, script);
+      if (stage === 'shot_review') discardReviewFrames(store.root, state);
+      syncResumedHostClaim(state);
       store.save(state, 'Accept ' + stage + ' ticket');
       return this.nextResult(store, state);
       });
     });
   }
 
-  private submitReferences(ctx: WorkerContext, submission: z.infer<typeof submitSchemas.references_author>) {
+  private assertObservedTimeline(observations: Array<{ atSec: number }>, durationSec: number | undefined, label: string) {
+    if (observations.length < 2) {
+      throw new WorkflowError('REVIEW_EVIDENCE_REQUIRED', `${label} 需提交至少 2 条不同时间点的 observedTimeline 实看证据。`);
+    }
+    const maxAllowed = durationSec && durationSec > 0 ? durationSec + 0.5 : Infinity;
+    for (const item of observations) {
+      if (item.atSec > maxAllowed) {
+        throw new WorkflowError('REVIEW_EVIDENCE_INVALID', `${label} 实看时间点 ${item.atSec}s 超出视频时长 ${durationSec?.toFixed(2)}s。`);
+      }
+    }
+    if (durationSec && durationSec >= 1) {
+      const times = observations.map(o => o.atSec);
+      if (Math.max(...times) - Math.min(...times) < 0.25) {
+        throw new WorkflowError('REVIEW_EVIDENCE_REQUIRED', `${label} 的 observedTimeline 须覆盖视频不同时间段（至少间隔 0.25s），不能重复填同一时间点。`);
+      }
+    }
+  }
+
+  private async enterPostReview(
+    ctx: WorkerContext,
+    kind: 'vsr' | 'upscale_shot' | 'interpolate',
+    shotId: string,
+    sourceFile: string,
+    file: string,
+    returnStage: Stage,
+  ) {
+    const abs = ctx.store.path(file);
+    const dir = ctx.store.path('assets/review/post-' + kind + '-' + shotId + '-r' + ctx.state.revision + '-s' + ctx.state.serial);
+    const extracted = await this.media.extractReviewFrames(abs, dir);
+    const frames = extracted.map((frame, index) => registerAsset(ctx.store.root, {
+      id: 'post-' + kind + '-' + shotId + '-r' + ctx.state.revision + '-s' + ctx.state.serial + '-f' + (index + 1),
+      kind: 'keyframe',
+      localPath: frame,
+    }).localPath);
+    const videoRef = this.config.generationMode === 'platform' && this.provider.http.hasCredentials()
+      ? await this.provider.http.upload(abs, 'video_understanding', ctx.store.path('ledger/files-cache.json'))
+      : undefined;
+    ctx.state.pendingPostReview = { kind, shotId, sourceFile, file, frames, ...(videoRef ? { videoRef } : {}), returnStage };
+    ctx.state.stage = 'post_review';
+  }
+
+  private async enterMasterReview(ctx: WorkerContext, file: string) {
+    const abs = ctx.store.path(file);
+    const dir = ctx.store.path('assets/review/master-r' + ctx.state.revision + '-s' + ctx.state.serial);
+    const extracted = await this.media.extractReviewFrames(abs, dir);
+    const frames = extracted.map((frame, index) => registerAsset(ctx.store.root, {
+      id: 'master-r' + ctx.state.revision + '-s' + ctx.state.serial + '-f' + (index + 1),
+      kind: 'keyframe',
+      localPath: frame,
+    }).localPath);
+    const videoRef = this.config.generationMode === 'platform' && this.provider.http.hasCredentials()
+      ? await this.provider.http.upload(abs, 'video_understanding', ctx.store.path('ledger/files-cache.json'))
+      : undefined;
+    ctx.state.masterReviewMedia = { file, frames, ...(videoRef ? { videoRef } : {}) };
+    ctx.state.masterReview = undefined;
+    ctx.state.stage = 'master_review';
+  }
+
+  private async submitReferences(ctx: WorkerContext, submission: z.infer<typeof submitSchemas.references_author>) {
     const entities = new Map(ctx.script.anchors.entities.map(entity => [entity.anchor_id, entity]));
     const seen = new Set<string>();
     const validate = (id: string, voice: boolean) => {
@@ -637,8 +1156,16 @@ export class Orchestrator {
       validate(item.anchorId, false);
       return { ...item, localPath: existingFile(ctx.store, item.localPath) };
     });
+    const audioExts = new Set(['.wav', '.mp3', '.m4a', '.flac', '.ogg', '.aac']);
     const voices = submission.voices.map(item => {
       validate(item.anchorId, true);
+      if (item.samplePath !== undefined) {
+        const localPath = existingFile(ctx.store, item.samplePath);
+        if (!audioExts.has(extname(localPath).toLowerCase())) {
+          throw new WorkflowError('INVALID_INPUT_FILE', 'Voice sample must be an audio file: ' + item.samplePath);
+        }
+        return { ...item, samplePath: localPath };
+      }
       return item;
     });
     const images = submission.images.map(item => {
@@ -650,8 +1177,13 @@ export class Orchestrator {
     });
     for (const entity of entities.values()) {
       if (seen.has(entity.anchor_id)) continue;
-      if (entity.kind === 'voice' && entity.voice_spec?.voice_id) {
-        voices.push({ anchorId: entity.anchor_id, voiceId: entity.voice_spec.voice_id });
+      if (entity.kind === 'voice') {
+        const existingVoice = entity.voice_spec?.voice_id ?? ctx.state.voices[entity.anchor_id];
+        if (existingVoice) {
+          voices.push({ anchorId: entity.anchor_id, voiceId: existingVoice });
+          continue;
+        }
+      } else if (ctx.state.anchors[entity.anchor_id] && existsSync(ctx.store.path(ctx.state.anchors[entity.anchor_id]!))) {
         continue;
       }
       if (entity.required_for_generation) throw new WorkflowError('ANCHOR_REQUIRED', entity.anchor_id);
@@ -662,9 +1194,23 @@ export class Orchestrator {
       const asset = registerAsset(ctx.store.root, { id, localPath: item.localPath, kind: 'anchor' });
       Object.defineProperty(ctx.state.anchors, item.anchorId, { value: asset.localPath, enumerable: true, configurable: true, writable: true });
     }
-    for (const item of voices) Object.defineProperty(ctx.state.voices, item.anchorId, { value: item.voiceId, enumerable: true, configurable: true, writable: true });
+    for (const item of voices) {
+      Object.defineProperty(ctx.state.voices, item.anchorId, { value: item.voiceId, enumerable: true, configurable: true, writable: true });
+      if (item.samplePath) {
+        const id = 'voice-sample-' + item.anchorId + '-r' + ctx.state.revision + '-s' + ctx.state.serial;
+        const asset = registerAsset(ctx.store.root, {
+          id,
+          localPath: item.samplePath,
+          kind: 'voiceover',
+          metadata: { anchorId: item.anchorId, voiceId: item.voiceId, role: 'voice_sample' },
+        });
+        ctx.state.voiceSamples ??= {};
+        Object.defineProperty(ctx.state.voiceSamples, item.anchorId, { value: asset.localPath, enumerable: true, configurable: true, writable: true });
+      }
+    }
     ctx.state.imageQueue = images;
-    ctx.state.stage = images.length ? 'images' : 'references_checkpoint';
+    if (images.length) ctx.state.stage = 'images';
+    else await enterReferencesReview(ctx);
   }
 
   private revise(state: WorkflowState, old: Script | undefined, revised: Script, stage: Stage) {
@@ -672,56 +1218,240 @@ export class Orchestrator {
       state.stage = 'script_checkpoint';
       return;
     }
+    const bgShot = state.backgroundVideo?.kind === 'platform' ? old.shots[state.backgroundVideo.shotIndex] : undefined;
     const oldPending = state.drainingVideo ??
+      (bgShot ? { shot: bgShot, runtime: structuredClone(runtimeFor(state, bgShot.shot_id)) } : undefined) ??
       (state.stage === 'video_poll' && old.shots[state.index] ? {
         shot: old.shots[state.index], runtime: structuredClone(runtimeFor(state, old.shots[state.index].shot_id)),
       } : undefined);
-    const globalChanged = JSON.stringify(old.global) !== JSON.stringify(revised.global);
-    const anchorsChanged = JSON.stringify(old.anchors) !== JSON.stringify(revised.anchors);
-    let earliest = 0;
-    if (!globalChanged && !anchorsChanged) {
-      while (earliest < revised.shots.length && JSON.stringify(old.shots[earliest]) === JSON.stringify(revised.shots[earliest])) earliest++;
+    delete state.lookaheadShotId;
+    delete state.backgroundVideo;
+
+    const oldVisualMap = new Map(old.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+    const newVisualMap = new Map(revised.anchors.entities.filter(e => e.kind !== 'voice').map(e => [e.anchor_id, e]));
+    const oldVoiceMap = new Map(old.anchors.entities.filter(e => e.kind === 'voice').map(e => [e.anchor_id, e]));
+    const newVoiceMap = new Map(revised.anchors.entities.filter(e => e.kind === 'voice').map(e => [e.anchor_id, e]));
+    const allVoiceIds = new Set([...oldVoiceMap.keys(), ...newVoiceMap.keys()]);
+
+    const changedVisualAnchorIds = new Set<string>();
+    for (const [id, entity] of newVisualMap) {
+      const prev = oldVisualMap.get(id);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(entity)) changedVisualAnchorIds.add(id);
     }
-    if (stage === 'script_sync' && earliest >= revised.shots.length && old.shots.length === revised.shots.length) {
+    for (const id of oldVisualMap.keys()) {
+      if (!newVisualMap.has(id)) changedVisualAnchorIds.add(id);
+    }
+    const exclusionsChanged = JSON.stringify(old.anchors.exclusions) !== JSON.stringify(revised.anchors.exclusions);
+    const voiceAnchorsChanged = JSON.stringify([...oldVoiceMap.values()]) !== JSON.stringify([...newVoiceMap.values()]);
+
+    const styleChanged = old.global.style_bible !== revised.global.style_bible;
+    const audioStrategyChanged = old.global.audio_strategy !== revised.global.audio_strategy;
+    const globalAnyChanged = JSON.stringify(old.global) !== JSON.stringify(revised.global);
+    const audioTracksChanged = JSON.stringify(old.post_production.audio_tracks) !== JSON.stringify(revised.post_production.audio_tracks);
+    const subtitlesChanged = JSON.stringify(old.post_production.subtitles) !== JSON.stringify(revised.post_production.subtitles);
+    const postLayoutChanged =
+      JSON.stringify(old.post_production.overlays) !== JSON.stringify(revised.post_production.overlays) ||
+      JSON.stringify(old.post_production.transitions) !== JSON.stringify(revised.post_production.transitions) ||
+      JSON.stringify(old.post_production.master) !== JSON.stringify(revised.post_production.master);
+
+    const analysis = analyzeScriptDiff(old, revised);
+    const timelineOrderChanged = analysis.stats.added > 0 || analysis.stats.removed > 0 || analysis.stats.moved > 0;
+    const oldShotMap = new Map(old.shots.map(s => [s.shot_id, s]));
+    const diffById = new Map(analysis.shots.items.map(item => [item.shotId, item]));
+    const mediaRedo = new Set<string>();
+    const audioOnlyShots = new Set<string>();
+    let timelineDurationChanged = false;
+
+    const classifyField = (key: string, prevShot: Shot, nextShot: Shot): 'note' | 'acceptance' | 'audio' | 'media' => {
+      if (key === 'title' || key === 'scene_group' || key === 'source_excerpt' || key === 'dramatic_intent') return 'note';
+      if (key === 'acceptance' || key === 'constraints') return 'acceptance';
+      if (key === 'timing.speech_sec' || key === 'timing.action_pause_sec' || key === 'timing.rationale' || key === 'timing.budget_source') return 'audio';
+      if (key === 'audio.speaker_voice_anchor_id' && nextShot.audio.mode === 'tts_voiceover') return 'audio';
+      if (key.startsWith('beats.') && key.includes('.dialogue') && nextShot.audio.mode === 'tts_voiceover') return 'audio';
+      if (key === 'anchor_refs' && nextShot.audio.mode === 'tts_voiceover') {
+        const prevVisualRefs = prevShot.anchor_refs.filter(id => !allVoiceIds.has(id));
+        const nextVisualRefs = nextShot.anchor_refs.filter(id => !allVoiceIds.has(id));
+        if (JSON.stringify(prevVisualRefs) === JSON.stringify(nextVisualRefs)) return 'audio';
+      }
+      return 'media';
+    };
+
+    for (const shot of revised.shots) {
+      const prev = oldShotMap.get(shot.shot_id);
+      if (!prev) {
+        mediaRedo.add(shot.shot_id);
+        continue;
+      }
+      if (prev.timing.duration_sec !== shot.timing.duration_sec) timelineDurationChanged = true;
+      if (styleChanged ||
+          shot.anchor_refs.some(id => changedVisualAnchorIds.has(id)) ||
+          (exclusionsChanged && shot.engine === 'h3_video')) {
+        mediaRedo.add(shot.shot_id);
+        continue;
+      }
+      const diffItem = diffById.get(shot.shot_id);
+      const changedFields = diffItem?.fields.filter(f => f.change !== 'unchanged') ?? [];
+      if (!changedFields.length) continue;
+      const classes = changedFields.map(f => classifyField(f.key, prev, shot));
+      if (classes.includes('media')) mediaRedo.add(shot.shot_id);
+      else if (classes.includes('audio')) audioOnlyShots.add(shot.shot_id);
+    }
+
+    // Propagate media redo strictly along explicit tail_frame / video_extend dependencies.
+    const revisedIds = new Set(revised.shots.map(s => s.shot_id));
+    for (let pass = 0; pass < revised.shots.length + 2; pass++) {
+      let propagated = false;
+      for (const shot of revised.shots) {
+        if (mediaRedo.has(shot.shot_id)) continue;
+        if (shot.continuity.mode !== 'tail_frame' && shot.continuity.mode !== 'video_extend') continue;
+        const fromId = shot.continuity.from_shot_id;
+        if (!fromId || fromId === shot.shot_id) continue;
+        if (mediaRedo.has(fromId) || !revisedIds.has(fromId)) {
+          mediaRedo.add(shot.shot_id);
+          propagated = true;
+        }
+      }
+      if (!propagated) break;
+    }
+
+    const anyStructuralChange =
+      globalAnyChanged || changedVisualAnchorIds.size > 0 || exclusionsChanged || voiceAnchorsChanged ||
+      audioTracksChanged || subtitlesChanged || postLayoutChanged || timelineOrderChanged || analysis.stats.modified > 0;
+    if (stage === 'script_sync' && !anyStructuralChange) {
       throw new WorkflowError('SCRIPT_SYNC_REQUIRED', 'Update the affected shot or creative constraints before regeneration');
     }
-    if (anchorsChanged || ['references_author', 'references_checkpoint', 'images'].includes(state.stage)) {
-      state.anchors = {};
-      state.voices = {};
-      state.imageQueue = [];
-      state.stage = 'references_author';
-      state.index = 0;
-    } else {
-      state.index = Math.min(earliest, state.index);
-      state.stage = state.index < revised.shots.length ? startShot(revised.shots[state.index]) : postShotStage(state);
+
+    // Update anchor & voice bindings without discarding unchanged bindings.
+    for (const id of Object.keys(state.anchors)) {
+      if (!newVisualMap.has(id) || changedVisualAnchorIds.has(id)) delete state.anchors[id];
     }
-    for (const shot of revised.shots.slice(state.index)) {
+    const nextVoices: Record<string, string> = {};
+    let voiceNeedsAuth = false;
+    for (const entity of newVoiceMap.values()) {
+      const prev = oldVoiceMap.get(entity.anchor_id);
+      const changed = JSON.stringify(prev) !== JSON.stringify(entity);
+      const hadExplicitVoiceId = Boolean(prev?.voice_spec?.voice_id);
+      const resolvedId = entity.voice_spec?.voice_id ?? (hadExplicitVoiceId ? undefined : state.voices[entity.anchor_id]);
+      if (resolvedId) {
+        Object.defineProperty(nextVoices, entity.anchor_id, { value: resolvedId, enumerable: true, configurable: true, writable: true });
+        if (changed && state.voiceSamples) delete state.voiceSamples[entity.anchor_id];
+      } else if (entity.required_for_generation) {
+        voiceNeedsAuth = true;
+      }
+    }
+    if (!voiceNeedsAuth) {
+      try { checkedSpeechLines(revised, nextVoices); } catch { voiceNeedsAuth = true; }
+    }
+    if (state.voiceSamples) {
+      for (const id of Object.keys(state.voiceSamples)) {
+        if (!newVoiceMap.has(id)) delete state.voiceSamples[id];
+      }
+    }
+    state.voices = nextVoices;
+
+    const visualNeedsAuth = [...newVisualMap.values()].some(
+      entity => entity.required_for_generation && !state.anchors[entity.anchor_id],
+    );
+    const inReferencesStage = ['references_author', 'references_checkpoint', 'images'].includes(state.stage);
+    const needsReferences = inReferencesStage || visualNeedsAuth || voiceNeedsAuth;
+
+    // Invalidate ONLY affected shots; keep all unaffected completed shots intact.
+    for (const id of Object.keys(state.shots)) {
+      if (!revisedIds.has(id)) delete state.shots[id];
+    }
+    for (const shot of revised.shots) {
+      const rt = state.shots[shot.shot_id];
+      if (rt) {
+        delete rt.resumeReady;
+        delete rt.lookaheadCompleted;
+      }
+      if (!mediaRedo.has(shot.shot_id)) continue;
       invalidateShotDerived(state, shot.shot_id, 'script_revised', { vsr: true, keepMaster: true });
       const previous = runtimeFor(state, shot.shot_id);
       state.shots[shot.shot_id] = { attempt: previous.attempt + 1 };
     }
-    invalidateMasterDerived(state, 'script_revised', { keepMaster: true });
-    delete state.resumeAfterShots;
     for (const id of Object.keys(state.shotUpscales ?? {})) {
       if (!revised.shots.some(s => s.shot_id === id && s.engine === 'h3_video')) delete state.shotUpscales![id];
     }
-    const remaining = new Set(revised.shots.map(shot => shot.shot_id));
     for (const id of Object.keys(state.interpolation?.shots ?? {})) {
-      if (!remaining.has(id)) delete state.interpolation!.shots[id];
+      if (!revisedIds.has(id)) delete state.interpolation!.shots[id];
     }
+
+    const isCompleted = (shotId: string) => {
+      const rt = state.shots[shotId];
+      return Boolean(rt?.file && rt.probe && rt.range);
+    };
+    const firstIncomplete = revised.shots.findIndex(s => !isCompleted(s.shot_id));
+    const dialogueDirty = voiceAnchorsChanged || audioStrategyChanged || audioOnlyShots.size > 0 ||
+      timelineOrderChanged || timelineDurationChanged || mediaRedo.size > 0;
+    const bgmDirty = audioTracksChanged || timelineOrderChanged || timelineDurationChanged || mediaRedo.size > 0;
+    const subtitlesDirty = subtitlesChanged || dialogueDirty;
+    const masterDirty = postLayoutChanged || dialogueDirty || bgmDirty || subtitlesDirty;
+
+    delete state.resumeAfterShots;
+    const prevStage = state.stage;
+
+    if (needsReferences) {
+      state.imageQueue = [];
+      state.index = 0;
+      state.stage = 'references_author';
+      for (const shot of revised.shots) {
+        if (isCompleted(shot.shot_id)) state.shots[shot.shot_id]!.resumeReady = true;
+      }
+    } else if (firstIncomplete >= 0) {
+      state.index = firstIncomplete;
+      state.stage = startShot(revised.shots[firstIncomplete]!);
+      for (let i = firstIncomplete + 1; i < revised.shots.length; i++) {
+        const id = revised.shots[i]!.shot_id;
+        if (isCompleted(id)) state.shots[id]!.resumeReady = true;
+      }
+    } else {
+      state.index = revised.shots.length;
+      if (dialogueDirty) {
+        state.stage = postShotStage(state);
+      } else if (bgmDirty) {
+        state.stage = prevStage === 'tts' ? 'tts' : 'bgm';
+      } else if (subtitlesDirty) {
+        state.stage = ['tts', 'bgm'].includes(prevStage) ? prevStage : 'asr';
+      } else if (masterDirty) {
+        state.stage = ['tts', 'bgm', 'asr'].includes(prevStage) ? prevStage : 'master_composition';
+      } else if (prevStage === 'released' || prevStage === 'script_sync') {
+        state.stage = state.master ? 'release_checkpoint' : postShotStage(state);
+      }
+    }
+
+    if (dialogueDirty) {
+      state.audio = {};
+      state.audioReview = undefined;
+      state.audioReviewMedia = undefined;
+    } else {
+      if (bgmDirty) delete state.audio.bgm;
+      if (subtitlesDirty) delete state.audio.subtitles;
+      if (bgmDirty || subtitlesDirty) {
+        state.audioReview = undefined;
+        state.audioReviewMedia = undefined;
+      }
+    }
+    if (masterDirty || needsReferences) {
+      invalidateMasterDerived(state, 'script_revised', { keepMaster: false });
+      state.composition = undefined;
+      state.upscale = undefined;
+      state.masterReview = undefined;
+      state.masterReviewMedia = undefined;
+    }
+    if (needsReferences) {
+      state.referencesReview = undefined;
+      state.voiceAuditions = undefined;
+    }
+    delete state.pendingPostReview;
+
     if (oldPending?.runtime.taskId) {
       state.drainingVideo = { ...oldPending, resumeStage: state.stage };
       state.stage = 'video_poll';
     }
-    state.explicitRequests.vsrShots = state.explicitRequests.vsrShots.filter(id => revised.shots.some(shot => shot.shot_id === id));
-    state.explicitRequests.interpolateShots = state.explicitRequests.interpolateShots.filter(id => revised.shots.some(shot => shot.shot_id === id));
+    state.explicitRequests.vsrShots = state.explicitRequests.vsrShots.filter(id => revisedIds.has(id));
+    state.explicitRequests.interpolateShots = state.explicitRequests.interpolateShots.filter(id => revisedIds.has(id));
     state.feedback = undefined;
-    state.audio = {};
-    state.composition = undefined;
-    state.master = undefined;
-    state.masterAssetId = undefined;
-    state.output = undefined;
-    state.upscale = undefined;
   }
 
   private context(store: ProjectStore, state: WorkflowState, script: Script): WorkerContext {
@@ -745,6 +1475,27 @@ export class Orchestrator {
         store.save(state, 'Add reusable 2K shot without changing the release');
         return this.nextResult(store, state);
       }
+      if (operation === 'video_poll' && state.backgroundVideo?.kind === 'platform' &&
+          !state.backgroundVideo.readyForQa && !state.backgroundVideo.failedStatus) {
+        const script = store.script(state)!;
+        const ctx = this.context(store, state, script);
+        const bg = state.backgroundVideo;
+        const bgShot = script.shots[bg.shotIndex];
+        const bgRuntime = runtimeFor(state, bg.shotId);
+        const outcome = await pollVideo(ctx, bgShot, bgRuntime, undefined, { background: true });
+        bg.lastPolledAt = new Date().toISOString();
+        if (outcome === 'succeeded') {
+          bg.readyForQa = true;
+          if (!state.lookaheadShotId || state.stage === 'code_video_author') resumeFromBackgroundVideo(state);
+        } else if (outcome === 'failed') {
+          bg.failedStatus = 'failed';
+          if (!state.lookaheadShotId || state.stage === 'code_video_author') resumeFromBackgroundVideo(state);
+        }
+        state.serial++;
+        if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
+        store.save(state, 'Poll background video ' + bg.shotId);
+        return this.nextResult(store, state);
+      }
       if (!workerSet.has(state.stage)) return this.nextResult(store, state);
       if (operation && operation !== state.stage) throw new WorkflowError('WORKER_NOT_READY', 'Current worker is ' + state.stage);
       const script = store.script(state)!;
@@ -753,16 +1504,38 @@ export class Orchestrator {
       if (work && (work.localWorker !== operation || !operation || state.hostClaim?.ticketId === ticketId(state, 'host_media'))) {
         return this.nextResult(store, state);
       }
-      const shot = script.shots[state.index];
+      const shot = activeShot(state, script)!;
       const runtime = shot && runtimeFor(state, shot.shot_id);
       const stage = state.stage;
+      const hadPlatformBg = state.backgroundVideo?.kind === 'platform' && !state.backgroundVideo.readyForQa && !state.backgroundVideo.failedStatus;
       switch (stage) {
-        case 'images': await generateImage(ctx); break;
-        case 'video_submit': await submitVideo(ctx, shot, runtime); break;
+        case 'images': {
+          const item = state.imageQueue[0];
+          await generateImage(ctx);
+          recordCloudUsage(state, { kind: 'image', count: Number(item?.request?.n ?? 1) || 1 });
+          break;
+        }
+        case 'video_submit': {
+          await submitVideo(ctx, shot, runtime);
+          recordCloudUsage(state, { kind: 'video', durationSec: shot.timing.duration_sec, resolution: shotResolution(shot, runtime, ctx.project) });
+          break;
+        }
         case 'video_poll': {
           const draining = state.drainingVideo;
           if (!draining) {
-            await pollVideo(ctx, shot, runtime);
+            const outcome = await pollVideo(ctx, shot, runtime);
+            if (outcome === 'pending') {
+              const nextCode = findNextLookaheadCodeShot(state, script);
+              if (nextCode) {
+                const now = new Date().toISOString();
+                state.backgroundVideo = {
+                  shotId: shot.shot_id, shotIndex: state.index, kind: 'platform', returnStage: 'video_poll',
+                  taskId: runtime.taskId, startedAt: now, lastPolledAt: now,
+                };
+                state.lookaheadShotId = nextCode.shot_id;
+                state.stage = 'code_video_author';
+              }
+            }
             break;
           }
           const id = shotAssetId(draining.shot, draining.runtime) + '-superseded';
@@ -781,7 +1554,11 @@ export class Orchestrator {
           } else await renderCode(ctx, shot, runtime);
           break;
         case 'media_qa': await prepareReview(ctx, shot, runtime); break;
-        case 'video_regeneration': await regenerateVideo(ctx, shot, runtime); break;
+        case 'video_regeneration': {
+          await regenerateVideo(ctx, shot, runtime);
+          recordCloudUsage(state, { kind: 'video', durationSec: shot.timing.duration_sec, resolution: '2K' });
+          break;
+        }
         case 'tail': {
           const id = shotAssetId(shot, runtime);
           const output = store.path('assets/tails/' + id + '.png');
@@ -812,8 +1589,32 @@ export class Orchestrator {
           }
           break;
       }
-      state.serial++;
       if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
+      if (stage === 'media_qa' || stage === 'tail') {
+        if (state.backgroundVideo?.kind === 'platform' &&
+            !state.backgroundVideo.readyForQa && !state.backgroundVideo.failedStatus &&
+            state.stage === 'code_video_author') {
+          const bg = state.backgroundVideo;
+          const bgShot = script.shots[bg.shotIndex];
+          const bgRuntime = runtimeFor(state, bg.shotId);
+          try {
+            const outcome = await pollVideo(ctx, bgShot, bgRuntime, undefined, { background: true });
+            bg.lastPolledAt = new Date().toISOString();
+            if (outcome === 'succeeded') { bg.readyForQa = true; resumeFromBackgroundVideo(state); }
+            else if (outcome === 'failed') { bg.failedStatus = 'failed'; resumeFromBackgroundVideo(state); }
+          } catch {
+            // Keep the completed code shot; background video will be checked at the next boundary or explicit poll.
+          }
+        } else if (hadPlatformBg && !state.backgroundVideo && state.stage === 'video_poll' && !state.drainingVideo) {
+          const frontierShot = script.shots[state.index];
+          const frontierRuntime = frontierShot && runtimeFor(state, frontierShot.shot_id);
+          if (frontierShot && frontierRuntime?.taskId) {
+            try { await pollVideo(ctx, frontierShot, frontierRuntime); } catch { /* retry on next poll */ }
+          }
+        }
+      }
+      state.serial++;
+      syncResumedHostClaim(state);
       store.save(state, 'Complete worker ' + stage);
       return this.nextResult(store, state);
       });
@@ -840,6 +1641,7 @@ export class Orchestrator {
         }
         state.serial++;
         if (!store.dirty(state).dirty && !unknownJobs(store).length) autoAdvance(state, script);
+        syncResumedHostClaim(state);
         store.save(state, 'Record human decision ' + decision.type);
         return this.nextResult(store, state);
       });
@@ -847,7 +1649,7 @@ export class Orchestrator {
   }
 
   private async applyDecision(store: ProjectStore, state: WorkflowState, decision: Exclude<Decision, { type: 'resolve_unknown' }>, script?: Script) {
-    const shot = script?.shots[state.index];
+    const shot = activeShot(state, script);
     switch (decision.type) {
       case 'approve_script': {
         expectStage(state, 'script_checkpoint');
@@ -863,7 +1665,7 @@ export class Orchestrator {
         break;
       }
       case 'approve_anchors':
-      case 'approve_references': expectStage(state, 'references_checkpoint'); state.stage = startShot(script!.shots[0]); break;
+      case 'approve_references': expectStage(state, 'references_checkpoint'); resumeFromReferences(state, script!); break;
       case 'approve_style': {
         expectStage(state, 'style_checkpoint');
         if (!shot || !script || shot.engine !== 'hyperframes_code') {
@@ -975,9 +1777,9 @@ export class Orchestrator {
             delete plan.completed;
             if (state.stage !== 'released') invalidateShotDerived(state, id, 'shot_upscale_changed');
           }
-          if (pendingUpscale(state) && ['interpolate', 'tts', 'bgm', 'asr', 'master_composition', 'master_render', 'interpolate_master', 'release_checkpoint'].includes(state.stage)) {
+          if (pendingUpscale(state) && ['interpolate', 'post_review', 'tts', 'bgm', 'asr', 'audio_review', 'master_composition', 'master_render', 'interpolate_master', 'master_review', 'release_checkpoint'].includes(state.stage)) {
             if (state.stage === 'bgm' || state.stage === 'asr') state.resumeAfterShots = state.stage;
-            if (['master_composition', 'master_render', 'interpolate_master', 'release_checkpoint'].includes(state.stage)) {
+            if (['audio_review', 'master_composition', 'master_render', 'interpolate_master', 'master_review', 'release_checkpoint'].includes(state.stage)) {
               state.resumeAfterShots = 'master_composition';
               delete state.composition;
             }
@@ -1005,8 +1807,8 @@ export class Orchestrator {
           }
           if (masterTarget) masterTarget.failed = undefined;
           if (state.output && state.output !== state.master) state.output = undefined;
-          if (state.master && ['release_checkpoint', 'interpolate_master', 'upscale'].includes(state.stage)) state.stage = 'upscale';
-        } else if (state.stage === 'release_checkpoint' && pendingMasterInterpolation(state)) {
+          if (state.master && ['master_review', 'release_checkpoint', 'interpolate_master', 'upscale'].includes(state.stage)) state.stage = 'upscale';
+        } else if (['master_review', 'release_checkpoint'].includes(state.stage) && pendingMasterInterpolation(state)) {
           state.stage = 'interpolate_master';
         }
         break;
@@ -1020,7 +1822,7 @@ export class Orchestrator {
           if (!script || decision.shotIds.some(id => !script.shots.some(item => item.shot_id === id))) {
             throw new WorkflowError('SHOT_MISMATCH', 'Interpolation requires known shots');
           }
-          if (['bgm', 'asr', 'master_composition', 'master_render', 'upscale', 'interpolate_master', 'release_checkpoint', 'released'].includes(state.stage)) {
+          if (['bgm', 'asr', 'audio_review', 'master_composition', 'master_render', 'upscale', 'interpolate_master', 'master_review', 'release_checkpoint', 'released'].includes(state.stage)) {
             throw new WorkflowError('STAGE_MISMATCH', 'Request shot interpolation before audio post-production');
           }
         }
@@ -1101,7 +1903,7 @@ export class Orchestrator {
         state.explicitRequests.interpolateMultiplier = decision.multiplier;
         if (decision.shotIds.length && state.stage === 'tts') state.stage = postShotStage(state);
         if (decision.master) {
-          if (state.stage === 'release_checkpoint' && pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
+          if (['master_review', 'release_checkpoint'].includes(state.stage) && pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
           else if (state.stage === 'interpolate_master' && !pendingMasterInterpolation(state)) state.stage = 'release_checkpoint';
         }
         break;
@@ -1353,7 +2155,7 @@ export class Orchestrator {
     }
     if (target) target.failed = undefined;
     runtime.interpolated = undefined;
-    ctx.state.stage = postShotStage(ctx.state);
+    await this.enterPostReview(ctx, 'vsr', shot.shot_id, runtime.file, runtime.vsr, postShotStage(ctx.state));
   }
 
   private async interpolate(ctx: WorkerContext) {
@@ -1384,7 +2186,7 @@ export class Orchestrator {
         runtime, derivedFrom: enhanced?.assetId ?? baseId, tolerance: 0.1,
       });
       runtime.interpolated = record.outputPath!;
-      state.stage = postShotStage(state);
+      await this.enterPostReview(ctx, 'interpolate', shot.shot_id, sourceRel, record.outputPath!, postShotStage(state));
     } catch (error) {
       const wrapped = error instanceof WorkflowError ? error : new WorkflowError('INTERPOLATION_FAILED', error instanceof Error ? error.message : String(error));
       target.failed = {
@@ -1432,13 +2234,15 @@ export class Orchestrator {
       throw new WorkflowError('INVALID_MEDIA', 'Master is missing video or does not match the approved timeline');
     }
     registerAsset(store.root, { id: masterId, localPath: revisionOutput, kind: 'master', metadata: spec });
-    copyFileSync(revisionOutput, store.path('exports/master.mp4'));
+    atomicCopyFile(revisionOutput, store.path('exports/master.mp4'));
     rmSync(rendered, { force: true });
     invalidateMasterDerived(state, 'master_rerendered', { keepMaster: true });
     state.master = 'exports/master.mp4';
     state.masterAssetId = masterId;
     pruneRollingDraftMasters(store, state, 2);
-    state.stage = state.explicitRequests.upscale2k ? 'upscale' : pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+    if (state.explicitRequests.upscale2k) state.stage = 'upscale';
+    else if (pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
+    else await this.enterMasterReview(ctx, 'exports/master.mp4');
   }
 
   private async matchesUpscale(store: ProjectStore, record: UpscaleRecord, model: string, source: string) {
@@ -1483,7 +2287,9 @@ export class Orchestrator {
           outputSha256: await fileSha256(output), assetId, spec, createdAt: new Date().toISOString() };
       } finally { rmSync(tmp, { force: true }); }
     }
-    if (state.stage !== 'released') state.stage = postShotStage(state);
+    if (state.stage !== 'released') {
+      await this.enterPostReview(ctx, 'upscale_shot', id, sourcePath, plan.completed!.outputPath, postShotStage(state));
+    }
   }
 
   private async upscale(ctx: WorkerContext) {
@@ -1499,9 +2305,10 @@ export class Orchestrator {
     if (existing && !existing.stale && existing.model === model && existing.sourceSha256 === sourceSha &&
         existing.outputPath && existsSync(store.path(existing.outputPath)) &&
         await fileSha256(store.path(existing.outputPath)) === existing.outputSha256) {
-      copyFileSync(store.path(existing.outputPath), store.path('exports/master.2k.mp4'));
+      atomicCopyFile(store.path(existing.outputPath), store.path('exports/master.2k.mp4'));
       state.output = 'exports/master.2k.mp4';
-      state.stage = pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+      if (pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
+      else await this.enterMasterReview(ctx, 'exports/master.2k.mp4');
       return;
     }
     const modelHash = sha256(model).slice(0, 6);
@@ -1527,14 +2334,15 @@ export class Orchestrator {
         id: assetId, localPath: store.path(historyRel), kind: 'upscaled',
         ...(derived ? { derivedFrom: derived } : {}), metadata: spec,
       });
-      copyFileSync(store.path(historyRel), store.path('exports/master.2k.mp4'));
+      atomicCopyFile(store.path(historyRel), store.path('exports/master.2k.mp4'));
       state.upscale = {
         model, version: model, sourcePath: sourceRel, sourceSha256: sourceSha,
         outputPath: historyRel, outputSha256: outputSha, assetId, spec,
         createdAt: new Date().toISOString(),
       };
       state.output = 'exports/master.2k.mp4';
-      state.stage = pendingMasterInterpolation(state) ? 'interpolate_master' : 'release_checkpoint';
+      if (pendingMasterInterpolation(state)) state.stage = 'interpolate_master';
+      else await this.enterMasterReview(ctx, 'exports/master.2k.mp4');
     } catch (error) {
       rmSync(tmpAbs, { force: true });
       throw error;
@@ -1563,9 +2371,9 @@ export class Orchestrator {
       });
       const pointerRel = 'exports/master.x' + target.multiplier + '.mp4';
       mkdirSync(dirname(store.path(pointerRel)), { recursive: true });
-      copyFileSync(store.path(record.outputPath!), store.path(pointerRel));
+      atomicCopyFile(store.path(record.outputPath!), store.path(pointerRel));
       state.output = pointerRel;
-      state.stage = 'release_checkpoint';
+      await this.enterMasterReview(ctx, pointerRel);
     } catch (error) {
       const wrapped = error instanceof WorkflowError ? error : new WorkflowError('INTERPOLATION_FAILED', error instanceof Error ? error.message : String(error));
       target.failed = {
